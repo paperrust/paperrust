@@ -218,7 +218,10 @@ impl FileKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileIssue {
     Missing,
-    Mismatch { expected: String, actual: String },
+    Mismatch {
+        expected: String,
+        actual: String,
+    },
     NoFilename,
     Unreadable(String),
     /// The stored path leaves the media/export folder (absolute, `..`, link): not read (PR-023)

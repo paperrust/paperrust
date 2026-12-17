@@ -230,12 +230,13 @@ pub async fn write(conn: &mut PgConnection, changes: &[(&'static SettingDef, Val
         let Some((col, _)) = column(field) else {
             continue;
         };
-        let before: Option<Value> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT to_jsonb({field}) FROM paperless_applicationconfiguration WHERE id = $1")))
-                .bind(id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .flatten();
+        let before: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+            "SELECT to_jsonb({field}) FROM paperless_applicationconfiguration WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
         old.push(before.unwrap_or(Value::Null));
         let cast = match col {
             Col::Bool => "boolean",

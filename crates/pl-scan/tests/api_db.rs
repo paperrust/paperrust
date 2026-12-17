@@ -169,7 +169,10 @@ async fn scan_and_smtp_end_to_end() {
     let db = format!("pl_scan_e2e_{}", std::process::id());
     let admin = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin_url).await.expect("admin connect");
     sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {db}"))).execute(&admin).await.unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {db} TEMPLATE paperless_snapshot"))).execute(&admin).await.expect("create test db");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {db} TEMPLATE paperless_snapshot")))
+        .execute(&admin)
+        .await
+        .expect("create test db");
     let url = format!("{}/{db}", admin_url.trim_end_matches('/').rsplit_once('/').unwrap().0);
     let result = tokio::spawn(run(url)).await;
     // always clean up
@@ -394,8 +397,7 @@ async fn run(url: String) {
 
     // --- PR-168: a plain-http scanner has no certificate; confirming one is refused ---
     assert!(s["tls_fingerprint"].is_null(), "{s}");
-    let (st, v) =
-        call(&r, "PATCH", &format!("/api/x-scan/scanners/{sid}/"), Some(SU), Some(json!({"accept_certificate": true}))).await;
+    let (st, v) = call(&r, "PATCH", &format!("/api/x-scan/scanners/{sid}/"), Some(SU), Some(json!({"accept_certificate": true}))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
 
     // --- Rename/remove scanner ---

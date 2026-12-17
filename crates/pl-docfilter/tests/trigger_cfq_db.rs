@@ -49,8 +49,13 @@ async fn conn_path_equals_pool_path() {
         let mut sel = Query::select().column((Alias::new(DOC), Alias::new("id"))).from(Alias::new(DOC)).to_owned();
         cond.apply_to(&mut sel);
         let (sql, values) = sel.build_sqlx(PostgresQueryBuilder);
-        let expected: HashSet<i64> =
-            sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&pool).await.expect("pool").iter().map(|r| i64::from(r.get::<i32, _>(0))).collect();
+        let expected: HashSet<i64> = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values)
+            .fetch_all(&pool)
+            .await
+            .expect("pool")
+            .iter()
+            .map(|r| i64::from(r.get::<i32, _>(0)))
+            .collect();
         let got = custom_field_query_matching_ids(&mut conn, q, &ids, tz).await.expect("conn path");
         assert_eq!(got, CustomFieldQueryMatch::Ids(expected), "{q}");
         checked += 1;

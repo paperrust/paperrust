@@ -232,10 +232,7 @@ mod tests {
     /// one-word and multi-word patterns over a long text (many windows).
     #[test]
     fn shared_pattern_block_keeps_scores() {
-        let text: Vec<char> = "the quick brown fox jumps over the lazy dog and keeps on running far away "
-            .repeat(40)
-            .chars()
-            .collect();
+        let text: Vec<char> = "the quick brown fox jumps over the lazy dog and keeps on running far away ".repeat(40).chars().collect();
         for pat in ["lazy cat and keeps", "over the lzy dog", &"quick brown fax jumps over the lazy dog and keeps on runing ".repeat(2)] {
             let p: Vec<char> = pat.chars().collect();
             assert!(p.len() < text.len());

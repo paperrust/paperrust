@@ -101,8 +101,11 @@ impl GuardConfig {
             enabled: on_off(get("PAPERRUST_GUARD"), true),
             threshold: int(get("PAPERRUST_GUARD_THRESHOLD"), 20, 1),
             window_minutes: capped(int(get("PAPERRUST_GUARD_WINDOW_MINUTES"), 10, 1), MAX_WINDOW_MINUTES, "PAPERRUST_GUARD_WINDOW_MINUTES"),
-            scan_interval_secs: capped(int(get("PAPERRUST_GUARD_SCAN_INTERVAL"), 900, 0), MAX_SCAN_INTERVAL_SECS, "PAPERRUST_GUARD_SCAN_INTERVAL")
-                as u64,
+            scan_interval_secs: capped(
+                int(get("PAPERRUST_GUARD_SCAN_INTERVAL"), 900, 0),
+                MAX_SCAN_INTERVAL_SECS,
+                "PAPERRUST_GUARD_SCAN_INTERVAL",
+            ) as u64,
             sample_files: int(get("PAPERRUST_GUARD_SAMPLE_FILES"), 20, 0),
             watch: on_off(get("PAPERRUST_GUARD_WATCH"), true),
             extra_extensions: list(get("PAPERRUST_GUARD_EXTRA_EXTENSIONS")),

@@ -202,7 +202,14 @@ fn field<T>(
 }
 
 /// FK field against a table without restriction (`CorrespondentField`, `DocumentTypeField`).
-async fn fk_field(db: &mut sqlx::PgConnection, e: &mut Errors, data: &Map<String, Value>, name: &str, table: &str, partial: bool) -> Got<Option<i32>> {
+async fn fk_field(
+    db: &mut sqlx::PgConnection,
+    e: &mut Errors,
+    data: &Map<String, Value>,
+    name: &str,
+    table: &str,
+    partial: bool,
+) -> Got<Option<i32>> {
     match drf::empty_values::<i32>(drf::raw_related(data, name), OPTIONAL_NULL, partial, None) {
         Err(fe) => {
             e.add(name, fe);
@@ -330,8 +337,10 @@ pub async fn validate_on(
                     e.add("account", drf::pk_does_not_exist(v));
                     Got::Skip
                 } else {
-                    let owner: Option<(Option<i32>,)> =
-                        sqlx::query_as("SELECT owner_id FROM paperless_mail_mailaccount WHERE id = $1").bind(id).fetch_optional(&mut *conn).await?;
+                    let owner: Option<(Option<i32>,)> = sqlx::query_as("SELECT owner_id FROM paperless_mail_mailaccount WHERE id = $1")
+                        .bind(id)
+                        .fetch_optional(&mut *conn)
+                        .await?;
                     let ct = perms::content_type_id_on(&mut *conn, MAIL_ACCOUNT).await?;
                     let owner = owner.and_then(|o| o.0);
                     if !perms::has_perms_owner_aware_on(&mut *conn, user, "change_mailaccount", ct, id, owner).await? {
@@ -344,8 +353,9 @@ pub async fn validate_on(
     };
 
     let enabled = nn(field(&mut e, data, "enabled", OPTIONAL, partial, None, drf::boolean_field));
-    let folder =
-        nn(field(&mut e, data, "folder", OPTIONAL, partial, None, |v| imap_text(v, drf::CharOpts { allow_blank: false, max_length: Some(256) })));
+    let folder = nn(field(&mut e, data, "folder", OPTIONAL, partial, None, |v| {
+        imap_text(v, drf::CharOpts { allow_blank: false, max_length: Some(256) })
+    }));
     let filter_opts = drf::CharOpts { allow_blank: true, max_length: Some(256) };
     let filters = FILTER_FIELDS.map(|f| field(&mut e, data, f, OPTIONAL_NULL, partial, None, |v| imap_text(v, filter_opts)));
     let maximum_age = nn(field(&mut e, data, "maximum_age", OPTIONAL, partial, None, |v| {
@@ -772,17 +782,20 @@ async fn list(State(st): State<AppState>, info: ReqInfo, user: MailUser) -> ApiR
     let ct = perms::content_type_id(db, MAIL_RULE).await?;
     let (cond, binds) = crate::util::visible_where(&user, "r", MAIL_RULE, 1);
     let count_sql = format!("SELECT COUNT(*) FROM paperless_mail_mailrule r WHERE {cond}");
-    let count: (i64,) = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*count_sql)), &user, binds, MAIL_RULE, ct).fetch_one(db).await?;
+    let count: (i64,) =
+        crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*count_sql)), &user, binds, MAIL_RULE, ct).fetch_one(db).await?;
     let page = listing::paginate(&info, count.0)?;
     let sql = format!(
         "SELECT {COLS} FROM paperless_mail_mailrule r WHERE {cond} ORDER BY r.\"order\" ASC LIMIT {} OFFSET {}",
         page.size,
         page.offset()
     );
-    let rows: Vec<RuleRow> = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_RULE, ct).fetch_all(db).await?;
+    let rows: Vec<RuleRow> =
+        crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_RULE, ct).fetch_all(db).await?;
     let all_ids = if info.api_version < 10 {
         let sql = format!("SELECT r.id FROM paperless_mail_mailrule r WHERE {cond} ORDER BY r.\"order\" ASC");
-        let ids: Vec<(i32,)> = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_RULE, ct).fetch_all(db).await?;
+        let ids: Vec<(i32,)> =
+            crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_RULE, ct).fetch_all(db).await?;
         Some(ids.into_iter().map(|r| r.0).collect())
     } else {
         None

@@ -694,8 +694,7 @@ mod tests {
     #[test]
     fn one_hash_run_for_known_and_unknown_names() {
         fn hash_runs(exact: Option<i64>, iexact: Option<i64>, allauth_step: bool) -> usize {
-            let real = usize::from(exact.is_some())
-                + usize::from(allauth_step && allauth_hash_run(iexact, exact) == AllauthHashRun::Check);
+            let real = usize::from(exact.is_some()) + usize::from(allauth_step && allauth_hash_run(iexact, exact) == AllauthHashRun::Check);
             if real == 0 { 1 } else { real }
         }
         // unknown name: one dummy hash

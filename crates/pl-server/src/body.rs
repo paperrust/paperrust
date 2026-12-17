@@ -246,7 +246,10 @@ fn rate_limited_body(body: Body, pace: Pace) -> Body {
             let wait = pace.next_wait(st.received, started.elapsed());
             match tokio::time::timeout(wait, st.body.frame()).await {
                 Err(_) => {
-                    tracing::debug!(received = st.received, "streamed request body stalled or too slow: idle timeout or total deadline reached");
+                    tracing::debug!(
+                        received = st.received,
+                        "streamed request body stalled or too slow: idle timeout or total deadline reached"
+                    );
                     let e = std::io::Error::new(std::io::ErrorKind::TimedOut, "request body stalled or too slow");
                     return Some((Err(e), None));
                 }

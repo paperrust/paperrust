@@ -271,14 +271,14 @@ mod tests {
         ]))
         .unwrap();
         let cfg = ctx::MailConfig::from_core(&core);
-        if std::env::var_os("PAPERLESS_OUTLOOK_OAUTH_CLIENT_ID").is_some() || std::env::var_os("PAPERRUST_OUTLOOK_OAUTH_CLIENT_ID").is_some() {
+        if std::env::var_os("PAPERLESS_OUTLOOK_OAUTH_CLIENT_ID").is_some()
+            || std::env::var_os("PAPERRUST_OUTLOOK_OAUTH_CLIENT_ID").is_some()
+        {
             return; // the process environment wins over saved values; nothing to show here
         }
         assert_eq!(cfg.outlook_credentials(), ("old-id".to_string(), "old-secret".to_string()));
         // what pl-settings publishes after a change in the UI
-        pl_core::config::set_live_overlay(
-            [("PAPERRUST_OUTLOOK_OAUTH_CLIENT_ID".to_string(), "new-id".to_string())].into_iter().collect(),
-        );
+        pl_core::config::set_live_overlay([("PAPERRUST_OUTLOOK_OAUTH_CLIENT_ID".to_string(), "new-id".to_string())].into_iter().collect());
         let now = cfg.outlook_credentials();
         pl_core::config::set_live_overlay(Default::default());
         assert_eq!(now, ("new-id".to_string(), "old-secret".to_string()));

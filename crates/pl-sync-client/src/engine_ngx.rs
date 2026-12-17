@@ -228,7 +228,8 @@ impl SyncClient {
         let _ = r.cache_put("/api/ui_settings/", 200, Some("application/json"), ui.to_string().as_bytes()).await;
         // 2. master data
         self.set_status(|s| s.phase = Some("metadata".into()));
-        let (users, doclink) = if perms_changed || stale(r.setting("ngx_meta_at").await?, META_EVERY) || r.count_objects("tag").await? == 0 {
+        let (users, doclink) = if perms_changed || stale(r.setting("ngx_meta_at").await?, META_EVERY) || r.count_objects("tag").await? == 0
+        {
             rep.full = true;
             self.ngx_metadata(u, &mut rep).await?
         } else {

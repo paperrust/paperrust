@@ -139,10 +139,7 @@ fn nested_error_paths() {
 #[test]
 fn upstream_exceptions_from_client_input_are_validation_errors() {
     // op.lower() on non-string → upstream AttributeError
-    assert_eq!(
-        err(r#"[5, [["string_field", "exists", true]]]"#),
-        json!({"custom_field_query": {"0": ["Invalid logical operator 5"]}})
-    );
+    assert_eq!(err(r#"[5, [["string_field", "exists", true]]]"#), json!({"custom_field_query": {"0": ["Invalid logical operator 5"]}}));
     // unhashable field key → upstream TypeError
     assert_eq!(err(r#"[["a"], "exact", "x"]"#), json!({"custom_field_query": {"0": ["['a'] is not a valid custom field."]}}));
     assert_eq!(err(r#"[{"a": 1}, "exact", "x"]"#), json!({"custom_field_query": {"0": ["{'a': 1} is not a valid custom field."]}}));
@@ -310,19 +307,16 @@ fn document_link_contains_is_bounded() {
     db.links = (1..=400).map(|d| (d, 8, json!(targets))).collect();
     let list = |n: i64| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
     // within both budgets: 100 sources × 300 = 30 000
-    let ok_sql = filter_sql_with(&cfq(&format!(r#"["documentlink_field", "contains", [{}]]"#, list(100))), &superuser(), &ctx(), &db).unwrap();
+    let ok_sql =
+        filter_sql_with(&cfq(&format!(r#"["documentlink_field", "contains", [{}]]"#, list(100))), &superuser(), &ctx(), &db).unwrap();
     assert!(ok_sql.starts_with(r#"WHERE "documents_document"."id" IN (1000, 1001, "#), "{}", &ok_sql[..80]);
     // duplicates are counted once
     let dup = filter_sql_with(&cfq(r#"["documentlink_field", "contains", [1, 1, 1, 2]]"#), &superuser(), &ctx(), &db).unwrap();
     assert!(dup.starts_with(r#"WHERE "documents_document"."id" IN (1000, "#));
     // too many linked ids
     const { assert!(400 * 300 > DOC_LINK_MAX_BACKREFS) };
-    let v = validation(filter_sql_with(
-        &cfq(&format!(r#"["documentlink_field", "contains", [{}]]"#, list(400))),
-        &superuser(),
-        &ctx(),
-        &db,
-    ));
+    let v =
+        validation(filter_sql_with(&cfq(&format!(r#"["documentlink_field", "contains", [{}]]"#, list(400))), &superuser(), &ctx(), &db));
     assert_eq!(
         v,
         json!({"custom_field_query": [format!("Too many linked documents for a document link query (more than {DOC_LINK_MAX_BACKREFS}).")]})

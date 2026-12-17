@@ -163,7 +163,13 @@ impl PgSideStore {
                 if !is_replay || files.contains(&path) {
                     continue;
                 }
-                let stale = ent.metadata().await.ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|a| a > REPLAY_STALE);
+                let stale = ent
+                    .metadata()
+                    .await
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|a| a > REPLAY_STALE);
                 if !stale {
                     continue;
                 }
@@ -605,7 +611,11 @@ mod tests {
         let again = std::fs::read_to_string(dir.0.join(SPOOL_FILE)).expect("spool file kept");
         assert_eq!(again.lines().count(), 1);
         assert_eq!(serde_json::from_str::<SpooledAudit>(again.lines().next().unwrap()).unwrap(), rec);
-        let leftovers = std::fs::read_dir(&dir.0).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(REPLAY_SUFFIX)).count();
+        let leftovers = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(REPLAY_SUFFIX))
+            .count();
         assert_eq!(leftovers, 0);
         // an unreadable line is set aside instead of blocking the replay
         std::fs::write(dir.0.join(SPOOL_FILE), "not json\n").unwrap();

@@ -238,8 +238,7 @@ pub fn label_action(accepted: usize, visible: Option<i32>) -> LabelAction {
 const TRANSCRIPT_LOCK_CLASS: i32 = 0x5052_4154; // "PRAT"
 
 /// Newest label note that users can see (soft-deleted notes are invisible and do not count, PR-326).
-const VISIBLE_LABEL_SQL: &str =
-    "SELECT id FROM documents_note WHERE document_id = $1 AND user_id IS NULL AND note LIKE $2 AND deleted_at IS NULL ORDER BY id DESC LIMIT 1";
+const VISIBLE_LABEL_SQL: &str = "SELECT id FROM documents_note WHERE document_id = $1 AND user_id IS NULL AND note LIKE $2 AND deleted_at IS NULL ORDER BY id DESC LIMIT 1";
 
 /// Soft-deletes the visible label notes of a document except `$3` (0 = all), like `note.delete()`.
 const RETIRE_LABELS_SQL: &str = "UPDATE documents_note SET deleted_at = now(), transaction_id = $4 \
@@ -343,8 +342,14 @@ mod tests {
         assert_eq!(label_action(0, Some(7)), LabelAction::Retire);
         assert_eq!(label_action(0, None), LabelAction::Retire);
         assert!(VISIBLE_LABEL_SQL.contains("deleted_at IS NULL"), "{VISIBLE_LABEL_SQL}");
-        assert!(RETIRE_LABELS_SQL.contains("deleted_at IS NULL") && RETIRE_LABELS_SQL.contains("SET deleted_at = now()"), "{RETIRE_LABELS_SQL}");
-        assert!(RETIRE_LABELS_SQL.contains("user_id IS NULL") && RETIRE_LABELS_SQL.contains("note LIKE $2"), "only the system label is touched");
+        assert!(
+            RETIRE_LABELS_SQL.contains("deleted_at IS NULL") && RETIRE_LABELS_SQL.contains("SET deleted_at = now()"),
+            "{RETIRE_LABELS_SQL}"
+        );
+        assert!(
+            RETIRE_LABELS_SQL.contains("user_id IS NULL") && RETIRE_LABELS_SQL.contains("note LIKE $2"),
+            "only the system label is touched"
+        );
     }
 
     #[test]

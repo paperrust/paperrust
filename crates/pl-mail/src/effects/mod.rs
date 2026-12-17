@@ -475,7 +475,8 @@ impl MailWorkflowEffects {
         let Some(xid) = xid else { return true };
         let deadline = tokio::time::Instant::now() + self.config.commit_wait;
         loop {
-            let status: Result<Option<String>, sqlx::Error> = sqlx::query_scalar("SELECT txid_status($1)").bind(xid).fetch_one(&self.pool).await;
+            let status: Result<Option<String>, sqlx::Error> =
+                sqlx::query_scalar("SELECT txid_status($1)").bind(xid).fetch_one(&self.pool).await;
             // a failed query (pool busy, database away) says nothing: ask again
             let state = match &status {
                 Ok(s) => xact_state(s.as_deref()),

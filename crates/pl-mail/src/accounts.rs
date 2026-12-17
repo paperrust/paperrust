@@ -297,17 +297,20 @@ async fn list(State(st): State<AppState>, info: ReqInfo, user: MailUser) -> ApiR
     let ct = perms::content_type_id(db, MAIL_ACCOUNT).await?;
     let (cond, binds) = crate::util::visible_where(&user, "a", MAIL_ACCOUNT, 1);
     let count_sql = format!("SELECT COUNT(*) FROM paperless_mail_mailaccount a WHERE {cond}");
-    let count: (i64,) = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*count_sql)), &user, binds, MAIL_ACCOUNT, ct).fetch_one(db).await?;
+    let count: (i64,) =
+        crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*count_sql)), &user, binds, MAIL_ACCOUNT, ct).fetch_one(db).await?;
     let page = listing::paginate(&info, count.0)?;
     let sql = format!(
         "SELECT {COLS} FROM paperless_mail_mailaccount a WHERE {cond} ORDER BY a.id ASC LIMIT {} OFFSET {}",
         page.size,
         page.offset()
     );
-    let rows: Vec<AccountRow> = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_ACCOUNT, ct).fetch_all(db).await?;
+    let rows: Vec<AccountRow> =
+        crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_ACCOUNT, ct).fetch_all(db).await?;
     let all_ids = if info.api_version < 10 {
         let sql = format!("SELECT a.id FROM paperless_mail_mailaccount a WHERE {cond} ORDER BY a.id ASC");
-        let ids: Vec<(i32,)> = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_ACCOUNT, ct).fetch_all(db).await?;
+        let ids: Vec<(i32,)> =
+            crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_ACCOUNT, ct).fetch_all(db).await?;
         Some(ids.into_iter().map(|r| r.0).collect())
     } else {
         None

@@ -223,7 +223,12 @@ const EXISTS_SQL: &str = "SELECT EXISTS (SELECT 1 FROM {table} WHERE name = $1 A
 
 async fn exists_name_owner(db: &PgPool, kind: Kind, name: &str, owner: Option<i64>, exclude: Option<i64>) -> Result<bool, ApiError> {
     let sql = EXISTS_SQL.replace("{table}", kind.table());
-    let r = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(name).bind(owner.map(|o| o as i32)).bind(exclude.map(|o| o as i32)).fetch_one(db).await?;
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        .bind(name)
+        .bind(owner.map(|o| o as i32))
+        .bind(exclude.map(|o| o as i32))
+        .fetch_one(db)
+        .await?;
     Ok(r.try_get::<bool, _>(0)?)
 }
 
@@ -235,7 +240,12 @@ async fn exists_tx(
     exclude: Option<i64>,
 ) -> Result<bool, ApiError> {
     let sql = EXISTS_SQL.replace("{table}", kind.table());
-    let r = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(name).bind(owner.map(|o| o as i32)).bind(exclude.map(|o| o as i32)).fetch_one(&mut **tx).await?;
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        .bind(name)
+        .bind(owner.map(|o| o as i32))
+        .bind(exclude.map(|o| o as i32))
+        .fetch_one(&mut **tx)
+        .await?;
     Ok(r.try_get::<bool, _>(0)?)
 }
 

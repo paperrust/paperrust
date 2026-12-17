@@ -86,7 +86,8 @@ pub async fn apply_on_consume(conn: &mut PgConnection, audit: &AuditLog, doc_id:
                         .execute(&mut *tx)
                         .await
                         .map_err(|e| e.to_string())?;
-                    let name = db::custom_fields(&mut tx, &[p.field_id]).await.map_err(|e| e.to_string())?.into_iter().next().map(|f| f.name);
+                    let name =
+                        db::custom_fields(&mut tx, &[p.field_id]).await.map_err(|e| e.to_string())?.into_iter().next().map(|f| f.name);
                     let repr = location_repr(name.as_deref(), &p.location);
                     audit
                         .custom_field_instance_updated(&mut tx, id, "value_text", old, Some(p.location.clone()), &repr)

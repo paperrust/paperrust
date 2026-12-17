@@ -121,7 +121,10 @@ async fn candidates(conn: &mut PgConnection, s: &Schedule, now: DateTime<Utc>, t
             sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("{BASE} AND modified <= $1{ORDER}"))).bind(thr).fetch_all(&mut *conn).await?
         }
         Some(ScheduleDateField::Created) => {
-            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("{BASE} AND created <= $1{ORDER}"))).bind(local_date(thr, tz)).fetch_all(&mut *conn).await?
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("{BASE} AND created <= $1{ORDER}")))
+                .bind(local_date(thr, tz))
+                .fetch_all(&mut *conn)
+                .await?
         }
         Some(ScheduleDateField::CustomField) => {
             // cap earliest date to avoid massive scans
@@ -150,7 +153,10 @@ async fn candidates(conn: &mut PgConnection, s: &Schedule, now: DateTime<Utc>, t
             if matched.is_empty() {
                 Vec::new()
             } else {
-                sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("{BASE} AND id = ANY($1){ORDER}"))).bind(&matched).fetch_all(&mut *conn).await?
+                sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("{BASE} AND id = ANY($1){ORDER}")))
+                    .bind(&matched)
+                    .fetch_all(&mut *conn)
+                    .await?
             }
         }
         None => Vec::new(),

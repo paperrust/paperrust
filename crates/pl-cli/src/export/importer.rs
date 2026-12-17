@@ -602,17 +602,22 @@ pub(crate) fn cascade_delete<'a>(
                     }
                 }
                 Some("SET_NULL") => {
-                    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE \"{0}\" SET \"{1}\" = NULL WHERE \"{1}\" = ANY($1::int8[])", r.table, r.column)))
-                        .bind(&ids)
-                        .execute(&mut *conn)
-                        .await?;
+                    sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                        "UPDATE \"{0}\" SET \"{1}\" = NULL WHERE \"{1}\" = ANY($1::int8[])",
+                        r.table, r.column
+                    )))
+                    .bind(&ids)
+                    .execute(&mut *conn)
+                    .await?;
                 }
                 Some("PROTECT") | Some("RESTRICT") => {
-                    let n: i64 =
-                        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM \"{}\" WHERE \"{}\" = ANY($1::int8[])", r.table, r.column)))
-                            .bind(&ids)
-                            .fetch_one(&mut *conn)
-                            .await?;
+                    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+                        "SELECT count(*) FROM \"{}\" WHERE \"{}\" = ANY($1::int8[])",
+                        r.table, r.column
+                    )))
+                    .bind(&ids)
+                    .fetch_one(&mut *conn)
+                    .await?;
                     if n > 0 {
                         return Err(CliError::Command(format!(
                             "Cannot delete some instances of model '{label}' because they are referenced through protected foreign keys: '{}'",
@@ -640,7 +645,9 @@ mod futures_lite {
 async fn delete_all(conn: &mut PgConnection, d: &descriptor::Descriptor, label: &str) -> CliResult {
     let Some(m) = d.models.get(label) else { return Ok(()) };
     let ids: Vec<i64> =
-        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*format!("SELECT \"{}\"::int8 FROM \"{}\"", m.pk_column, m.table))).fetch_all(&mut *conn).await?;
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*format!("SELECT \"{}\"::int8 FROM \"{}\"", m.pk_column, m.table)))
+            .fetch_all(&mut *conn)
+            .await?;
     cascade_delete(conn, d, label, ids).await
 }
 
@@ -761,8 +768,13 @@ const DEPENDENT_TABLES: &[(&str, &str)] = &[
 async fn dependent_counts(conn: &mut PgConnection) -> CliResult<Vec<i64>> {
     let mut out = Vec::with_capacity(DEPENDENT_TABLES.len());
     for (_, t) in DEPENDENT_TABLES {
-        let exists: bool = sqlx::query_scalar("SELECT to_regclass('public.' || quote_ident($1)) IS NOT NULL").bind(*t).fetch_one(&mut *conn).await?;
-        let n: i64 = if exists { sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM \"{t}\""))).fetch_one(&mut *conn).await? } else { 0 };
+        let exists: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.' || quote_ident($1)) IS NOT NULL").bind(*t).fetch_one(&mut *conn).await?;
+        let n: i64 = if exists {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM \"{t}\""))).fetch_one(&mut *conn).await?
+        } else {
+            0
+        };
         out.push(n);
     }
     Ok(out)
@@ -774,7 +786,9 @@ fn replaced_notes(before: &[i64], after: &[i64]) -> Vec<String> {
         .iter()
         .zip(before.iter().zip(after.iter()))
         .filter(|(_, (b, a))| **b > 0 && a < b)
-        .map(|((label, _), (b, a))| format!("Existing {label}: {b} before the import, {a} after it (replaced by the content of the export)"))
+        .map(|((label, _), (b, a))| {
+            format!("Existing {label}: {b} before the import, {a} after it (replaced by the content of the export)")
+        })
         .collect()
 }
 
@@ -1404,9 +1418,10 @@ async fn commit_outcome(pool: &sqlx::PgPool, xid: i64) -> CommitOutcome {
 /// Identifies the database cluster and database, so that a transaction id is never judged against
 /// another database.
 async fn db_identity(pool: &sqlx::PgPool) -> Option<String> {
-    let cluster = sqlx::query_scalar::<_, String>("SELECT (SELECT system_identifier::text FROM pg_control_system()) || '/' || current_database()")
-        .fetch_one(pool)
-        .await;
+    let cluster =
+        sqlx::query_scalar::<_, String>("SELECT (SELECT system_identifier::text FROM pg_control_system()) || '/' || current_database()")
+            .fetch_one(pool)
+            .await;
     match cluster {
         Ok(id) => Some(id),
         // pg_control_system() not allowed for this role: server address and database name
@@ -1557,7 +1572,11 @@ async fn import_files(c: &Ctx, conn: &mut PgConnection, dir: &Path, paths: &[Pat
                 copy_tracked(&safepath::existing_source_in(dir, doc_file)?, &source_path, copied, is_md5(Some(doc.checksum.as_str())))?;
             if let Some(sha) = verify_digest(pk, "original", doc_file, Some(doc.checksum.as_str()), &digests)? {
                 // old MD5 checksum verified: store the SHA-256 the integrity check expects
-                sqlx::query("UPDATE documents_document SET checksum = $2 WHERE id = $1").bind(pk as i32).bind(&sha).execute(&mut *conn).await?;
+                sqlx::query("UPDATE documents_document SET checksum = $2 WHERE id = $1")
+                    .bind(pk as i32)
+                    .bind(&sha)
+                    .execute(&mut *conn)
+                    .await?;
             }
             if let Some(t) = thumb {
                 copy_tracked(&safepath::existing_source_in(dir, t)?, &c.thumbnail_path(pk), copied, false)?;
@@ -1729,7 +1748,10 @@ mod tests {
         let note = PendingImport {
             xid: 4711,
             database: Some("7000000000000000001/paperless".into()),
-            copied: Copied { created: vec![d.path().join("a.pdf")], replaced: vec![(d.path().join("t.webp"), d.path().join("t.webp.bak"))] },
+            copied: Copied {
+                created: vec![d.path().join("a.pdf")],
+                replaced: vec![(d.path().join("t.webp"), d.path().join("t.webp.bak"))],
+            },
         };
         store_pending(&p, &note).unwrap();
         assert_eq!(load_pending(&p).unwrap(), Some(note));
@@ -1742,8 +1764,11 @@ mod tests {
     #[test]
     fn incomplete_manifest_is_refused() {
         assert!(require_system_records(&ManifestSummary { content_types: 30, permissions: 120 }).is_ok());
-        for s in [ManifestSummary::default(), ManifestSummary { content_types: 30, permissions: 0 }, ManifestSummary { content_types: 0, permissions: 9 }]
-        {
+        for s in [
+            ManifestSummary::default(),
+            ManifestSummary { content_types: 30, permissions: 0 },
+            ManifestSummary { content_types: 0, permissions: 9 },
+        ] {
             let e = require_system_records(&s).unwrap_err().to_string();
             assert!(e.contains("incomplete") && e.contains("Nothing was changed"), "{e}");
         }
@@ -1825,7 +1850,9 @@ mod tests {
     }
 
     fn validity(src: &Path, data_only: bool) -> Result<(), String> {
-        check_manifest_validity(src, &manifest_paths(src, None).map_err(|e| e.to_string())?, data_only).map(|_| ()).map_err(|e| e.to_string())
+        check_manifest_validity(src, &manifest_paths(src, None).map_err(|e| e.to_string())?, data_only)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// H2: `filename`/`archive_filename` from the manifest must not leave ORIGINALS_DIR/ARCHIVE_DIR.

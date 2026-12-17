@@ -39,7 +39,10 @@ async fn recreate_db(name: &str) {
     assert!(name.starts_with("pl_w6_test"), "refusing {name}");
     let admin = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(ADMIN_URL).await.expect("admin connect");
     sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&admin).await.expect("drop");
-    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {name} TEMPLATE paperless_snapshot"))).execute(&admin).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {name} TEMPLATE paperless_snapshot")))
+        .execute(&admin)
+        .await
+        .expect("create");
     admin.close().await;
 }
 

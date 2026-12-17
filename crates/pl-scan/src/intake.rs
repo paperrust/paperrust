@@ -320,7 +320,14 @@ mod tests {
         let q = Arc::new(testing::RecordingQueue::default());
         let intake = QueueIntake(q.clone());
         let fixed = uuid::Uuid::new_v4();
-        let d = IntakeDoc { path: p, filename: "scan.pdf".into(), title: None, owner_id: 7, source: DocumentSource::WebUI, task_id: Some(fixed) };
+        let d = IntakeDoc {
+            path: p,
+            filename: "scan.pdf".into(),
+            title: None,
+            owner_id: 7,
+            source: DocumentSource::WebUI,
+            task_id: Some(fixed),
+        };
         intake.submit(d).await.unwrap();
         assert_eq!(q.ids.lock().unwrap().as_slice(), &[Some(fixed)]);
         // RecordingQueue::status knows nothing → "not queued"

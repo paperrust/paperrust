@@ -945,7 +945,10 @@ mod tests {
             pl_authz::grants::set_native(true);
             let admin = PgPool::connect(&format!("{server}/postgres")).await.expect("admin");
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&admin).await.expect("drop");
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name} TEMPLATE {TEMPLATE}"))).execute(&admin).await.expect("create");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name} TEMPLATE {TEMPLATE}")))
+                .execute(&admin)
+                .await
+                .expect("create");
             admin.close().await;
             let pool = PgPool::connect(&format!("{server}/{name}")).await.expect("connect");
             // The template may predate this crate's own migrations (e.g. documents_note.format);
@@ -989,18 +992,17 @@ mod tests {
             .await
             .expect("root");
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                        "CREATE TEMP TABLE v AS SELECT * FROM documents_document WHERE id = {root_id}; \
+                "CREATE TEMP TABLE v AS SELECT * FROM documents_document WHERE id = {root_id}; \
                      UPDATE v SET id = nextval(coalesce(pg_get_serial_sequence('documents_document', 'id'), \
                      pg_get_serial_sequence('paperrust_document', 'id'))), root_document_id = {root_id}, \
                      checksum = md5(random()::text), archive_checksum = NULL, archive_serial_number = NULL, filename = NULL, \
                      archive_filename = NULL, version_label = 'old', version_index = (SELECT coalesce(max(version_index), 0) + 1 \
                      FROM documents_document WHERE root_document_id = {root_id}); \
                      INSERT INTO documents_document SELECT * FROM v;"
-                    )
-                    ))
-                .execute(&mut *c)
-                .await
-                .expect("version");
+            )))
+            .execute(&mut *c)
+            .await
+            .expect("version");
             let vid: i32 = sqlx::query_scalar("SELECT id FROM v").fetch_one(&mut *c).await.expect("vid");
             let root = docs::load_live(&mut c, i64::from(root_id)).await.expect("load").expect("root row");
             (root, i64::from(vid))

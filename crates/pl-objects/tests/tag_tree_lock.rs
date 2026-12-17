@@ -24,7 +24,10 @@ const ADMIN_URL: &str = "postgres://paperless:paperless@127.0.0.1:54329/postgres
 async fn recreate_db(name: &str) -> PgPool {
     let admin = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(ADMIN_URL).await.expect("admin connect");
     sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&admin).await.expect("drop");
-    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {name} TEMPLATE paperless_snapshot"))).execute(&admin).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {name} TEMPLATE paperless_snapshot")))
+        .execute(&admin)
+        .await
+        .expect("create");
     admin.close().await;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(6)
@@ -150,7 +153,11 @@ async fn delete_check_sees_a_tag_moved_below_in_the_meantime() {
     assert_eq!(denied.expect_err("foreign descendant").status().as_u16(), 403);
     assert!(objects::any_tag_owned_by_others(&mut tx, &me, &[i64::from(parent), i64::from(foreign)]).await.unwrap());
     tx.rollback().await.unwrap();
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM documents_tag WHERE id = ANY($1)").bind(vec![parent, foreign]).fetch_one(&db).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM documents_tag WHERE id = ANY($1)")
+        .bind(vec![parent, foreign])
+        .fetch_one(&db)
+        .await
+        .unwrap();
     assert_eq!(left, 2, "nothing deleted");
     drop_db(db, DB).await;
 }
@@ -181,8 +188,11 @@ async fn concurrent_reparenting_cannot_build_a_cycle() {
     tx.commit().await.unwrap();
 
     assert_eq!(waiting.await.unwrap(), 400, "refused on the current tree");
-    let parents: Vec<(i32, Option<i32>)> =
-        sqlx::query_as("SELECT id, tn_parent_id FROM documents_tag WHERE id = ANY($1) ORDER BY id").bind(vec![a, b]).fetch_all(&db).await.unwrap();
+    let parents: Vec<(i32, Option<i32>)> = sqlx::query_as("SELECT id, tn_parent_id FROM documents_tag WHERE id = ANY($1) ORDER BY id")
+        .bind(vec![a, b])
+        .fetch_all(&db)
+        .await
+        .unwrap();
     assert_eq!(parents, vec![(a, Some(b)), (b, None)]);
     drop_db(db, DB).await;
 }

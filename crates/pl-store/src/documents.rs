@@ -420,8 +420,13 @@ async fn visible_ids(store: &Store, user: &User, ids: &[i64]) -> DomainResult<Ve
     q.and_where(Expr::col((a(DOC), a("id"))).is_in(ids.iter().copied()));
     restrict(&mut q, user);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let found: HashSet<i64> =
-        sqlx::query_scalar_with::<_, i32, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&store.db).await.map_err(db_err)?.into_iter().map(i64::from).collect();
+    let found: HashSet<i64> = sqlx::query_scalar_with::<_, i32, _>(sqlx::AssertSqlSafe(&*sql), values)
+        .fetch_all(&store.db)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(i64::from)
+        .collect();
     Ok(ids.iter().copied().filter(|i| found.contains(i)).collect())
 }
 

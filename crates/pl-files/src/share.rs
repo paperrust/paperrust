@@ -186,7 +186,9 @@ mod tests {
         assert_eq!(d, "SELECT EXISTS (SELECT 1 FROM (SELECT 7) p(id) WHERE p.id = $1::int8)");
         let b = bundle_shared_sql("SELECT 7");
         assert!(b.starts_with("SELECT NOT EXISTS"));
-        assert!(b.contains("t.sharelinkbundle_id = $1::int8") && b.contains("d.deleted_at IS NULL") && b.contains("d.id NOT IN (SELECT 7)"));
+        assert!(
+            b.contains("t.sharelinkbundle_id = $1::int8") && b.contains("d.deleted_at IS NULL") && b.contains("d.id NOT IN (SELECT 7)")
+        );
     }
 
     /// Lean finding Files F-1: a stored bundle name must not leave the bundle directory, also when

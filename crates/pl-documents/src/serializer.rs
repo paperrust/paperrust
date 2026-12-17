@@ -573,9 +573,19 @@ async fn load_folders(db: &sqlx::PgPool, ids: &[i64], explicit: bool, viewer: &U
     const SELECT: &str = "SELECT EXISTS (SELECT 1 FROM paperrust_folder), coalesce(array_agg(m.document_id::int8), '{}'), \
                           coalesce(array_agg(m.folder_id), '{}') FROM paperrust_document_folder m";
     let (any, docs, folders): (bool, Vec<i64>, Vec<i64>) = if pl_authz::objects::user_is_active_superuser(Some(viewer)) {
-        sqlx::query_as(sqlx::AssertSqlSafe(&*format!("{SELECT} WHERE m.document_id = ANY($1::int4[])"))).bind(&ids32).fetch_one(db).await.map_err(map)?
+        sqlx::query_as(sqlx::AssertSqlSafe(&*format!("{SELECT} WHERE m.document_id = ANY($1::int4[])")))
+            .bind(&ids32)
+            .fetch_one(db)
+            .await
+            .map_err(map)?
     } else {
-        sqlx::query_as(sqlx::AssertSqlSafe(&*folders_sql_restricted(SELECT))).bind(&ids32).bind(viewer.id).bind(folder_subjects(viewer)).fetch_one(db).await.map_err(map)?
+        sqlx::query_as(sqlx::AssertSqlSafe(&*folders_sql_restricted(SELECT)))
+            .bind(&ids32)
+            .bind(viewer.id)
+            .bind(folder_subjects(viewer))
+            .fetch_one(db)
+            .await
+            .map_err(map)?
     };
     if !any && !explicit {
         return Ok(None);

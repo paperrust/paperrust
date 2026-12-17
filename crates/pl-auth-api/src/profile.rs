@@ -56,7 +56,8 @@ pub fn obfuscate(_password: &str) -> String {
 }
 
 /// Text of the 403 for a device token that tries to read or change account credentials.
-pub const DEVICE_CREDENTIALS_DENIED: &str = "A device token cannot read or change the credentials of its account. Sign in with the password.";
+pub const DEVICE_CREDENTIALS_DENIED: &str =
+    "A device token cannot read or change the credentials of its account. Sign in with the password.";
 
 /// Was the request authenticated with a PaperRust device token (`Bearer prt_…`)?
 pub fn is_device_token(auth: &AuthUser) -> bool {

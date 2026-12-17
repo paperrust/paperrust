@@ -280,7 +280,10 @@ mod tests {
         let mut got = accepted_states(&s, now);
         got.sort();
         assert_eq!(got, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
-        assert_eq!(accepted_states(&session(serde_json::json!({"oauth_states": ["a", "", 5, "b"]})), now), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            accepted_states(&session(serde_json::json!({"oauth_states": ["a", "", 5, "b"]})), now),
+            vec!["a".to_string(), "b".to_string()]
+        );
         assert!(accepted_states(&session(serde_json::json!({"oauth_state": ""})), now).is_empty());
         assert!(accepted_states(&session(serde_json::json!({})), now).is_empty());
     }

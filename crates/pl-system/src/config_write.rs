@@ -966,8 +966,10 @@ async fn get_object(state: &AppState, pk: &str) -> Result<i32> {
     let Ok(id) = i32::try_from(pk) else {
         return Err(ApiError::not_found_model("ApplicationConfiguration").into());
     };
-    let exists: Option<i32> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {TABLE} WHERE id = $1"))).bind(id).fetch_optional(state.db()).await?;
+    let exists: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {TABLE} WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(state.db())
+        .await?;
     exists.ok_or_else(|| Error::Api(ApiError::not_found_model("ApplicationConfiguration")))
 }
 

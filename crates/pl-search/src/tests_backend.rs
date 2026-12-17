@@ -333,8 +333,9 @@ fn second_reader_is_current_after_ensure_fresh() {
     let a = SearchBackend::new(settings(&dir, Some("en"), None));
     let b = SearchBackend::new(settings(&dir, Some("en"), None));
     let u = SearchUser { id: 5, group_ids: vec![] };
-    let window =
-        |be: &SearchBackend, w: Option<usize>| be.search_window("report", Some(&u), Some("created"), false, SearchMode::Text, None, w).unwrap();
+    let window = |be: &SearchBackend, w: Option<usize>| {
+        be.search_window("report", Some(&u), Some("created"), false, SearchMode::Text, None, w).unwrap()
+    };
     for be in [&a, &b] {
         be.ensure_fresh().unwrap();
         assert_eq!(window(be, Some(2)).total, 6);

@@ -502,8 +502,11 @@ fn change_permitted_query(user: &User, doc_id: i64) -> sea_query::SelectStatemen
         .and_where(Expr::col((A::new("d"), A::new("id"))).eq(i32::try_from(doc_id).unwrap_or(-1)))
         .and_where(Expr::col((A::new("d"), A::new("deleted_at"))).is_null())
         .and_where(
-            Expr::expr(Expr::cust(r#"COALESCE("d"."root_document_id", "d"."id")"#))
-                .in_subquery(pl_authz::objects::permitted_document_ids(Some(user), "change_document", false)),
+            Expr::expr(Expr::cust(r#"COALESCE("d"."root_document_id", "d"."id")"#)).in_subquery(pl_authz::objects::permitted_document_ids(
+                Some(user),
+                "change_document",
+                false,
+            )),
         );
     q
 }
@@ -523,7 +526,8 @@ async fn actor_may_change(conn: &mut sqlx::PgConnection, actor: i64, doc_id: i64
         return Ok(true);
     }
     let (sql, values) = change_permitted_query(&u, doc_id).build_sqlx(sea_query::PostgresQueryBuilder);
-    let hit: Option<i32> = sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *conn).await.map_err(|e| e.to_string())?;
+    let hit: Option<i32> =
+        sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *conn).await.map_err(|e| e.to_string())?;
     Ok(hit.is_some())
 }
 
@@ -1147,7 +1151,13 @@ pub fn referenced_taxonomy(reviews: &[Value]) -> Vec<(Cat, Vec<i64>)> {
             }
         }
         for cat in Cat::ALL {
-            for id in r.get("suggestions").and_then(|s| s.get(cat.key())).and_then(|k| k.get("existing_ids")).and_then(Value::as_array).into_iter().flatten()
+            for id in r
+                .get("suggestions")
+                .and_then(|s| s.get(cat.key()))
+                .and_then(|k| k.get("existing_ids"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
             {
                 if let Some(id) = id.as_i64() {
                     push(cat, id);
@@ -1180,8 +1190,11 @@ pub fn redact_review(review: &mut Value, visible: &[(Cat, std::collections::Hash
         }
     }
     for cat in Cat::ALL {
-        if let Some(ids) =
-            review.get_mut("suggestions").and_then(|s| s.get_mut(cat.key())).and_then(|k| k.get_mut("existing_ids")).and_then(Value::as_array_mut)
+        if let Some(ids) = review
+            .get_mut("suggestions")
+            .and_then(|s| s.get_mut(cat.key()))
+            .and_then(|k| k.get_mut("existing_ids"))
+            .and_then(Value::as_array_mut)
         {
             ids.retain(|id| id.as_i64().is_some_and(|id| sees(cat, id)));
         }
@@ -1871,7 +1884,10 @@ mod tests {
         assert_eq!(ch[0], review["changes"][0]);
         assert_eq!(ch[1], review["changes"][1], "visible own suggestion stays complete");
         assert_eq!(ch[4], review["changes"][4], "custom field id 9 is not tag 9");
-        assert_eq!(ch[2], json!({"field": "tags", "existing_id": null, "new_name": null, "value": null, "confidence": 1.0, "apply": false, "why": "", "hidden": true}));
+        assert_eq!(
+            ch[2],
+            json!({"field": "tags", "existing_id": null, "new_name": null, "value": null, "confidence": 1.0, "apply": false, "why": "", "hidden": true})
+        );
         assert_eq!(ch[3]["dismissed"], json!(true));
         assert_eq!(ch[3]["hidden"], json!(true));
         assert_eq!(r["suggestions"]["tags"], json!({"existing_ids": [3], "new_names": ["neu"]}));

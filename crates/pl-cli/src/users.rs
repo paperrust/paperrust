@@ -513,7 +513,9 @@ mod tests {
             validate_password_min(pw, None, 16),
             vec!["This password is too short. It must contain at least 16 characters.".to_string()]
         );
-        assert!(validate_password_min("", None, 1).contains(&"This password is too short. It must contain at least 1 character.".to_string()));
+        assert!(
+            validate_password_min("", None, 1).contains(&"This password is too short. It must contain at least 1 character.".to_string())
+        );
     }
 
     /// PR-042/PR-045: an empty or blank `PAPERRUST_ADMIN_PASSWORD` is treated like a missing one.
@@ -521,8 +523,14 @@ mod tests {
     fn empty_admin_password_counts_as_missing() {
         assert_eq!(admin_password(None), None);
         assert_eq!(admin_password(Some(String::new())), None);
-        assert_eq!(admin_password(Some("  	
-".into())), None);
+        assert_eq!(
+            admin_password(Some(
+                "  	
+"
+                .into()
+            )),
+            None
+        );
         assert_eq!(admin_password(Some(" s3cret ".into())), Some(" s3cret ".to_string()));
     }
 
@@ -530,8 +538,10 @@ mod tests {
     /// `DJANGO_SUPERUSER_PASSWORD`: empty or blank means "no usable password", never an empty one.
     #[test]
     fn noinput_blank_password_is_not_used() {
-        for blank in ["", " ", "	
-"] {
+        for blank in [
+            "", " ", "	
+",
+        ] {
             assert_eq!(admin_password(Some(blank.to_string())), None, "{blank:?}");
         }
         assert_eq!(admin_password(Some("pw".into())).as_deref(), Some("pw"));

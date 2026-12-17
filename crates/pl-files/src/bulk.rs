@@ -508,7 +508,8 @@ async fn handle(state: &AppState, headers: &HeaderMap, user: &User, body: &[u8])
     let tz = cx.cfg.tz;
     // The task owns the slot and gives it back with the archive: when the request is cancelled
     // while it runs, tokio drops the result, which removes the file and frees the slot.
-    let built = tokio::task::spawn_blocking(move || build_zip(planned, method, &scratch, tz, &roots, budget.max_bytes).map(|b| (b, slot))).await;
+    let built =
+        tokio::task::spawn_blocking(move || build_zip(planned, method, &scratch, tz, &roots, budget.max_bytes).map(|b| (b, slot))).await;
     let (built, slot) = match built {
         Ok(Ok(v)) => v,
         Ok(Err(BuildError::TooLarge { total, limit })) => {
@@ -795,8 +796,9 @@ mod tests {
     #[test]
     fn unused_or_failed_archives_are_removed() {
         let d = scratch();
-        let built = build_zip(planned(&d, &[("a.txt", 10), ("b.txt", 20)]), Method::Stored, &d.join("scratch"), chrono_tz::UTC, &roots(&d), 0)
-            .unwrap();
+        let built =
+            build_zip(planned(&d, &[("a.txt", 10), ("b.txt", 20)]), Method::Stored, &d.join("scratch"), chrono_tz::UTC, &roots(&d), 0)
+                .unwrap();
         assert!(built.len > 30);
         // Unix unlinks at once, elsewhere the file exists while the result is alive
         assert_eq!(scratch_files(&d), if cfg!(unix) { 0 } else { 1 });

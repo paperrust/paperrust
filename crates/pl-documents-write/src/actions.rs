@@ -630,12 +630,13 @@ pub(crate) async fn merge_as_versions_as(
     // (docs/DATAMODEL-V2.md §6) documents_document is a view with outer joins, on which
     // FOR UPDATE does not work → lock the rows of the native table.
     let table = pl_authz::grants::document_lock_table(&mut tx).await.map_err(|e| e.to_string())?;
-    let locked: Vec<i32> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {table} WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR UPDATE")))
-            .bind(&ids32)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+    let locked: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+        "SELECT id FROM {table} WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR UPDATE"
+    )))
+    .bind(&ids32)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     let mut by_id: HashMap<i64, pl_consumer::db::DocRow> = HashMap::new();
     for id in locked {
         if let Some(d) = docs::load_global(&mut tx, i64::from(id)).await.map_err(|e| e.to_string())? {

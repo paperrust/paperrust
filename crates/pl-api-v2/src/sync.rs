@@ -15,8 +15,8 @@ use axum::extract::{ConnectInfo, Query, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
-use pl_domain::model::{Object, Selection};
 use futures::Stream;
+use pl_domain::model::{Object, Selection};
 use pl_domain::repo::{FeedOp, format_feed_page_cursor, parse_feed_cursor_any};
 use pl_domain::{DomainError, Kind, Principal};
 use serde_json::{Value, json};
@@ -261,7 +261,12 @@ const IDS_PAGE: usize = 20_000;
 /// same bytes `serde_json` writes for that value). `fetch(last_uuid)` reads the page after
 /// `last_uuid`; a page shorter than `limit` is the last one. An error of a later page ends the body
 /// early (the client sees a broken transfer, never a complete-looking short list).
-fn ids_stream<F, Fut>(first: Vec<(Uuid, i64)>, limit: usize, as_of: &Value, fetch: F) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static
+fn ids_stream<F, Fut>(
+    first: Vec<(Uuid, i64)>,
+    limit: usize,
+    as_of: &Value,
+    fetch: F,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static
 where
     F: FnMut(Uuid) -> Fut + Send + 'static,
     Fut: Future<Output = Result<Vec<(Uuid, i64)>, DomainError>> + Send,

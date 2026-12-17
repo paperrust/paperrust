@@ -83,9 +83,11 @@ async fn list(State(n): State<N>, h: HeaderMap, Path(ep): Path<String>, Query(q)
         }
         "users" => vec![json!({"id": 3, "username": "alice", "first_name": "", "last_name": ""}), json!({"id": 4, "username": "bob"})],
         "documents" => {
-            let ids: Option<Vec<i64>> = q.iter().find(|(k, _)| k == "id__in").map(|(_, v)| v.split(',').filter_map(|x| x.parse().ok()).collect());
+            let ids: Option<Vec<i64>> =
+                q.iter().find(|(k, _)| k == "id__in").map(|(_, v)| v.split(',').filter_map(|x| x.parse().ok()).collect());
             let all = docs();
-            let hit: Vec<Value> = all.iter().filter(|d| ids.as_ref().is_none_or(|l| l.contains(&d["id"].as_i64().unwrap()))).cloned().collect();
+            let hit: Vec<Value> =
+                all.iter().filter(|d| ids.as_ref().is_none_or(|l| l.contains(&d["id"].as_i64().unwrap()))).cloned().collect();
             return axum::Json(json!({"count": hit.len(), "next": null, "previous": null, "all": [1, 2], "results": hit})).into_response();
         }
         _ => vec![],
@@ -94,7 +96,11 @@ async fn list(State(n): State<N>, h: HeaderMap, Path(ep): Path<String>, Query(q)
 }
 
 async fn start() -> (N, Running) {
-    let n: N = Arc::new(Mutex::new(Ngx { user_id: 3, permissions: vec!["view_document".into(), "view_correspondent".into()], ..Default::default() }));
+    let n: N = Arc::new(Mutex::new(Ngx {
+        user_id: 3,
+        permissions: vec!["view_document".into(), "view_correspondent".into()],
+        ..Default::default()
+    }));
     let app = Router::new()
         .route("/api/token/", post(token))
         .route("/api/ui_settings/", get(ui_settings))

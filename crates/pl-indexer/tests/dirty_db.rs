@@ -51,7 +51,8 @@ async fn rebuild_keeps_a_mark_committed_after_its_snapshot() {
     let seen = dirty::snapshot(&pool).await.unwrap().expect("migration present");
     assert_eq!(seen.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2]);
     tx1.commit().await.unwrap();
-    let rows: Vec<(i64, i64)> = sqlx::query_as("SELECT doc_id, seq FROM paperrust_search_dirty ORDER BY doc_id").fetch_all(&pool).await.unwrap();
+    let rows: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT doc_id, seq FROM paperrust_search_dirty ORDER BY doc_id").fetch_all(&pool).await.unwrap();
     assert!(rows[0].1 < rows[1].1, "document 1 has the smaller seq although it committed later");
 
     // the rebuild ends

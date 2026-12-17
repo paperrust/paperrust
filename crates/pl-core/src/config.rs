@@ -387,11 +387,19 @@ pub const OWN_SETTINGS: &[OwnSetting] = &[
     own("PAPERRUST_UPLOAD_PARALLEL", false, "gleichzeitig angenommene Uploads, je für neue Dokumente und neue Versionen (Standard 4)"),
     own("PAPERRUST_BULK_DOWNLOAD_MAX_BYTES", false, "größte Summe der Dateien eines Sammel-Downloads in Bytes (Standard 8 GiB, 0 = keine)"),
     own("PAPERRUST_BULK_DOWNLOAD_MAX_PARALLEL", false, "gleichzeitige Sammel-Downloads (Standard 2)"),
-    own("PAPERRUST_MIN_FREE_BYTES", false, "freier Speicher, unter dem Uploads (507) und Verarbeitung pausieren, in Bytes (Standard 1 GiB, 0 = aus)"),
+    own(
+        "PAPERRUST_MIN_FREE_BYTES",
+        false,
+        "freier Speicher, unter dem Uploads (507) und Verarbeitung pausieren, in Bytes (Standard 1 GiB, 0 = aus)",
+    ),
     own("PAPERRUST_SETTINGS_PASSPHRASE", false, "Passphrase für `manage settings export`/`import` (nur Kommandozeile)"),
     own("PAPERRUST_OLD_SECRET_KEY", false, "früherer SECRET_KEY für `manage settings rekey` (nur Kommandozeile)"),
     own("PAPERRUST_MAX_CONNECTIONS", false, "gleichzeitig offene Verbindungen des Servers (Standard 2048, mindestens 16)"),
-    own("PAPERRUST_MAX_CONNECTIONS_PER_IP", false, "gleichzeitig offene Verbindungen je Adresse (Standard 128, 0 = aus; Loopback und vertraute Proxys ausgenommen)"),
+    own(
+        "PAPERRUST_MAX_CONNECTIONS_PER_IP",
+        false,
+        "gleichzeitig offene Verbindungen je Adresse (Standard 128, 0 = aus; Loopback und vertraute Proxys ausgenommen)",
+    ),
     own("PAPERRUST_MAX_REQUESTS_IN_FLIGHT", false, "gleichzeitig bearbeitete Anfragen, darüber 503 (Standard 512, mindestens 16)"),
     own("PAPERRUST_BODY_MIN_RATE", false, "Mindestrate für Anfragekörper in Bytes/s nach der ersten Minute (Standard 16384, 0 = aus)"),
 ];
@@ -506,9 +514,8 @@ pub fn vars_from(
         for (k, v) in layer {
             // `PAPERRUST_X` of a lower layer must not shadow `PAPERLESS_X` of a higher one
             // (readers of the map look for the primary name first).
-            let upstream_set = k
-                .strip_prefix(PREFIX)
-                .is_some_and(|rest| !is_own_setting(k) && m.contains_key(&format!("{UPSTREAM_PREFIX}{rest}")));
+            let upstream_set =
+                k.strip_prefix(PREFIX).is_some_and(|rest| !is_own_setting(k) && m.contains_key(&format!("{UPSTREAM_PREFIX}{rest}")));
             if !upstream_set && !candidates(k).iter().any(|n| m.contains_key(n)) {
                 m.insert(k.clone(), v.clone());
             }
@@ -1932,7 +1939,8 @@ mod tests {
     /// lowest layer (environment > database > file).
     #[test]
     fn var_reads_the_file_layer_last() {
-        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let map =
+            |pairs: &[(&str, &str)]| -> BTreeMap<String, String> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
         let file = map(&[("PAPERRUST_ZZ_F_A", "file"), ("PAPERLESS_ZZ_F_B", "file"), ("PAPERLESS_ZZ_F_C", "file")]);
         let overlay = map(&[("PAPERLESS_ZZ_F_B", "db")]);
         let process = map(&[("PAPERLESS_ZZ_F_C", "proc")]);

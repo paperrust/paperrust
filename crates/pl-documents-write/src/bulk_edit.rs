@@ -823,7 +823,8 @@ pub async fn execute(conn: &mut PgConnection, doc_ids: &[i64], params: &Params, 
                     .and_where(Expr::col(a("tag_id")).is_in(i32s(add_set.iter().copied())))
                     .to_owned();
                 let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-                let existing: HashSet<(i32, i32)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?.into_iter().collect();
+                let existing: HashSet<(i32, i32)> =
+                    sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?.into_iter().collect();
                 let mut pairs = Vec::new();
                 for d in &affected {
                     for t in &add_set {
@@ -1005,7 +1006,11 @@ mod tests {
     #[test]
     fn manual_run_names_its_user() {
         let mut tasks = vec![
-            Task::new(RUN_WORKFLOWS_FOR_DOCUMENTS, json!({"document_ids": [1], "workflow_id": 2, "filter_documents": true}), TriggerSource::Manual),
+            Task::new(
+                RUN_WORKFLOWS_FOR_DOCUMENTS,
+                json!({"document_ids": [1], "workflow_id": 2, "filter_documents": true}),
+                TriggerSource::Manual,
+            ),
             bulk_update(vec![1]),
         ];
         name_actor(&mut tasks, 7);

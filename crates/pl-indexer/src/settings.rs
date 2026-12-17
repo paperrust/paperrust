@@ -171,7 +171,9 @@ fn is_whoosh_file_name(name: &str) -> bool {
 
 /// Bookkeeping files of the index itself (everything except segment files).
 fn is_index_control_name(name: &str) -> bool {
-    matches!(name, "meta.json" | ".managed.json" | ".tantivy-writer.lock" | ".tantivy-meta.lock") || name == SETTINGS_FILE || name == REBUILD_MARKER
+    matches!(name, "meta.json" | ".managed.json" | ".tantivy-writer.lock" | ".tantivy-meta.lock")
+        || name == SETTINGS_FILE
+        || name == REBUILD_MARKER
 }
 
 /// Files tantivy itself lists as managed in `index_dir` (`.managed.json`): plain file names only.
@@ -439,7 +441,10 @@ mod tests {
         assert!(settings_mismatch(dir.path(), Some("en")));
         write_sentinels(dir.path(), Some("en")).unwrap();
         let raw = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert_eq!(raw, format!("{{\"schema_version\": {SCHEMA_VERSION}, \"language\": \"en\", \"schema_fingerprint\": \"{REFERENCE_FINGERPRINT}\"}}"));
+        assert_eq!(
+            raw,
+            format!("{{\"schema_version\": {SCHEMA_VERSION}, \"language\": \"en\", \"schema_fingerprint\": \"{REFERENCE_FINGERPRINT}\"}}")
+        );
         assert!(!settings_mismatch(dir.path(), Some("en")));
         assert!(settings_mismatch(dir.path(), Some("de")));
         assert!(settings_mismatch(dir.path(), None));

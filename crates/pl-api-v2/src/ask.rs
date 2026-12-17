@@ -330,7 +330,8 @@ async fn visible_contents(pool: &sqlx::PgPool, user_id: i64, ids: &[i64]) -> Res
     }
     let visible = pl_store::visible_ids_sql_for(&user, pl_domain::Kind::Document);
     let ids32: Vec<i32> = ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
-    let rows: Vec<(i64, String, NaiveDate)> = sqlx::query_as(sqlx::AssertSqlSafe(&*visible_contents_sql(&visible))).bind(&ids32).fetch_all(pool).await?;
+    let rows: Vec<(i64, String, NaiveDate)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(&*visible_contents_sql(&visible))).bind(&ids32).fetch_all(pool).await?;
     Ok(rows.into_iter().map(|(i, c, d)| (i, (c, d))).collect())
 }
 

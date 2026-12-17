@@ -229,7 +229,8 @@ async fn audit_fixes_against_the_database() {
     let (a, b) = tokio::join!(send(&app, "POST", &form_url, &mut j1, Some(&f1)), send(&app, "POST", &form_url, &mut j2, Some(&f2)));
     let wins = [&a, &b].iter().filter(|r| r.status == StatusCode::FOUND).count();
     assert_eq!(wins, 1, "exactly one reset may succeed ({} / {})", a.status, b.status);
-    let stored: String = sqlx::query_scalar("SELECT password::text FROM auth_user WHERE id = $1").bind(rita).fetch_one(&db).await.expect("pw");
+    let stored: String =
+        sqlx::query_scalar("SELECT password::text FROM auth_user WHERE id = $1").bind(rita).fetch_one(&db).await.expect("pw");
     let winner = if a.status == StatusCode::FOUND { "Erstes-Kennwort-2031!" } else { "Zweites-Kennwort-2031!" };
     assert!(pl_authz::hashers::verify_password(winner, &stored).is_correct, "the stored password is the winner's");
     // the key is used up
@@ -249,8 +250,18 @@ async fn audit_fixes_against_the_database() {
     let p1 = send(&app, "GET", "/accounts/signup/", &mut s1, None).await;
     let p2 = send(&app, "GET", "/accounts/signup/", &mut s2, None).await;
     let (c1, c2) = (csrf_from(&p1.body), csrf_from(&p2.body));
-    let u1 = [("csrfmiddlewaretoken", c1.as_str()), ("username", "erste"), ("password1", "Erstes-Kennwort-2031!"), ("password2", "Erstes-Kennwort-2031!")];
-    let u2 = [("csrfmiddlewaretoken", c2.as_str()), ("username", "zweite"), ("password1", "Zweites-Kennwort-2031!"), ("password2", "Zweites-Kennwort-2031!")];
+    let u1 = [
+        ("csrfmiddlewaretoken", c1.as_str()),
+        ("username", "erste"),
+        ("password1", "Erstes-Kennwort-2031!"),
+        ("password2", "Erstes-Kennwort-2031!"),
+    ];
+    let u2 = [
+        ("csrfmiddlewaretoken", c2.as_str()),
+        ("username", "zweite"),
+        ("password1", "Zweites-Kennwort-2031!"),
+        ("password2", "Zweites-Kennwort-2031!"),
+    ];
     let (a, b) = tokio::join!(
         send(&app, "POST", "/accounts/signup/", &mut s1, Some(&u1)),
         send(&app, "POST", "/accounts/signup/", &mut s2, Some(&u2))
@@ -259,7 +270,8 @@ async fn audit_fixes_against_the_database() {
         sqlx::query_as("SELECT username::text, is_superuser FROM auth_user ORDER BY id").fetch_all(&db).await.expect("users");
     assert_eq!(created.len(), 1, "exactly one account ({} / {}): {created:?}", a.status, b.status);
     assert!(created[0].1, "the one account is the administrator");
-    let (redirects, closed) = ([&a, &b].iter().filter(|r| r.status == StatusCode::FOUND).count(), [&a, &b].iter().filter(|r| r.status == StatusCode::OK).count());
+    let (redirects, closed) =
+        ([&a, &b].iter().filter(|r| r.status == StatusCode::FOUND).count(), [&a, &b].iter().filter(|r| r.status == StatusCode::OK).count());
     assert_eq!((redirects, closed), (1, 1), "one signup completes, the other gets the closed-registration page");
 
     db.close().await;

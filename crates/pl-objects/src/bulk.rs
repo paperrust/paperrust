@@ -276,20 +276,24 @@ pub async fn post(State(state): State<AppState>, ctx: RequestContext, auth: Auth
                 && (!merge || o.is_some())
             {
                 let only_unowned = if merge { " AND owner_id IS NULL" } else { "" };
-                sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE {} SET owner_id = $1::integer WHERE id = ANY($2::bigint[]){only_unowned}", kind.table())))
-                    .bind(o.map(|x| x as i32))
-                    .bind(&object_ids)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                    "UPDATE {} SET owner_id = $1::integer WHERE id = ANY($2::bigint[]){only_unowned}",
+                    kind.table()
+                )))
+                .bind(o.map(|x| x as i32))
+                .bind(&object_ids)
+                .execute(&mut *tx)
+                .await?;
             }
             if let Some(spec) = &permissions {
-                let existing: Vec<i64> = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {} WHERE id = ANY($1::bigint[]) ORDER BY id", kind.table())))
-                    .bind(&object_ids)
-                    .fetch_all(&mut *tx)
-                    .await?
-                    .iter()
-                    .map(|r| r.try_get::<i32, _>(0).map(i64::from))
-                    .collect::<Result<_, _>>()?;
+                let existing: Vec<i64> =
+                    sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {} WHERE id = ANY($1::bigint[]) ORDER BY id", kind.table())))
+                        .bind(&object_ids)
+                        .fetch_all(&mut *tx)
+                        .await?
+                        .iter()
+                        .map(|r| r.try_get::<i32, _>(0).map(i64::from))
+                        .collect::<Result<_, _>>()?;
                 owned::set_permissions_for_objects(&mut tx, spec, kind.model(), &existing, merge).await.map_err(drf::auth)?;
             }
             if audit_on {

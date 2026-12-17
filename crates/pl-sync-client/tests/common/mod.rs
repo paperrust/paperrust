@@ -519,7 +519,8 @@ async fn v1_list(State(m): State<M>, h: HeaderMap, Path(ep): Path<String>) -> Re
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     if denied {
-        return (StatusCode::FORBIDDEN, axum::Json(json!({"detail": "You do not have permission to perform this action."}))).into_response();
+        return (StatusCode::FORBIDDEN, axum::Json(json!({"detail": "You do not have permission to perform this action."})))
+            .into_response();
     }
     axum::Json(json!({"count": 1, "next": null, "previous": null, "results": [{"id": 99, "from_server_for": user}]})).into_response()
 }

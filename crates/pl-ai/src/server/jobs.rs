@@ -206,10 +206,11 @@ pub async fn preview(State(state): State<AppState>, ctx: RequestContext, auth: A
 pub async fn list(State(state): State<AppState>, ctx: RequestContext, auth: AuthUser) -> Result<Response, ApiError> {
     require_superuser(&auth)?;
     mark_stale(&state).await;
-    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {JOB_COLUMNS} FROM paperrust_ai_job ORDER BY created DESC, id DESC LIMIT 20")))
-        .fetch_all(state.db())
-        .await
-        .map_err(storage_err)?;
+    let rows =
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {JOB_COLUMNS} FROM paperrust_ai_job ORDER BY created DESC, id DESC LIMIT 20")))
+            .fetch_all(state.db())
+            .await
+            .map_err(storage_err)?;
     let results: Vec<Value> = rows.iter().map(job_json).collect();
     Ok(Drf::ok(json!({"count": results.len(), "results": results})).indent(ctx.negotiation.indent).into_response())
 }
@@ -588,7 +589,8 @@ async fn run_job_leased(state: &AppState, id: i64, lease: uuid::Uuid) -> Result<
         let mut q = filter_query(&user, &f, last);
         q.limit(1);
         let (sql, values) = q.build_sqlx(sea_query::PostgresQueryBuilder);
-        let next: Option<i32> = sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(state.db()).await.map_err(|e| e.to_string())?;
+        let next: Option<i32> =
+            sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(state.db()).await.map_err(|e| e.to_string())?;
         let Some(doc) = next.map(i64::from) else { break };
         let left_before = budget_left(cfg.rs.auto_max_new_objects, used);
         let mut left = left_before;
@@ -771,7 +773,8 @@ mod tests {
             7
         };
         let run = with_heartbeat(slow, std::time::Duration::from_millis(10), std::future::pending::<bool>);
-        let (out, held) = tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("work finished despite a hanging heartbeat");
+        let (out, held) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("work finished despite a hanging heartbeat");
         assert_eq!((out, held), (7, true));
     }
 

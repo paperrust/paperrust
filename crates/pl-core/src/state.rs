@@ -250,9 +250,10 @@ pub fn pg_connect_options(db: &DbConfig) -> PgConnectOptions {
 /// (`pl-cli`) builds its own connections without these options.
 pub fn session_timeouts(config: &Config) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
-    for (env, guc) in
-        [("PAPERRUST_DB_STATEMENT_TIMEOUT", "statement_timeout"), ("PAPERRUST_DB_IDLE_IN_TRANSACTION_TIMEOUT", "idle_in_transaction_session_timeout")]
-    {
+    for (env, guc) in [
+        ("PAPERRUST_DB_STATEMENT_TIMEOUT", "statement_timeout"),
+        ("PAPERRUST_DB_IDLE_IN_TRANSACTION_TIMEOUT", "idle_in_transaction_session_timeout"),
+    ] {
         if let Some(secs) = config.env.int(env).ok().flatten().filter(|v| *v > 0) {
             out.push((guc, format!("{}s", secs.min(86_400))));
         }

@@ -490,7 +490,8 @@ impl FileCache {
             replica.touch_file(&key, variant).await?;
             return Ok(Fetched::Unchanged);
         }
-        let header = |r: &reqwest::Response, n: reqwest::header::HeaderName| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let header =
+            |r: &reqwest::Response, n: reqwest::header::HeaderName| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
         // Continue only if the answer really is the rest of **this** partial file: same start, same
         // strong validator, up to the end. Anything else (other slice, other version, cache in
         // between) → drop the partial file and load the whole file again.
@@ -512,7 +513,11 @@ impl FileCache {
                     total = t;
                 }
                 None => {
-                    tracing::warn!(doc = key.as_str(), variant, "partial answer does not match the partial file; loading the whole file again");
+                    tracing::warn!(
+                        doc = key.as_str(),
+                        variant,
+                        "partial answer does not match the partial file; loading the whole file again"
+                    );
                     drop(resp);
                     resp = remote.file(doc, &key, variant, None, None).await?;
                     status = resp.status().as_u16();

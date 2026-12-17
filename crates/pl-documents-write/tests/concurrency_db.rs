@@ -351,7 +351,11 @@ async fn empty_trash_spares_a_document_restored_meanwhile() {
     let pool = fresh_db(&server, name, 4).await;
     let id = live_doc_ids(&pool).await[0];
     let table = pl_authz::grants::document_lock_table(&mut pool.acquire().await.expect("conn")).await.expect("table");
-    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE {table} SET deleted_at = now() WHERE id = $1"))).bind(id as i32).execute(&pool).await.expect("trash");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE {table} SET deleted_at = now() WHERE id = $1")))
+        .bind(id as i32)
+        .execute(&pool)
+        .await
+        .expect("trash");
 
     // the restore: holds the row, not yet committed
     let mut restore = pool.begin().await.expect("restore tx");

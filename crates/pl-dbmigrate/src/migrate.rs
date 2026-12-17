@@ -892,7 +892,8 @@ async fn verify_target(
     prep: &Prep,
 ) -> Result<()> {
     for (i, table) in tables.iter().enumerate() {
-        let target_rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM public.\"{}\"", table.name))).fetch_one(&mut *t).await?;
+        let target_rows: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM public.\"{}\"", table.name))).fetch_one(&mut *t).await?;
         let (th, _) = target_hash(table, t, false).await?;
         let tr = &mut report.tables[i];
         tr.target_rows = Some(target_rows);
@@ -943,8 +944,9 @@ async fn verify_target(
 
     // Sequences: next value > max(id)
     for (table, col, seq) in sequences(t).await? {
-        let max: Option<i64> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT max(\"{col}\")::bigint FROM public.\"{table}\""))).fetch_one(&mut *t).await?;
+        let max: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT max(\"{col}\")::bigint FROM public.\"{table}\"")))
+            .fetch_one(&mut *t)
+            .await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT last_value, is_called FROM {seq}"))).fetch_one(&mut *t).await?;
         let last: i64 = row.try_get(0)?;
         let called: bool = row.try_get(1)?;

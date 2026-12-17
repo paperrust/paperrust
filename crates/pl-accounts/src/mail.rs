@@ -258,7 +258,12 @@ mod tests {
         assert_eq!(prefixed_subject_with(Some(""), "PaperRust", "Hallo"), "Hallo");
         assert_eq!(prefixed_subject_with(Some("  "), "PaperRust", "Hallo"), "Hallo");
         // a line break in the setting cannot add a header: `render` folds header values onto one line
-        let m = Mail { from: "a@x".into(), to: "b@y".into(), subject: prefixed_subject_with(Some("X\r\nBcc: c@z "), "S", "Hi"), body: "t".into() };
+        let m = Mail {
+            from: "a@x".into(),
+            to: "b@y".into(),
+            subject: prefixed_subject_with(Some("X\r\nBcc: c@z "), "S", "Hi"),
+            body: "t".into(),
+        };
         let t = chrono::DateTime::parse_from_rfc3339("2026-11-08T07:22:19Z").unwrap().with_timezone(&chrono::Utc);
         let raw = render(&m, t, "1.2@h");
         assert!(!raw.contains("\r\nBcc:"), "{raw}");
@@ -333,7 +338,12 @@ mod tests {
     async fn send_rejects_unsafe_recipient() {
         let env = pl_core::config::Env::from_pairs([("PAPERLESS_SECRET_KEY", "unit-test-only-secret-key-0123456789abcdef")]);
         let s = Settings::from_core(&pl_core::Config::from_env_map(env).expect("config"));
-        let m = Mail { from: "a@localhost".into(), to: "b@example.invalid\r\nRCPT TO:<c@example.invalid>".into(), subject: "x".into(), body: "y".into() };
+        let m = Mail {
+            from: "a@localhost".into(),
+            to: "b@example.invalid\r\nRCPT TO:<c@example.invalid>".into(),
+            subject: "x".into(),
+            body: "y".into(),
+        };
         assert_eq!(send(&s, &m).await, Err("recipient address rejected".to_string()));
     }
 

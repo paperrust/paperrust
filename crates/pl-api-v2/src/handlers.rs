@@ -249,7 +249,12 @@ mod tests {
     /// PR-166: a feed whose capture is disabled is not advertised; PR-007: `min_cursor` carries the instance.
     #[test]
     fn server_body_reflects_the_feed_state() {
-        let meta = pl_domain::repo::FeedMeta { server_uuid: "3f2b8c1e-9d4a-4c55-8a10-000000000001".into(), perm_epoch: 4, min_cursor: 7, last_seq: 9 };
+        let meta = pl_domain::repo::FeedMeta {
+            server_uuid: "3f2b8c1e-9d4a-4c55-8a10-000000000001".into(),
+            perm_epoch: 4,
+            min_cursor: 7,
+            last_seq: 9,
+        };
         let on = server_body(true, true, Some(&meta));
         assert!(on["features"].as_array().unwrap().contains(&json!("sync")));
         assert_eq!(on["min_cursor"], "c2.3f2b8c1e9d4a.7");

@@ -55,7 +55,11 @@ pub fn is_large_page(page_size: u64) -> bool {
 
 /// Run blocking work under a slot of `gate` (the slot moves into the task, so a cancelled request
 /// keeps it until the work ends). `what` names the task in the 500 log text.
-pub async fn spawn_gated<T: Send + 'static>(gate: &'static Gate, what: &'static str, f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+pub async fn spawn_gated<T: Send + 'static>(
+    gate: &'static Gate,
+    what: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> ApiResult<T> {
     let slot = gate.enter().await?;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;

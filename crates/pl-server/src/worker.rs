@@ -681,10 +681,17 @@ pub enum ManualRun {
 ///   Documents dropped here are logged with the user id.
 /// * Jobs without `actor_id` (queued by the system for deferred AI conditions, or by an older
 ///   version) only get the workflow check.
-pub async fn manual_run_gate(pool: &sqlx::PgPool, actor: Option<i64>, workflow_id: i64, document_ids: &[i64]) -> Result<ManualRun, TaskError> {
+pub async fn manual_run_gate(
+    pool: &sqlx::PgPool,
+    actor: Option<i64>,
+    workflow_id: i64,
+    document_ids: &[i64],
+) -> Result<ManualRun, TaskError> {
     let db = |e: sqlx::Error| TaskError::fail("OperationalError", e.to_string());
     let enabled: Option<bool> = match i32::try_from(workflow_id) {
-        Ok(id) => sqlx::query_scalar("SELECT enabled FROM documents_workflow WHERE id = $1").bind(id).fetch_optional(pool).await.map_err(db)?,
+        Ok(id) => {
+            sqlx::query_scalar("SELECT enabled FROM documents_workflow WHERE id = $1").bind(id).fetch_optional(pool).await.map_err(db)?
+        }
         Err(_) => None,
     };
     if enabled == Some(false) {
@@ -701,9 +708,8 @@ pub async fn manual_run_gate(pool: &sqlx::PgPool, actor: Option<i64>, workflow_i
     let ids32: Vec<i32> = document_ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
     let permitted =
         pl_authz::objects::permitted_document_ids(Some(&user), "change_document", false).to_string(sea_query::PostgresQueryBuilder);
-    let sql = format!(
-        "SELECT id FROM documents_document WHERE id = ANY($1) AND (owner_id = $2 OR owner_id IS NULL) AND id IN ({permitted})"
-    );
+    let sql =
+        format!("SELECT id FROM documents_document WHERE id = ANY($1) AND (owner_id = $2 OR owner_id IS NULL) AND id IN ({permitted})");
     let allowed: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(&*sql))
         .bind(&ids32)
         .bind(i32::try_from(actor).map_err(|_| TaskError::fail("TypeError", "actor_id out of range"))?)

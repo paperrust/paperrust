@@ -492,7 +492,10 @@ mod tests {
         assert_eq!(verify_password("x", "pbkdf2_sha256$4000000000$seasalt1234567890abcde$AAAA"), no);
         assert_eq!(verify_password("x", &format!("pbkdf2_sha1${}$seasalt1234567890abcde$AAAA", MAX_PBKDF2_ITERATIONS + 1)), no);
         // argon2: m within the memory bound, but 4 000 000 000 passes
-        assert!(!check_password("x", "argon2$argon2id$v=19$m=65536,t=4000000000,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"));
+        assert!(!check_password(
+            "x",
+            "argon2$argon2id$v=19$m=65536,t=4000000000,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"
+        ));
         assert!(!check_password("x", "argon2$argon2id$v=19$m=8,t=1,p=4000000$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"));
         // bcrypt cost 31 = 2^31 rounds
         assert!(!check_password("U*U", "bcrypt_sha256$$2b$31$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"));

@@ -50,19 +50,27 @@ fn account_from(r: &sqlx::postgres::PgRow) -> Result<Account, sqlx::Error> {
 pub async fn accounts(pool: &PgPool, ids: Option<&[i32]>) -> Result<Vec<Account>, sqlx::Error> {
     let rows = match ids {
         Some(ids) => {
-            sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount WHERE id = ANY($1) ORDER BY id")))
-                .bind(ids)
+            sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                "SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount WHERE id = ANY($1) ORDER BY id"
+            )))
+            .bind(ids)
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount ORDER BY id")))
                 .fetch_all(pool)
                 .await?
         }
-        None => sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount ORDER BY id"))).fetch_all(pool).await?,
     };
     rows.iter().map(account_from).collect()
 }
 
 pub async fn account(pool: &PgPool, id: i32) -> Result<Option<Account>, sqlx::Error> {
-    let r =
-        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount WHERE id = $1"))).bind(id).fetch_optional(pool).await?;
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
     r.as_ref().map(account_from).transpose()
 }
 
@@ -237,7 +245,11 @@ pub const STATUS_PENDING: &str = "PENDING";
 
 /// Remove a reservation whose chord could not be queued.
 pub async fn delete_processed(pool: &PgPool, id: i32) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM paperless_mail_processedmail WHERE id = $1 AND status = $2").bind(id).bind(STATUS_PENDING).execute(pool).await?;
+    sqlx::query("DELETE FROM paperless_mail_processedmail WHERE id = $1 AND status = $2")
+        .bind(id)
+        .bind(STATUS_PENDING)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -254,19 +266,19 @@ pub enum Finalized {
 
 /// Close the reservation: PENDING → `status`/`error`, `processed = now`.
 pub async fn finalize_processed(pool: &PgPool, id: i32, status: &str, error: Option<&str>) -> Result<Finalized, sqlx::Error> {
-    let done =
-        sqlx::query("UPDATE paperless_mail_processedmail SET status = $2, error = $3, processed = $4 WHERE id = $1 AND status = $5")
-            .bind(id)
-            .bind(status)
-            .bind(error)
-            .bind(now_micros())
-            .bind(STATUS_PENDING)
-            .execute(pool)
-            .await?;
+    let done = sqlx::query("UPDATE paperless_mail_processedmail SET status = $2, error = $3, processed = $4 WHERE id = $1 AND status = $5")
+        .bind(id)
+        .bind(status)
+        .bind(error)
+        .bind(now_micros())
+        .bind(STATUS_PENDING)
+        .execute(pool)
+        .await?;
     if done.rows_affected() > 0 {
         return Ok(Finalized::Updated);
     }
-    let exists: Option<(i32,)> = sqlx::query_as("SELECT id FROM paperless_mail_processedmail WHERE id = $1").bind(id).fetch_optional(pool).await?;
+    let exists: Option<(i32,)> =
+        sqlx::query_as("SELECT id FROM paperless_mail_processedmail WHERE id = $1").bind(id).fetch_optional(pool).await?;
     Ok(if exists.is_some() { Finalized::AlreadyFinal } else { Finalized::Missing })
 }
 

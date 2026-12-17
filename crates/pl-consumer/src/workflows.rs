@@ -897,9 +897,10 @@ pub type PostCommitTask = (String, serde_json::Map<String, Value>);
 /// them in the ingestion transaction, so a redelivered consume task can still queue them).
 pub fn post_commit_tasks(outcome: &RunOutcome) -> Vec<PostCommitTask> {
     let deferred = outcome.deferred.iter().map(|d| (crate::manual::RUN_WORKFLOWS_FOR_DOCUMENTS.to_string(), deferred_kwargs(d)));
-    let ai = outcome.ai_suggestions.iter().map(|(action_id, document_id)| {
-        (APPLY_AI_SUGGESTIONS_TASK.to_string(), ai_suggestions_kwargs(*action_id, *document_id))
-    });
+    let ai = outcome
+        .ai_suggestions
+        .iter()
+        .map(|(action_id, document_id)| (APPLY_AI_SUGGESTIONS_TASK.to_string(), ai_suggestions_kwargs(*action_id, *document_id)));
     deferred.chain(ai).collect()
 }
 
@@ -1314,12 +1315,13 @@ async fn apply_assignment_to_document(
                         && let Ok(expr) = db::custom_value_expr(&f.data_type, &value)
                     {
                         // W7: `instance.save()` → auditlog `log_update` (old value from the DB)
-                        let old: Option<Value> =
-                            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT to_jsonb({col_name}) FROM documents_customfieldinstance WHERE id = $1")))
-                                .bind(inst_id)
-                                .fetch_optional(&mut *conn)
-                                .await?
-                                .flatten();
+                        let old: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+                            "SELECT to_jsonb({col_name}) FROM documents_customfieldinstance WHERE id = $1"
+                        )))
+                        .bind(inst_id)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                        .flatten();
                         let q = Query::update()
                             .table(a("documents_customfieldinstance"))
                             .value(a(col_name), expr)

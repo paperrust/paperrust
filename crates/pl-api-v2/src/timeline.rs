@@ -170,7 +170,8 @@ pub async fn upcoming(State(state): State<AppState>, Caller(p): Caller, Query(q)
     let lanes = lanes_filter(&q)?;
     let c = ctx(&state, &p).await?;
     let (areas, _) = lane_areas(&state, &p).await?;
-    let window = build::DateWindow { from: today - chrono::Duration::days(overdue), to: today + chrono::Duration::days(days), spans: false };
+    let window =
+        build::DateWindow { from: today - chrono::Duration::days(overdue), to: today + chrono::Duration::days(days), spans: false };
     let (items, docs) = load_items(&state, &p, &c, None, window).await?;
     let up = build::upcoming(items, &docs, &areas, today, days, overdue, lanes.as_ref(), include_done);
     Ok(json(&json!({ "today": today, "days": days, "overdue_days": overdue, "items": up })))

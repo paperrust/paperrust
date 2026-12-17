@@ -295,9 +295,19 @@ pub async fn grantees(db: &PgPool, model: Model, ct: i32, pks: &[i32]) -> ApiRes
                 let sql = format!(
                     "SELECT x.object_id::text, p.codename, abs(x.subject)::int4 FROM paperrust_grant x                      JOIN auth_permission p ON p.id = x.perm_id                      WHERE x.ct = $1 AND p.content_type_id = $1 AND x.subject {sign}                        AND p.codename = ANY($2) AND x.object_id = ANY($3) ORDER BY abs(x.subject)"
                 );
-                sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ct).bind(vec![view.clone(), change.clone()]).bind(&pk_ids).fetch_all(db).await?
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                    .bind(ct)
+                    .bind(vec![view.clone(), change.clone()])
+                    .bind(&pk_ids)
+                    .fetch_all(db)
+                    .await?
             } else {
-                sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ct).bind(vec![view.clone(), change.clone()]).bind(&pk_strs).fetch_all(db).await?
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                    .bind(ct)
+                    .bind(vec![view.clone(), change.clone()])
+                    .bind(&pk_strs)
+                    .fetch_all(db)
+                    .await?
             };
             for (opk, codename, ident) in rows {
                 let Ok(pk) = opk.parse::<i32>() else { continue };
@@ -663,7 +673,8 @@ pub async fn resolve_pk_on(db: &mut sqlx::PgConnection, table: &str, v: &Value) 
         drf::PkLookup::OutOfRange => Err(drf::pk_does_not_exist(v)),
         drf::PkLookup::Id(id) => {
             let sql = format!("SELECT id FROM {table} WHERE id = $1");
-            let row: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(id).fetch_optional(db).await.map_err(|_| drf::pk_does_not_exist(v))?;
+            let row: Option<(i32,)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(id).fetch_optional(db).await.map_err(|_| drf::pk_does_not_exist(v))?;
             row.map(|r| r.0).ok_or_else(|| drf::pk_does_not_exist(v))
         }
     }
@@ -694,8 +705,11 @@ pub async fn resolve_pks_on(db: &mut sqlx::PgConnection, table: &str, items: &[V
         Default::default()
     } else {
         let sql = format!("SELECT id FROM {table} WHERE id = ANY($1)");
-        let rows: Vec<(i32,)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(&candidates).fetch_all(db).await.map_err(|_| drf::pk_does_not_exist(&items[0]))?;
+        let rows: Vec<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+            .bind(&candidates)
+            .fetch_all(db)
+            .await
+            .map_err(|_| drf::pk_does_not_exist(&items[0]))?;
         rows.into_iter().map(|r| r.0).collect()
     };
     resolve_in_order(items, lookups, &existing)

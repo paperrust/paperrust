@@ -617,13 +617,7 @@ mod tests {
             Ok((f64::from(self.w), f64::from(self.h)))
         }
         fn render(&self, _index: usize, dpi: f64, _gray: bool) -> pl_ocr::Result<pl_ocr::render::Raster> {
-            Ok(pl_ocr::render::Raster {
-                width: self.w,
-                height: self.h,
-                channels: 1,
-                data: vec![255; (self.w * self.h) as usize],
-                dpi,
-            })
+            Ok(pl_ocr::render::Raster { width: self.w, height: self.h, channels: 1, data: vec![255; (self.w * self.h) as usize], dpi })
         }
     }
 
@@ -650,7 +644,8 @@ mod tests {
         let (w, h) = upscaled_dims(10_000, 10_000, 4.0).unwrap();
         assert!((10_000..=20_000).contains(&w) && w == h, "{w}x{h}");
         assert!(u64::from(w) * u64::from(h) > MAX_RENDER_PIXELS / 2, "as large as allowed: {w}x{h}");
-        for (w, h, f) in [(10_000, 10_000, 4.0), (30_000, 9_000, 3.0), (64_000, 100, 8.0), (1, 60_000, 50.0), (5_000, 7_000, f64::INFINITY)] {
+        for (w, h, f) in [(10_000, 10_000, 4.0), (30_000, 9_000, 3.0), (64_000, 100, 8.0), (1, 60_000, 50.0), (5_000, 7_000, f64::INFINITY)]
+        {
             assert!(within(upscaled_dims(w, h, f)), "{w}x{h} * {f}");
         }
         // end to end through `render_page`

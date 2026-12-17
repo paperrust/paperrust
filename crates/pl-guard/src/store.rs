@@ -362,16 +362,20 @@ const RUN_COLS: &str = "id, started, finished, status, trig, target, snapshot, f
 
 pub async fn list_runs(pool: &PgPool, limit: i64) -> Result<Vec<BackupRun>, sqlx::Error> {
     ensure(pool).await?;
-    let rows =
-        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {RUN_COLS} FROM paperrust_backup_run ORDER BY id DESC LIMIT $1"))).bind(limit).fetch_all(pool).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {RUN_COLS} FROM paperrust_backup_run ORDER BY id DESC LIMIT $1")))
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
     rows.iter().map(run_row).collect()
 }
 
 pub async fn last_success(pool: &PgPool) -> Result<Option<BackupRun>, sqlx::Error> {
     ensure(pool).await?;
-    let r = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {RUN_COLS} FROM paperrust_backup_run WHERE status = 'ok' ORDER BY id DESC LIMIT 1")))
-        .fetch_optional(pool)
-        .await?;
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        "SELECT {RUN_COLS} FROM paperrust_backup_run WHERE status = 'ok' ORDER BY id DESC LIMIT 1"
+    )))
+    .fetch_optional(pool)
+    .await?;
     r.as_ref().map(run_row).transpose()
 }
 

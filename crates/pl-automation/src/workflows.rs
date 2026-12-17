@@ -319,7 +319,8 @@ async fn parse_ai_condition(conn: &mut PgConnection, v: Value) -> AResult<AiCond
     let c: AiConditionDef = serde_json::from_value(v).map_err(|_| field_err("Expected {\"field\", \"object_id\", \"min_confidence\"}."))?;
     c.validate().map_err(|e| field_err(&e))?;
     let sql = format!("SELECT EXISTS (SELECT 1 FROM {} WHERE id = $1)", c.object_table());
-    let ok: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(i32::try_from(c.object_id).unwrap_or(-1)).fetch_one(&mut *conn).await?;
+    let ok: bool =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(i32::try_from(c.object_id).unwrap_or(-1)).fetch_one(&mut *conn).await?;
     if !ok {
         return Err(field_err(&format!("Invalid pk \"{}\" - object does not exist.", c.object_id)));
     }

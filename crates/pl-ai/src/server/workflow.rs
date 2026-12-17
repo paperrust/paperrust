@@ -214,7 +214,10 @@ pub async fn sql_set_custom_field_conn(
         None => {
             let sql =
                 format!("INSERT INTO documents_customfieldinstance (created, document_id, field_id, {col}) VALUES (now(), $1, $2, $3)");
-            bind_value(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc_id as i32).bind(field_id as i32), &b).execute(&mut *conn).await.map_err(e)?;
+            bind_value(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc_id as i32).bind(field_id as i32), &b)
+                .execute(&mut *conn)
+                .await
+                .map_err(e)?;
         }
     }
     Ok(())
@@ -401,13 +404,14 @@ pub async fn sql_get_or_create(conn: &mut PgConnection, cat: Cat, name: &str, ow
     let table = cat.model().table;
     let name: String = name.chars().take(128).collect();
     let owner32 = owner.map(|o| o as i32);
-    let found: Option<i32> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {table} WHERE name = $1 AND owner_id IS NOT DISTINCT FROM $2 LIMIT 1")))
-            .bind(&name)
-            .bind(owner32)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(e)?;
+    let found: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+        "SELECT id FROM {table} WHERE name = $1 AND owner_id IS NOT DISTINCT FROM $2 LIMIT 1"
+    )))
+    .bind(&name)
+    .bind(owner32)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(e)?;
     if let Some(id) = found {
         return Ok((i64::from(id), false));
     }
@@ -507,7 +511,11 @@ pub async fn load_state_conn(conn: &mut PgConnection, id: i64, lock: bool) -> Re
         // Lock the base row first: from data model stage 1 `documents_document` is a view with an outer
         // join, on which `FOR UPDATE OF d` fails ("nullable side of an outer join").
         let table = pl_authz::grants::document_lock_table(&mut *conn).await.map_err(e)?;
-        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {table} WHERE id = $1 FOR UPDATE"))).bind(id as i32).execute(&mut *conn).await.map_err(e)?;
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {table} WHERE id = $1 FOR UPDATE")))
+            .bind(id as i32)
+            .execute(&mut *conn)
+            .await
+            .map_err(e)?;
     }
     let sql = "SELECT title, content, correspondent_id, document_type_id, storage_path_id, created, owner_id, \
          COALESCE((SELECT array_agg(tag_id ORDER BY tag_id) FROM documents_document_tags WHERE document_id = d.id), '{}') AS tags \

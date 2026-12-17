@@ -128,7 +128,10 @@ mod tests {
         let admin_url = "postgres://paperless:paperless@127.0.0.1:54329/postgres";
         let mut admin = PgConnection::connect(admin_url).await.expect("admin");
         sqlx::raw_sql(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&mut admin).await.expect("drop");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {DB} TEMPLATE paperless_snapshot"))).execute(&mut admin).await.expect("create");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {DB} TEMPLATE paperless_snapshot")))
+            .execute(&mut admin)
+            .await
+            .expect("create");
         let mut c = PgConnection::connect(&format!("postgres://paperless:paperless@127.0.0.1:54329/{DB}")).await.expect("db");
 
         let d = crate::export::descriptor::get();

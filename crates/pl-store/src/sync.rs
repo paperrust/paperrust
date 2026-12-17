@@ -77,7 +77,13 @@ fn ids_page_sql(visible: &str, after: bool) -> String {
 /// after `after`, at most `limit`. Memory is bounded by `limit`; each page is one statement on a
 /// pooled connection (no connection stays bound to a slow reader). Missing identities are created
 /// with the first page only (`after == None`); permissions are checked on every page.
-pub(crate) async fn ids_page(store: &Store, p: &Principal, kind: Kind, after: Option<Uuid>, limit: usize) -> DomainResult<Vec<(Uuid, i64)>> {
+pub(crate) async fn ids_page(
+    store: &Store,
+    p: &Principal,
+    kind: Kind,
+    after: Option<Uuid>,
+    limit: usize,
+) -> DomainResult<Vec<(Uuid, i64)>> {
     let user = auth::user(p)?;
     let spec = perm::spec(kind);
     perm::require(user, spec.view_perm)?;

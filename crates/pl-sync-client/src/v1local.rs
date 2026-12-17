@@ -414,12 +414,13 @@ pub async fn list_documents(r: &Replica, path: &str, params: &[(String, String)]
     let expr = order_expr(field);
     let dir = if desc { "DESC" } else { "ASC" };
     let order = format!("ORDER BY {expr} {dir}, d.legacy_id {dir}");
-    let all: Vec<i64> = bind_all(sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT d.legacy_id FROM document d WHERE {where_sql} {order}"))), &w.args)
-        .fetch_all(r.pool())
-        .await?
-        .into_iter()
-        .map(|r| r.get::<Option<i64>, _>(0).unwrap_or(0))
-        .collect();
+    let all: Vec<i64> =
+        bind_all(sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT d.legacy_id FROM document d WHERE {where_sql} {order}"))), &w.args)
+            .fetch_all(r.pool())
+            .await?
+            .into_iter()
+            .map(|r| r.get::<Option<i64>, _>(0).unwrap_or(0))
+            .collect();
     let count = all.len() as i64;
     let offset = (page - 1) * page_size;
     if offset > 0 && offset >= count {
@@ -429,7 +430,9 @@ pub async fn list_documents(r: &Replica, path: &str, params: &[(String, String)]
     args.push(Arg::I(page_size));
     args.push(Arg::I(offset));
     let rows = bind_all(
-        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT d.json, d.content, d.notes_json FROM document d WHERE {where_sql} {order} LIMIT ? OFFSET ?"))),
+        sqlx::query(sqlx::AssertSqlSafe(&*format!(
+            "SELECT d.json, d.content, d.notes_json FROM document d WHERE {where_sql} {order} LIMIT ? OFFSET ?"
+        ))),
         &args,
     )
     .fetch_all(r.pool())

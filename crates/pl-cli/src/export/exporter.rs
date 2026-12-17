@@ -268,7 +268,8 @@ pub(crate) fn recover_publication(dir: &Path) -> CliResult<bool> {
             dir.display()
         ))
     };
-    let rels: Vec<String> = serde_json::from_slice(&std::fs::read(&journal)?).map_err(|e| interrupted(format!("unreadable journal ({e})")))?;
+    let rels: Vec<String> =
+        serde_json::from_slice(&std::fs::read(&journal)?).map_err(|e| interrupted(format!("unreadable journal ({e})")))?;
     roll_forward(dir, &rels).map_err(|e| interrupted(e.to_string()))?;
     std::fs::remove_file(&journal).map_err(|e| interrupted(e.to_string()))?;
     Ok(true)
@@ -1501,7 +1502,9 @@ mod tests {
         std::fs::create_dir_all(media.join("export")).unwrap();
         // the archive folder does not exist yet
         let dirs: Vec<(&Path, bool)> = vec![(originals.as_path(), true), (archive.as_path(), true), (media.as_path(), false)];
-        for bad in [originals.clone(), originals.join("2024"), archive.clone(), media.join("documents"), media.clone(), d.path().to_path_buf()] {
+        for bad in
+            [originals.clone(), originals.join("2024"), archive.clone(), media.join("documents"), media.clone(), d.path().to_path_buf()]
+        {
             assert!(delete_conflict(&bad, &dirs).is_some(), "{}", bad.display());
         }
         // spelled differently, same place

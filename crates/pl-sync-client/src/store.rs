@@ -575,7 +575,14 @@ impl Replica {
 
     /// Like [`Self::cache_put`], but only if the profile still has the account and data generation
     /// of `scope` (checked in the same statement as the insert). Returns whether it was stored.
-    pub async fn cache_put_scoped(&self, scope: &CacheScope, key: &str, status: u16, content_type: Option<&str>, body: &[u8]) -> Result<bool> {
+    pub async fn cache_put_scoped(
+        &self,
+        scope: &CacheScope,
+        key: &str,
+        status: u16,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<bool> {
         let Some(body) = sanitize_cached_body(body) else { return Ok(false) };
         let n = sqlx::query(
             "INSERT INTO http_cache (key, status, content_type, body, stored) \
@@ -601,12 +608,10 @@ impl Replica {
     /// Drop the cached responses of the current account whose path starts with `prefix`
     /// (e.g. `/api/users/`: list, pages and details). Returns the number removed.
     pub async fn cache_delete_prefix(&self, prefix: &str) -> Result<u64> {
-        let n = sqlx::query(
-            "DELETE FROM http_cache WHERE substr(key, 1, length(?1)) = ?1",
-        )
-        .bind(format!("{}{OWNER_SEP}{prefix}", self.cache_scope().await?.owner))
-        .execute(&self.pool)
-        .await?;
+        let n = sqlx::query("DELETE FROM http_cache WHERE substr(key, 1, length(?1)) = ?1")
+            .bind(format!("{}{OWNER_SEP}{prefix}", self.cache_scope().await?.owner))
+            .execute(&self.pool)
+            .await?;
         Ok(n.rows_affected())
     }
 
@@ -806,7 +811,10 @@ async fn upsert_object_on(conn: &mut SqliteConnection, kind: &str, obj: &Value) 
 }
 
 async fn refresh_names_where(conn: &mut SqliteConnection, cond: &str, arg: &str) -> Result<()> {
-    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE document SET names = {NAMES_EXPR} WHERE {cond}"))).bind(arg.to_string()).execute(&mut *conn).await?;
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE document SET names = {NAMES_EXPR} WHERE {cond}")))
+        .bind(arg.to_string())
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 

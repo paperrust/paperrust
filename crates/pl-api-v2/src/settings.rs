@@ -905,7 +905,8 @@ mod tests {
         let ch = vec![(key(KEY_DISABLE_REGULAR_LOGIN), Input::Json(json!(true)))];
         let (b, a) = (LoginState::current(&s), LoginState::after(&s, &ch));
         assert_eq!(lockout_message(&b, &a, &linked), Some(LOCKOUT_NO_PROVIDER));
-        let ch = vec![(key(KEY_DISABLE_REGULAR_LOGIN), Input::Json(json!(true))), (key(KEY_SOCIALACCOUNT_PROVIDERS), Input::Raw(OIDC.into()))];
+        let ch =
+            vec![(key(KEY_DISABLE_REGULAR_LOGIN), Input::Json(json!(true))), (key(KEY_SOCIALACCOUNT_PROVIDERS), Input::Raw(OIDC.into()))];
         let a = LoginState::after(&s, &ch);
         assert_eq!(lockout_message(&b, &a, &[]), Some(LOCKOUT_NOT_LINKED));
         assert_eq!(lockout_message(&b, &a, &linked), None);

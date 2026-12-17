@@ -182,7 +182,13 @@ type Validators = (Option<String>, Option<i64>);
 /// `authorize` returns what the response is built from (the selected document row, an opened
 /// file); `validators` derives ETag / Last-Modified from exactly that value and `view` serves
 /// it. Nothing is selected a second time in between (audit PR-351).
-async fn guarded_conditional_view<T, A, AFut, V, F, FFut>(method: &Method, headers: &HeaderMap, authorize: A, validators: V, view: F) -> Response
+async fn guarded_conditional_view<T, A, AFut, V, F, FFut>(
+    method: &Method,
+    headers: &HeaderMap,
+    authorize: A,
+    validators: V,
+    view: F,
+) -> Response
 where
     A: FnOnce() -> AFut,
     AFut: std::future::Future<Output = Result<T, Outcome>>,

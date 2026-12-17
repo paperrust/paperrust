@@ -135,7 +135,8 @@ pub async fn snapshot(conn: &mut PgConnection, ids: &[i64], what: Snapshot) -> R
                 .to_owned();
             let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
             if col == "checksum" {
-                let rows: Vec<(i32, Option<String>)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
+                let rows: Vec<(i32, Option<String>)> =
+                    sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
                 for (id, v) in rows {
                     out.insert(i64::from(id), json!(v));
                 }
@@ -194,7 +195,8 @@ pub async fn log_bulk_edit(
         .order_by((a("d"), a("created")), Order::Desc)
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let docs: Vec<(i32, NaiveDate, Option<String>, String)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
+    let docs: Vec<(i32, NaiveDate, Option<String>, String)> =
+        sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
 
     let now = Utc::now();
     for (id, created, corr, title) in docs {

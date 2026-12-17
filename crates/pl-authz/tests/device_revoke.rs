@@ -119,12 +119,15 @@ const DB_PW: &str = "pl_authz_device_password_race_test";
 #[ignore = "needs the reference PostgreSQL on 127.0.0.1:54329"]
 async fn password_change_wins_over_hash_upgrade_and_device_issue() {
     let db = fresh_db_named(DB_PW).await;
-    sqlx::raw_sql("CREATE TABLE auth_user (id serial PRIMARY KEY, password varchar(128) NOT NULL); INSERT INTO auth_user (password) VALUES ('old');")
-        .execute(&db)
-        .await
-        .expect("auth_user");
+    sqlx::raw_sql(
+        "CREATE TABLE auth_user (id serial PRIMARY KEY, password varchar(128) NOT NULL); INSERT INTO auth_user (password) VALUES ('old');",
+    )
+    .execute(&db)
+    .await
+    .expect("auth_user");
     device::migrations::apply(&db).await.expect("migration");
-    let stored = || async { sqlx::query_scalar::<_, String>("SELECT password FROM auth_user WHERE id = 1").fetch_one(&db).await.expect("pw") };
+    let stored =
+        || async { sqlx::query_scalar::<_, String>("SELECT password FROM auth_user WHERE id = 1").fetch_one(&db).await.expect("pw") };
 
     // PR-019: upgrade of the verified hash works; after a password change it writes nothing.
     assert!(pl_authz::user::update_password_if_unchanged(&db, 1, "old", "old-upgraded").await.expect("upgrade"));

@@ -13,8 +13,8 @@ use crate::args::{self, value};
 use crate::ctx::Ctx;
 use crate::export::descriptor;
 use crate::export::medialock::MediaLock;
-use pl_documents_write::auditlog;
 use crate::{CliError, CliResult};
+use pl_documents_write::auditlog;
 
 const OPTS: &[args::Opt] = &[args::Opt { names: &["--doc-ids"], dest: "doc_ids", nargs: 1 }, value(&["--delay-days"], "delay")];
 
@@ -155,10 +155,11 @@ fn cleanup_files(c: &Ctx, d: &Cleanup, retry: bool, keep_source: bool, keep_arch
 
 async fn name_in_use(c: &Ctx, column: &str, name: Option<&str>) -> CliResult<bool> {
     let Some(n) = name.filter(|n| !n.is_empty()) else { return Ok(false) };
-    let used: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT EXISTS (SELECT 1 FROM documents_document WHERE {column} = $1)")))
-        .bind(n)
-        .fetch_one(&c.pool)
-        .await?;
+    let used: bool =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT EXISTS (SELECT 1 FROM documents_document WHERE {column} = $1)")))
+            .bind(n)
+            .fetch_one(&c.pool)
+            .await?;
     Ok(used)
 }
 
@@ -174,8 +175,10 @@ pub async fn retry_pending_cleanup(c: &Ctx) -> CliResult<usize> {
     let entries = load_journal(&path);
     let mut left = Vec::new();
     for e in entries {
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents_document WHERE id = $1)").bind(e.id as i32).fetch_one(&c.pool).await?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents_document WHERE id = $1)")
+            .bind(e.id as i32)
+            .fetch_one(&c.pool)
+            .await?;
         if exists {
             continue;
         }
@@ -252,8 +255,10 @@ pub async fn empty_trash(c: &Ctx, doc_ids: Option<&[i64]>) -> CliResult<usize> {
     let mut cfis = Vec::new();
     let mut doc_reprs = Vec::new();
     if log.enabled && !all.is_empty() {
-        let note_ids: Vec<i32> =
-            sqlx::query_scalar("SELECT id FROM documents_note WHERE document_id = ANY($1) ORDER BY id").bind(&all).fetch_all(&mut *tx).await?;
+        let note_ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM documents_note WHERE document_id = ANY($1) ORDER BY id")
+            .bind(&all)
+            .fetch_all(&mut *tx)
+            .await?;
         for id in note_ids {
             if let Some(n) = pl_documents_write::softdelete::load_note(&mut tx, i64::from(id)).await? {
                 notes.push(n);

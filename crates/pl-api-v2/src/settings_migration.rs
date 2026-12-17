@@ -194,7 +194,9 @@ pub async fn export(State(state): State<AppState>, Caller(p): Caller, V2Json(bod
                     .ok_or_else(|| SettingsError::field("passphrase", "A passphrase is required to export secrets."))?;
                 // PR-139: the key derivation takes hundreds of milliseconds of CPU; it runs on the
                 // blocking pool (one at a time), not on a request worker, and without a pooled connection.
-                pl_settings::transfer::encrypt_in_background(doc, pass.to_string()).await.map_err(|e| SettingsError::field("passphrase", e))?
+                pl_settings::transfer::encrypt_in_background(doc, pass.to_string())
+                    .await
+                    .map_err(|e| SettingsError::field("passphrase", e))?
             } else {
                 doc
             };

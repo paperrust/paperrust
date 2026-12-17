@@ -275,9 +275,11 @@ async fn endless_chatter_ends_the_connection_test() {
         password: "secret".into(),
         is_token: false,
     };
-    let opts = ConnectOptions { allow_internal_hosts: true, certificate_file: None, timeout: Duration::from_millis(700), extra_roots: Vec::new() };
+    let opts =
+        ConnectOptions { allow_internal_hosts: true, certificate_file: None, timeout: Duration::from_millis(700), extra_roots: Vec::new() };
     let start = std::time::Instant::now();
-    let r = tokio::time::timeout(Duration::from_secs(20), imap::test_connection(acc, &opts, |a| async move { BeforeLogin::Proceed(a) })).await;
+    let r =
+        tokio::time::timeout(Duration::from_secs(20), imap::test_connection(acc, &opts, |a| async move { BeforeLogin::Proceed(a) })).await;
     assert!(matches!(r, Ok(Err(_))), "{r:?}");
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
 }

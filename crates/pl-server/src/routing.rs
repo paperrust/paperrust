@@ -193,11 +193,8 @@ pub fn plan_with(all: Vec<ApiRoute>, config: &BTreeMap<String, Backend>, absent_
             }
         }
     }
-    let (absent, unknown): (Vec<String>, Vec<String>) = config
-        .keys()
-        .filter(|k| !ids.contains(k.as_str()))
-        .cloned()
-        .partition(|k| absent_modules.iter().any(|p| k.starts_with(p)));
+    let (absent, unknown): (Vec<String>, Vec<String>) =
+        config.keys().filter(|k| !ids.contains(k.as_str())).cloned().partition(|k| absent_modules.iter().any(|p| k.starts_with(p)));
     if !unknown.is_empty() {
         return Err(RoutesError::UnknownIds(unknown));
     }

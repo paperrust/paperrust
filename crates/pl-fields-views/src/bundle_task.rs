@@ -136,7 +136,10 @@ fn check_source_bytes(planned: &[Planned], limit: u64) -> Result<(), TaskFailure
     for p in planned {
         total = total.saturating_add(std::fs::metadata(&p.src).map(|m| m.len()).unwrap_or(0));
         if total > limit {
-            return Err(TaskFailure::new(BUNDLE_TOO_LARGE, format!("source files exceed {limit} bytes (PAPERRUST_BULK_DOWNLOAD_MAX_BYTES)")));
+            return Err(TaskFailure::new(
+                BUNDLE_TOO_LARGE,
+                format!("source files exceed {limit} bytes (PAPERRUST_BULK_DOWNLOAD_MAX_BYTES)"),
+            ));
         }
     }
     Ok(())
@@ -505,7 +508,8 @@ pub async fn build_share_link_bundle(state: &AppState, bundle_id: i64) -> Result
             // ago belongs to no bundle any more: take it away again and do not report success.
             Ok(r) if r.rows_affected() == 0 => {
                 discard_orphan_zip(&state.config().share_link_bundle_dir, file_name);
-                let gone = TaskFailure::new(BUNDLE_GONE, "The share link bundle was removed while it was being built; no file was left behind.");
+                let gone =
+                    TaskFailure::new(BUNDLE_GONE, "The share link bundle was removed while it was being built; no file was left behind.");
                 tracing::warn!(target: "paperless.tasks", "Share link bundle {bundle_id} was removed during the build; discarded the new ZIP");
                 return Err(gone);
             }

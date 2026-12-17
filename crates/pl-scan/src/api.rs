@@ -150,9 +150,10 @@ pub async fn scanners_create(
     let name: String = name.chars().take(128).collect();
     let model: Option<String> = caps.make_and_model.as_ref().map(|m| m.chars().take(128).collect());
     let uuid: Option<String> = caps.uuid.as_ref().map(|m| m.chars().take(64).collect());
-    let Some(s) = store::insert_scanner_pinned(state.db(), &name, base.as_str(), uuid.as_deref(), model.as_deref(), u.id, fingerprint.as_deref())
-        .await
-        .map_err(db_err)?
+    let Some(s) =
+        store::insert_scanner_pinned(state.db(), &name, base.as_str(), uuid.as_deref(), model.as_deref(), u.id, fingerprint.as_deref())
+            .await
+            .map_err(db_err)?
     else {
         return Err(ApiError::validation(json!({"url": ["This scanner is already known."]})));
     };

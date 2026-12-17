@@ -146,7 +146,15 @@ impl<'a> ZipArchive<'a> {
                     q += 4 + sz;
                 }
             }
-            entries.push(ZipEntry { name, method, flags, crc32, compressed_size: csize, uncompressed_size: usize_, local_header_offset: lho });
+            entries.push(ZipEntry {
+                name,
+                method,
+                flags,
+                crc32,
+                compressed_size: csize,
+                uncompressed_size: usize_,
+                local_header_offset: lho,
+            });
             p += 46 + nlen + elen + clen;
         }
         // PR-379: name index, built once (the entry count is bounded by `max_zip_entries`)

@@ -483,7 +483,13 @@ fn claim_group_names(groups: &Value) -> Vec<String> {
 /// New `(is_superuser, is_staff)` from the current values and the provider's groups. A flag whose
 /// group is not configured keeps its current value (staff is only raised for a provider-made
 /// superuser, as upstream).
-fn synced_flags(is_superuser: bool, is_staff: bool, names: &[String], superuser_group: Option<&str>, staff_group: Option<&str>) -> (bool, bool) {
+fn synced_flags(
+    is_superuser: bool,
+    is_staff: bool,
+    names: &[String],
+    superuser_group: Option<&str>,
+    staff_group: Option<&str>,
+) -> (bool, bool) {
     let mut superuser = is_superuser;
     let mut staff = is_staff;
     if let Some(g) = superuser_group {
@@ -514,12 +520,7 @@ pub async fn sync_social_groups(ctx: &Ctx, user_id: i64, extra_data: &Value) -> 
 /// (PR-382, no union of both). `is_active` and the flags are read **under that lock**: a user
 /// deactivated meanwhile gets nothing, and a flag revoked meanwhile is not written back – each
 /// flag is updated on its own and only when the provider mapping changes it.
-async fn sync_social_groups_on(
-    conn: &mut sqlx::PgConnection,
-    s: &crate::settings::Settings,
-    user_id: i64,
-    extra_data: &Value,
-) -> R<()> {
+async fn sync_social_groups_on(conn: &mut sqlx::PgConnection, s: &crate::settings::Settings, user_id: i64, extra_data: &Value) -> R<()> {
     let row: Option<(String, bool, bool, bool)> =
         sqlx::query_as("SELECT username, is_active, is_superuser, is_staff FROM auth_user WHERE id = $1 FOR UPDATE")
             .bind(user_id)
@@ -990,15 +991,14 @@ async fn authenticate(ctx: &mut Ctx, app: &App, sl: SocialLogin) -> R<Response> 
     let Some(user) = existing else { return process_signup(ctx, app, sl).await };
     // _accept_login
     if let Some(email) = sl.did_auth_by_email.clone() {
-        let (verified,): (bool,) =
-            sqlx::query_as(
-                "SELECT COALESCE((SELECT verified FROM account_emailaddress WHERE user_id = $1 AND lower(email) = $2 \
+        let (verified,): (bool,) = sqlx::query_as(
+            "SELECT COALESCE((SELECT verified FROM account_emailaddress WHERE user_id = $1 AND lower(email) = $2 \
                  ORDER BY verified DESC LIMIT 1), false)",
-            )
-            .bind(user.id)
-            .bind(email.to_lowercase())
-            .fetch_one(ctx.st.db())
-            .await?;
+        )
+        .bind(user.id)
+        .bind(email.to_lowercase())
+        .fetch_one(ctx.st.db())
+        .await?;
         if !verified && user.has_usable_password() {
             // PR-404: whoever held the unverified local account loses every way in at once – the
             // password and the device tokens (`prt_…`) issued under it, in one transaction (as
@@ -1455,7 +1455,10 @@ mod tests {
         assert_eq!(names(json!("admins")), vec!["admins"]);
         assert_eq!(names(json!(["a", null, "b", 7, true, {"x": 1}])), vec!["a", "b", "7"]);
         assert_eq!(names(json!({"admins": false, "staff": true, "users": "true"})), vec!["staff", "users"]);
-        assert_eq!(names(json!({"admins": null, "a": 0, "b": 1, "c": "false", "d": "yes", "e": "", "f": {}, "g": []})), Vec::<String>::new());
+        assert_eq!(
+            names(json!({"admins": null, "a": 0, "b": 1, "c": "false", "d": "yes", "e": "", "f": {}, "g": []})),
+            Vec::<String>::new()
+        );
         // role maps with details per role (Zitadel style) still work
         assert_eq!(names(json!({"admins": {"org1": "example.invalid"}, "viewers": ["org1"]})), vec!["admins", "viewers"]);
         for other in [json!(true), json!(1), json!(null)] {

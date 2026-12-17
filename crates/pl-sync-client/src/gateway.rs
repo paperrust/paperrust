@@ -298,7 +298,8 @@ impl Gateway {
                         let key = cache_key(&path, req.query.as_deref());
                         match r.status {
                             200 => {
-                                let _ = self.client.replica().cache_put_scoped(scope, &key, r.status, r.header("content-type"), &r.body).await;
+                                let _ =
+                                    self.client.replica().cache_put_scoped(scope, &key, r.status, r.header("content-type"), &r.body).await;
                             }
                             // access refused now: earlier answers of this endpoint (list, pages,
                             // details) must not be served offline any more

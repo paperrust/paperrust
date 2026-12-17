@@ -449,7 +449,9 @@ pub fn canon_json_number(tok: &str) -> Result<String, String> {
         None => (false, tok),
     };
     let (mant, exp) = match body.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.strip_prefix('+').unwrap_or(e).parse::<i64>().map_err(|_| format!("Exponent zu groß: {}", preview_str(tok)))?),
+        Some((m, e)) => {
+            (m, e.strip_prefix('+').unwrap_or(e).parse::<i64>().map_err(|_| format!("Exponent zu groß: {}", preview_str(tok)))?)
+        }
         None => (body, 0),
     };
     let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
@@ -868,7 +870,10 @@ mod tests {
             o => panic!("{o:?}"),
         }
         // duplicate keys: the last one wins; escapes and non-ASCII text survive
-        assert_eq!(ok(Kind::Json, t(r#"{"a":1,"b":"\u00e4\n\"x","a":[true,false,null,{}]}"#)).unwrap(), r#"{"a":[true,false,null,{}],"b":"ä\n\"x"}"#);
+        assert_eq!(
+            ok(Kind::Json, t(r#"{"a":1,"b":"\u00e4\n\"x","a":[true,false,null,{}]}"#)).unwrap(),
+            r#"{"a":[true,false,null,{}],"b":"ä\n\"x"}"#
+        );
         assert!(matches!(convert(Kind::Json, &t("[1,]"), P), Conv::Err(_)));
         assert!(matches!(convert(Kind::Json, &t(""), P), Conv::Err(_)));
     }

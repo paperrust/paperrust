@@ -150,10 +150,11 @@ pub async fn resolve(pool: &PgPool, kind: i16, uuids: &[Uuid]) -> Result<HashMap
 /// Visible document for a UUID (otherwise `NotFound`).
 pub async fn visible_document(pool: &PgPool, vis: &Visibility, uuid: Uuid) -> Result<i64> {
     let id = resolve(pool, KIND_DOCUMENT, &[uuid]).await?.remove(&uuid).ok_or(TimelineError::NotFound)?;
-    let ok: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT v.id::int8 FROM ({}) AS v(id) WHERE v.id = $1", vis.documents)))
-        .bind(id as i32)
-        .fetch_optional(pool)
-        .await?;
+    let ok: Option<i64> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT v.id::int8 FROM ({}) AS v(id) WHERE v.id = $1", vis.documents)))
+            .bind(id as i32)
+            .fetch_optional(pool)
+            .await?;
     ok.ok_or(TimelineError::NotFound)
 }
 
@@ -163,10 +164,11 @@ pub async fn visible_documents(pool: &PgPool, vis: &Visibility, ids: &[i64]) -> 
         return Ok(HashSet::new());
     }
     let ids32: Vec<i32> = ids.iter().map(|i| *i as i32).collect();
-    let rows: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT v.id::int8 FROM ({}) AS v(id) WHERE v.id = ANY($1)", vis.documents)))
-        .bind(&ids32)
-        .fetch_all(pool)
-        .await?;
+    let rows: Vec<i64> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT v.id::int8 FROM ({}) AS v(id) WHERE v.id = ANY($1)", vis.documents)))
+            .bind(&ids32)
+            .fetch_all(pool)
+            .await?;
     Ok(rows.into_iter().collect())
 }
 
@@ -196,15 +198,19 @@ const AREA_COLS: &str = "id, uuid, user_id, name, color, icon, sort, rules, crea
 pub async fn list_areas(pool: &PgPool, scope: Scope, user_id: i64) -> Result<Vec<Area>> {
     let rows = match scope {
         Scope::User => {
-            sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {AREA_COLS} FROM paperrust_life_area WHERE user_id = $1 ORDER BY sort, name, id")))
-                .bind(user_id as i32)
-                .fetch_all(pool)
-                .await?
+            sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                "SELECT {AREA_COLS} FROM paperrust_life_area WHERE user_id = $1 ORDER BY sort, name, id"
+            )))
+            .bind(user_id as i32)
+            .fetch_all(pool)
+            .await?
         }
         Scope::Instance => {
-            sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {AREA_COLS} FROM paperrust_life_area WHERE user_id IS NULL ORDER BY sort, name, id")))
-                .fetch_all(pool)
-                .await?
+            sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                "SELECT {AREA_COLS} FROM paperrust_life_area WHERE user_id IS NULL ORDER BY sort, name, id"
+            )))
+            .fetch_all(pool)
+            .await?
         }
     };
     rows.iter().map(area_from).collect()
@@ -222,7 +228,10 @@ pub async fn effective_areas(pool: &PgPool, user_id: i64) -> Result<(Vec<Area>, 
 }
 
 pub async fn get_area(pool: &PgPool, uuid: Uuid) -> Result<Option<Area>> {
-    let r = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {AREA_COLS} FROM paperrust_life_area WHERE uuid = $1"))).bind(uuid).fetch_optional(pool).await?;
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {AREA_COLS} FROM paperrust_life_area WHERE uuid = $1")))
+        .bind(uuid)
+        .fetch_optional(pool)
+        .await?;
     r.as_ref().map(area_from).transpose()
 }
 
@@ -304,7 +313,8 @@ async fn update_area_on(conn: &mut sqlx::PgConnection, id: i64, v: &AreaValues) 
 }
 
 /// SQL that reads one area and locks its row until the transaction ends.
-const AREA_FOR_UPDATE: &str = "SELECT id, uuid, user_id, name, color, icon, sort, rules, created, modified FROM paperrust_life_area WHERE id = $1 FOR UPDATE";
+const AREA_FOR_UPDATE: &str =
+    "SELECT id, uuid, user_id, name, color, icon, sort, rules, created, modified FROM paperrust_life_area WHERE id = $1 FOR UPDATE";
 
 /// Partial change of an area (audit PR-359): the row is locked, `patch` builds the new values from
 /// the LOCKED state (not from a copy read earlier) and the result is written in the same
@@ -510,9 +520,7 @@ fn kind_names(kinds: &[DateKind]) -> Vec<String> {
 /// the values also loaded after the end.
 fn window_sql(date: &str, kind: &str, first: usize) -> String {
     let (a, b, c, d, e) = (first, first + 1, first + 2, first + 3, first + 4);
-    format!(
-        "(${a}::date IS NULL OR {date} BETWEEN ${a} AND ${b} OR {kind} = ANY(${c}) OR (${d} AND {date} > ${b} AND {kind} = ANY(${e})))"
-    )
+    format!("(${a}::date IS NULL OR {date} BETWEEN ${a} AND ${b} OR {kind} = ANY(${c}) OR (${d} AND {date} > ${b} AND {kind} = ANY(${e})))")
 }
 
 /// Load documents and date rows for the user (visible documents only).
@@ -816,7 +824,11 @@ pub const DOCUMENT_TABLES: [&str; 3] = ["paperrust_doc_date", "paperrust_doc_dat
 pub async fn purge_document(pool: &PgPool, doc_id: i64) -> Result<u64> {
     let mut n = 0;
     for t in DOCUMENT_TABLES {
-        n += sqlx::query(sqlx::AssertSqlSafe(&*format!("DELETE FROM {t} WHERE document_id = $1"))).bind(doc_id as i32).execute(pool).await?.rows_affected();
+        n += sqlx::query(sqlx::AssertSqlSafe(&*format!("DELETE FROM {t} WHERE document_id = $1")))
+            .bind(doc_id as i32)
+            .execute(pool)
+            .await?
+            .rows_affected();
     }
     Ok(n)
 }

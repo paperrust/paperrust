@@ -190,7 +190,12 @@ impl PaperRustRemote {
     pub async fn me_as(&self, token: &str) -> Result<Value> {
         let mut v = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Protocol("device token".into()))?;
         v.set_sensitive(true);
-        let rb = self.client.get(self.api_url("me")?).timeout(TIMEOUT).header("Accept", "application/json").header(reqwest::header::AUTHORIZATION, v);
+        let rb = self
+            .client
+            .get(self.api_url("me")?)
+            .timeout(TIMEOUT)
+            .header("Accept", "application/json")
+            .header(reqwest::header::AUTHORIZATION, v);
         let r = rb.send().await.map_err(map_reqwest)?;
         if !r.status().is_success() {
             return Err(api_error(r).await);

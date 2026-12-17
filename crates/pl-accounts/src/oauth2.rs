@@ -205,7 +205,8 @@ pub async fn fetch_profile(ctx: &mut Ctx, app: &App, token: &str, response: &Map
         },
         MICROSOFT => {
             let graph = app_str(app, "graph_url").unwrap_or_else(|| "https://graph.microsoft.com".into());
-            let (_, body) = get(&format!("{graph}/v1.0/me"), &[("$select", MS_USER_PROPERTIES)], Some(format!("Bearer {token}")), insecure).await?;
+            let (_, body) =
+                get(&format!("{graph}/v1.0/me"), &[("$select", MS_USER_PROPERTIES)], Some(format!("Bearer {token}")), insecure).await?;
             microsoft_check_errors(&body)?
         }
         NEXTCLOUD => {

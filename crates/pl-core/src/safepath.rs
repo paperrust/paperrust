@@ -189,9 +189,9 @@ pub fn html_unescape(s: &str) -> String {
                 continue;
             }
             // Arbitrarily long numbers: saturate (everything above 0x10FFFF is U+FFFD anyway)
-            let n = digits[..len].bytes().fold(0u32, |acc, b| {
-                acc.saturating_mul(radix).saturating_add((b as char).to_digit(radix).unwrap_or(0))
-            });
+            let n = digits[..len]
+                .bytes()
+                .fold(0u32, |acc, b| acc.saturating_mul(radix).saturating_add((b as char).to_digit(radix).unwrap_or(0)));
             let mut tail = &digits[len..];
             tail = tail.strip_prefix(';').unwrap_or(tail);
             if let Ok(k) = INVALID_CHARREFS.binary_search_by(|(c, _)| c.cmp(&n)) {
@@ -258,7 +258,12 @@ mod tests {
         #[cfg(windows)]
         {
             std::os::windows::fs::symlink_dir(target, link).is_ok()
-                || std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().is_ok_and(|o| o.status.success())
+                || std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
         }
     }
 
@@ -283,7 +288,10 @@ mod tests {
 
         let linked_root = tmp.join("media-link");
         if link_dir(&root, &linked_root) {
-            assert!(readable_within(&linked_root, &safe_join(&linked_root, "2024/a.pdf").unwrap()), "a linked media root must keep working");
+            assert!(
+                readable_within(&linked_root, &safe_join(&linked_root, "2024/a.pdf").unwrap()),
+                "a linked media root must keep working"
+            );
         } else {
             eprintln!("cannot create directory links here, skipping the linked-root part");
         }

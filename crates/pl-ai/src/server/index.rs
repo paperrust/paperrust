@@ -151,7 +151,8 @@ pub async fn load_index_docs(state: &AppState, ids: Option<&[i64]>, after_id: i6
          ORDER BY d.id LIMIT $3",
         crate::server::data::EFFECTIVE_CONTENT
     );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(after_id as i32).bind(ids32).bind(limit).fetch_all(db).await.map_err(store_err)?;
+    let rows =
+        sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(after_id as i32).bind(ids32).bind(limit).fetch_all(db).await.map_err(store_err)?;
     let doc_ids: Vec<i32> = rows.iter().filter_map(|r| r.try_get::<i32, _>("id").ok()).collect();
     // notes (Note.objects, ordering created)
     let notes =
@@ -288,7 +289,9 @@ pub enum IndexWrite {
 pub fn index_write_decision(snapshot: &IndexDoc, current: Option<&IndexDoc>) -> IndexWrite {
     match current {
         None => IndexWrite::Remove,
-        Some(c) if c.modified_iso == snapshot.modified_iso && c.text == snapshot.text && c.metadata == snapshot.metadata => IndexWrite::Write,
+        Some(c) if c.modified_iso == snapshot.modified_iso && c.text == snapshot.text && c.metadata == snapshot.metadata => {
+            IndexWrite::Write
+        }
         Some(_) => IndexWrite::Stale,
     }
 }

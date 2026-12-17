@@ -255,7 +255,9 @@ pub async fn email_documents(state: &AppState, user: &pl_authz::User, data: &Val
     }
     // PaperRust (audit 2026-12 A): at most EMAIL_RATE e-mails per user (429 beyond).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    pl_auth_api::throttle::allow_cached(&state.cache(), &email_throttle_key(user.id), EMAIL_RATE, now).await?.map_err(ApiError::throttled)?;
+    pl_auth_api::throttle::allow_cached(&state.cache(), &email_throttle_key(user.id), EMAIL_RATE, now)
+        .await?
+        .map_err(ApiError::throttled)?;
     let docs = pl_files::db::load_docs_ordered(db, &req.documents).await?;
     let addresses: Vec<String> = req.addresses.split(',').map(|a| a.trim().to_string()).collect();
     // SMTP live from the web UI (docs/SETTINGS.md WP4b).

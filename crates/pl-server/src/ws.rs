@@ -321,8 +321,7 @@ async fn deleted_visible_to(db: &sqlx::PgPool, user: &pl_authz::User, ids: &[i64
     if ids32.is_empty() {
         return Default::default();
     }
-    let permitted =
-        pl_authz::objects::permitted_document_ids(Some(user), "view_document", true).to_string(sea_query::PostgresQueryBuilder);
+    let permitted = pl_authz::objects::permitted_document_ids(Some(user), "view_document", true).to_string(sea_query::PostgresQueryBuilder);
     let sql = format!("SELECT id FROM documents_document WHERE id = ANY($1) AND id IN ({permitted})");
     match sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(&*sql)).bind(ids32).fetch_all(db).await {
         Ok(rows) => rows.into_iter().map(i64::from).collect(),

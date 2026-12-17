@@ -705,10 +705,14 @@ impl Consumer {
         match task_header(&self.pool, task_id, TASK_POST_HEADER).await {
             Ok(Some(v)) => match serde_json::from_value::<Vec<workflows::PostCommitTask>>(v) {
                 Ok(tasks) => workflows::enqueue_post_commit_tasks(self.queue.as_deref(), &tasks, Some(task_id)).await,
-                Err(e) => tracing::error!(target: "paperless.tasks", "Task {task_id}: noted follow-up tasks of document {doc_id} are unreadable: {e}"),
+                Err(e) => {
+                    tracing::error!(target: "paperless.tasks", "Task {task_id}: noted follow-up tasks of document {doc_id} are unreadable: {e}")
+                }
             },
             Ok(None) => {}
-            Err(e) => tracing::error!(target: "paperless.tasks", "Task {task_id}: could not read the follow-up tasks of document {doc_id}: {e}"),
+            Err(e) => {
+                tracing::error!(target: "paperless.tasks", "Task {task_id}: could not read the follow-up tasks of document {doc_id}: {e}")
+            }
         }
         tracing::warn!(
             target: "paperless.tasks",
@@ -741,7 +745,9 @@ impl Consumer {
                 ));
             }
             Ok(_) => {}
-            Err(e) => tracing::warn!(target: "paperless.consumer", "Task {task_id}: could not read the state of the post-consume script: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "paperless.consumer", "Task {task_id}: could not read the state of the post-consume script: {e}")
+            }
         }
         self.note_script_state(task_id, SCRIPT_STARTED).await;
         self.run_post_consume_script(st, doc_id).await?;
@@ -994,7 +1000,8 @@ impl Consumer {
         let old = &st.input.original_file;
         let stem = old.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
         let renamed = old.with_file_name(format!("{stem}-collated.pdf"));
-        let new_file: PathBuf = renamed.components().filter(|c| c.as_os_str().to_string_lossy() != s.collate_double_sided_subdir_name).collect();
+        let new_file: PathBuf =
+            renamed.components().filter(|c| c.as_os_str().to_string_lossy() != s.collate_double_sided_subdir_name).collect();
         let built = st.tmp_dir.join("double-sided-collated.pdf");
         let r = self.pages.collate(claim, pdf_file, &built).and_then(|()| {
             let existed = new_file.exists();
@@ -2010,7 +2017,8 @@ impl Consumer {
 
         // set_correspondent
         if doc.row.correspondent_id.is_none() {
-            let cands = db::matchables_scoped(conn, &pl_authz::models::CORRESPONDENT, "Correspondent", owner.as_ref(), unowned_only).await?;
+            let cands =
+                db::matchables_scoped(conn, &pl_authz::models::CORRESPONDENT, "Correspondent", owner.as_ref(), unowned_only).await?;
             let found = pl_matching::matching::match_correspondents(&md, &cands, classifier.map(|c| c as &dyn pl_matching::Classifier))
                 .unwrap_or_default();
             if let Some(sel) = found.first() {
@@ -2335,13 +2343,21 @@ async fn assign_folder(conn: &mut PgConnection, doc_id: i64, folder_id: i64, upl
     // permission PATCH (`FOR UPDATE` on the folder) either committed before this point and is
     // visible to the next statement's snapshot, or waits until this transaction ends. Same row
     // and same lock mode as the INSERT takes, so no new lock and no new lock order.
-    let locked: Option<i64> =
-        sqlx::query_scalar("SELECT f.id FROM paperrust_folder f WHERE f.id = $1 FOR KEY SHARE").bind(folder_id).fetch_optional(&mut *conn).await?;
+    let locked: Option<i64> = sqlx::query_scalar("SELECT f.id FROM paperrust_folder f WHERE f.id = $1 FOR KEY SHARE")
+        .bind(folder_id)
+        .fetch_optional(&mut *conn)
+        .await?;
     if locked.is_none() {
         tracing::warn!(target: "paperless.consumer", "Folder {folder_id} no longer exists, document {doc_id} stays unsorted");
         return Ok(());
     }
-    let done = sqlx::query(sqlx::AssertSqlSafe(&*assign_folder_sql(&rights))).bind(doc_id).bind(folder_id).execute(&mut *conn).await?.rows_affected() > 0;
+    let done = sqlx::query(sqlx::AssertSqlSafe(&*assign_folder_sql(&rights)))
+        .bind(doc_id)
+        .bind(folder_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+        > 0;
     if !done {
         tracing::warn!(
             target: "paperless.consumer",
@@ -3168,7 +3184,11 @@ async fn task_header(pool: &PgPool, task_id: &str, key: &str) -> Result<Option<V
         return Ok(None);
     }
     let v: Option<Option<sqlx::types::Json<Value>>> =
-        sqlx::query_scalar("SELECT headers -> $2 FROM paperrust_task_queue WHERE task_id = $1").bind(task_id).bind(key).fetch_optional(&mut *conn).await?;
+        sqlx::query_scalar("SELECT headers -> $2 FROM paperrust_task_queue WHERE task_id = $1")
+            .bind(task_id)
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await?;
     Ok(v.flatten().map(|j| j.0).filter(|v| !v.is_null()))
 }
 

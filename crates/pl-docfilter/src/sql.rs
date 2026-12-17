@@ -183,7 +183,10 @@ pub fn folder_exists(c: &pl_domain::filter::FolderCond) -> SimpleExpr {
     let member_visible = |sel: &mut SelectStatement| {
         if let Some((uid, subjects)) = scope {
             sel.and_where(Expr::cust_with_exprs(
-                format!(r#"EXISTS (SELECT 1 FROM "{FOLDER}" AS "pfv" WHERE "pfv"."id" = "pdf"."folder_id" AND {})"#, folder_visible_sql("pfv")),
+                format!(
+                    r#"EXISTS (SELECT 1 FROM "{FOLDER}" AS "pfv" WHERE "pfv"."id" = "pdf"."folder_id" AND {})"#,
+                    folder_visible_sql("pfv")
+                ),
                 binds(uid, subjects),
             ));
         }

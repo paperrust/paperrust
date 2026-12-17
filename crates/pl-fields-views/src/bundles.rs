@@ -759,7 +759,10 @@ mod tests {
             assert!(url.contains("127.0.0.1") || url.contains("localhost"), "local servers only");
             let schema = format!("pl_fv_bundle_{name}_{}", std::process::id());
             let admin = PgPool::connect(&url).await.expect("connect");
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"))).execute(&admin).await.expect("schema");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}")))
+                .execute(&admin)
+                .await
+                .expect("schema");
             let s = schema.clone();
             let pool = PgPoolOptions::new()
                 .max_connections(2)

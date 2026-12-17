@@ -76,7 +76,8 @@ async fn users(db: &PgPool) -> Vec<User> {
 }
 
 async fn table_ids(db: &PgPool, table: &str) -> Vec<i64> {
-    let rows: Vec<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!("SELECT id::int8 FROM {table} ORDER BY id"))).fetch_all(db).await.unwrap();
+    let rows: Vec<(i64,)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(&*format!("SELECT id::int8 FROM {table} ORDER BY id"))).fetch_all(db).await.unwrap();
     rows.into_iter().map(|r| r.0).collect()
 }
 
@@ -280,7 +281,10 @@ async fn compare_objects(db: &PgPool, us: &[User], rng: &mut StdRng, sample: usi
     for mm in [pl_mail::perms::MAIL_ACCOUNT, pl_mail::perms::MAIL_RULE] {
         let ct = pl_mail::perms::content_type_id(db, mm).await.unwrap();
         let rows: Vec<(i32, Option<i32>)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(&*format!("SELECT id, owner_id FROM {} ORDER BY id", mm.table))).fetch_all(db).await.unwrap();
+            sqlx::query_as(sqlx::AssertSqlSafe(&*format!("SELECT id, owner_id FROM {} ORDER BY id", mm.table)))
+                .fetch_all(db)
+                .await
+                .unwrap();
         let pks: Vec<i32> = rows.iter().map(|r| r.0).collect();
         grants::set_override(Some(Engine::Legacy));
         let gl = pl_mail::perms::grantees(db, mm, ct, &pks).await.unwrap();
@@ -449,13 +453,15 @@ async fn mutate(db: &PgPool, rng: &mut StdRng, stats: &mut Stats) -> &'static st
             } else {
                 return "noop";
             };
-            let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!("INSERT INTO {t} (object_pk, content_type_id, permission_id, {col}) VALUES ($1, $2, $3, $4)")))
-                .bind(oid.to_string())
-                .bind(ct)
-                .bind(pid)
-                .bind(who as i32)
-                .execute(db)
-                .await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                "INSERT INTO {t} (object_pk, content_type_id, permission_id, {col}) VALUES ($1, $2, $3, $4)"
+            )))
+            .bind(oid.to_string())
+            .bind(ct)
+            .bind(pid)
+            .bind(who as i32)
+            .execute(db)
+            .await;
             "guardian_insert_ct_mismatch"
         }
         53..=65 => {
@@ -506,7 +512,11 @@ async fn mutate(db: &PgPool, rng: &mut StdRng, stats: &mut Stats) -> &'static st
                 return "noop";
             };
             let col = if rng.gen_bool(0.5) { "is_superuser" } else { "is_active" };
-            sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE auth_user SET {col} = NOT {col} WHERE id = $1"))).bind(*u as i32).execute(db).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE auth_user SET {col} = NOT {col} WHERE id = $1")))
+                .bind(*u as i32)
+                .execute(db)
+                .await
+                .unwrap();
             if col == "is_superuser" { "superuser_flip" } else { "active_flip" }
         }
         89..=92 => {
@@ -657,7 +667,10 @@ async fn time_sql(db: &PgPool, sql: &str, reps: usize) -> (f64, i64) {
     let mut n = 0;
     for _ in 0..reps {
         let t = std::time::Instant::now();
-        n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*format!("SELECT count(*)::int8 FROM ({sql}) s"))).fetch_one(db).await.unwrap();
+        n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*format!("SELECT count(*)::int8 FROM ({sql}) s")))
+            .fetch_one(db)
+            .await
+            .unwrap();
         best = best.min(t.elapsed().as_secs_f64() * 1000.0);
     }
     (best, n)

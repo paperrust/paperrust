@@ -128,8 +128,13 @@ async fn insert_copy(conn: &mut PgConnection, from: i64, content: &str, root: Op
         "INSERT INTO documents_document ({list}, content, checksum, root_document_id) \
          SELECT {list}, $2, md5(random()::text), $3 FROM documents_document WHERE id = $1 RETURNING id"
     );
-    let id: i32 =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(from as i32).bind(content).bind(root.map(|r| r as i32)).fetch_one(&mut *conn).await.expect("insert");
+    let id: i32 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
+        .bind(from as i32)
+        .bind(content)
+        .bind(root.map(|r| r as i32))
+        .fetch_one(&mut *conn)
+        .await
+        .expect("insert");
     i64::from(id)
 }
 

@@ -927,10 +927,8 @@ async fn purge_keeps_results_of_open_chords() {
     let mut q_opts = Signature::default().options;
     q_opts.queue = Some(q.clone());
     let sig = |task: &str, k: Value| Signature { options: q_opts.clone(), ..Signature::new(task, kw(k)) };
-    let group = queue
-        .enqueue_chord((0..3).map(|i| sig("test.part", json!({"i": i}))).collect(), sig("test.body", json!({})), None)
-        .await
-        .unwrap();
+    let group =
+        queue.enqueue_chord((0..3).map(|i| sig("test.part", json!({"i": i}))).collect(), sig("test.body", json!({})), None).await.unwrap();
     let (stop, h) = start(&pool, handlers, cfg(&q, &[("PAPERLESS_TASK_WORKERS", "3")]));
     let (p2, gid) = (pool.clone(), group.to_string());
     wait_for("two members done", 20, || {

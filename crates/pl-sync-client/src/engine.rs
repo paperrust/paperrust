@@ -676,7 +676,9 @@ impl SyncClient {
 
         let mut feed = feed;
         if feed {
-            match sendable(self.sync_feed(row.cursor.clone(), info.min_cursor.clone(), full_due, epoch_changed, info.perm_epoch, &mut rep)).await {
+            match sendable(self.sync_feed(row.cursor.clone(), info.min_cursor.clone(), full_due, epoch_changed, info.perm_epoch, &mut rep))
+                .await
+            {
                 // The server announces the feed but does not serve it (change capture switched off
                 // or not installed): its log is frozen, so an empty page proves nothing. Check the
                 // visibility completely instead (query mode) until the feed is back.
@@ -787,7 +789,9 @@ impl SyncClient {
             let page = match self.inner.remote.changes(cursor.as_deref(), FEED_LIMIT, Some(&META_KINDS), 0).await {
                 Err(Error::CursorExpired) => match bootstrap_restart(cursor.is_some(), restarted, floor) {
                     Some(from) => {
-                        tracing::info!("bootstrap cursor below the server's min_cursor; reading the feed from min_cursor and reconciling in full");
+                        tracing::info!(
+                            "bootstrap cursor below the server's min_cursor; reading the feed from min_cursor and reconciling in full"
+                        );
                         cursor = Some(from);
                         restarted = true;
                         continue;
@@ -966,7 +970,9 @@ impl SyncClient {
         let p = match self.preview_selection(&items).await {
             // resolve refused: if the document list is refused as well, the account lost the right
             // to read documents → remove them instead of failing at the same place every run
-            Err(Error::Api { status: 403, .. }) if matches!(self.inner.remote.ids("document").await, Err(Error::Api { status: 403, .. })) => {
+            Err(Error::Api { status: 403, .. })
+                if matches!(self.inner.remote.ids("document").await, Err(Error::Api { status: 403, .. })) =>
+            {
                 tracing::warn!("the server denies reading documents; removing the local documents");
                 return self.purge_all_documents(rep).await;
             }
@@ -1257,7 +1263,11 @@ pub(crate) const OWNER_IDENTITY: &str = "owner_identity";
 
 /// Stable identity of the logged-in account from `/me` (`uuid`).
 pub(crate) fn account_identity(me: &Value) -> Result<String> {
-    me["uuid"].as_str().filter(|u| !u.trim().is_empty()).map(str::to_string).ok_or_else(|| Error::Protocol("account identity missing".into()))
+    me["uuid"]
+        .as_str()
+        .filter(|u| !u.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| Error::Protocol("account identity missing".into()))
 }
 
 /// Where the bootstrap continues after the server answered `410` to one of its requests.

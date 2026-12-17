@@ -235,11 +235,13 @@ pub async fn get_checked(
 /// generated. Handing them to a client needs [`get_checked`] (PR-197).
 pub async fn get(pool: &PgPool, user_id: i64, uuid: Uuid) -> Result<Option<(Conversation, Vec<Message>)>> {
     ensure(pool).await?;
-    let Some(r) = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {CONV_COLS} FROM paperrust_ask_conversation c WHERE c.uuid = $1 AND c.user_id = $2")))
-        .bind(uuid)
-        .bind(user_id as i32)
-        .fetch_optional(pool)
-        .await?
+    let Some(r) = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        "SELECT {CONV_COLS} FROM paperrust_ask_conversation c WHERE c.uuid = $1 AND c.user_id = $2"
+    )))
+    .bind(uuid)
+    .bind(user_id as i32)
+    .fetch_optional(pool)
+    .await?
     else {
         return Ok(None);
     };

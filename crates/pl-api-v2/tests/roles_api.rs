@@ -238,7 +238,11 @@ async fn assignments_keep_a_history() {
     let (st, ov) = call(&r, "GET", "/roles", SU_TOKEN, None).await;
     assert_eq!(st, StatusCode::OK);
     let (read, edit) = (role_id(&ov, "read"), role_id(&ov, "edit"));
-    sqlx::query("DELETE FROM paperrust_role_audit WHERE subject = 'user' AND subject_id = $1").bind(ids.plain).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM paperrust_role_audit WHERE subject = 'user' AND subject_id = $1")
+        .bind(ids.plain)
+        .execute(&pool)
+        .await
+        .unwrap();
     for role in [read, edit] {
         let (st, out) = call(&r, "POST", &format!("/roles/{role}/assign"), SU_TOKEN, Some(json!({"users":[ids.plain]}))).await;
         assert_eq!(st, StatusCode::OK, "{out}");

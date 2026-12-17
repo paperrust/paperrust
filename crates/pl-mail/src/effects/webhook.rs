@@ -297,7 +297,9 @@ pub async fn send_webhook(req: &WebhookRequest, s: &WebhookSettings) -> Result<u
     let r = send_pinned(req, &target, s).await;
     match &r {
         Ok(_) => tracing::info!(target: "paperless.workflows.webhooks", "Webhook sent to {}", log_target(&req.url)),
-        Err(e) => tracing::error!(target: "paperless.workflows.webhooks", "Failed attempt sending webhook to {}: {e}", log_target(&req.url)),
+        Err(e) => {
+            tracing::error!(target: "paperless.workflows.webhooks", "Failed attempt sending webhook to {}: {e}", log_target(&req.url))
+        }
     }
     r
 }

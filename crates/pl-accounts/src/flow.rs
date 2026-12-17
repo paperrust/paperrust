@@ -149,9 +149,7 @@ impl Login {
     pub fn password_unchanged(&self, user: &User, secret_key: &str) -> bool {
         match self.state.get(PASSWORD_BINDING_KEY) {
             None => true,
-            Some(Value::String(h)) => {
-                pl_authz::signing::constant_time_eq(h.as_bytes(), user.session_auth_hash(secret_key).as_bytes())
-            }
+            Some(Value::String(h)) => pl_authz::signing::constant_time_eq(h.as_bytes(), user.session_auth_hash(secret_key).as_bytes()),
             Some(_) => false,
         }
     }

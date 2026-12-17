@@ -54,7 +54,11 @@ pub async fn filtered_documents_ext(
 /// (`custom_field_query`, audit PR-106) and folders (`folder__*`, audit PR-342). Every other list
 /// request keeps the plain context and pays nothing for it.
 pub(crate) fn filter_context<'k>(tz: chrono_tz::Tz, user: &User, mut keys: impl Iterator<Item = &'k str>) -> FilterContext {
-    if keys.any(|k| k == "custom_field_query" || k.starts_with("folder__")) { FilterContext::for_user(tz, user) } else { FilterContext::new(tz) }
+    if keys.any(|k| k == "custom_field_query" || k.starts_with("folder__")) {
+        FilterContext::for_user(tz, user)
+    } else {
+        FilterContext::new(tz)
+    }
 }
 
 /// Convert a pl-search response (400/403) into an `ApiError` with an identical body.

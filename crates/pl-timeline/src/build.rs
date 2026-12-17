@@ -394,7 +394,9 @@ mod tests {
         }
         let areas = vec![area(1, 0, &[1])];
         let states = HashMap::new();
-        for (from, to) in [(d(2024, 1, 1), d(2024, 1, 1)), (d(2023, 6, 1), d(2024, 6, 1)), (d(2010, 1, 1), d(2012, 1, 1)), (d(2031, 1, 1), d(2033, 1, 1))] {
+        for (from, to) in
+            [(d(2024, 1, 1), d(2024, 1, 1)), (d(2023, 6, 1), d(2024, 6, 1)), (d(2010, 1, 1), d(2012, 1, 1)), (d(2031, 1, 1), d(2033, 1, 1))]
+        {
             let w = DateWindow { from, to, spans: true };
             let part: Vec<DateRow> = rows.iter().filter(|r| w.needs(r.kind, r.date)).cloned().collect();
             assert!(part.len() < rows.len());

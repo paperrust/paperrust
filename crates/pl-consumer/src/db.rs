@@ -754,7 +754,11 @@ pub async fn inbox_tags(conn: &mut PgConnection, owner: Option<&pl_authz::User>)
 
 /// [`inbox_tags`]; with `unowned_only` a document without owner only gets inbox tags without
 /// owner (PR-392) instead of the inbox tags of every user.
-pub async fn inbox_tags_scoped(conn: &mut PgConnection, owner: Option<&pl_authz::User>, unowned_only: bool) -> Result<Vec<i64>, sqlx::Error> {
+pub async fn inbox_tags_scoped(
+    conn: &mut PgConnection,
+    owner: Option<&pl_authz::User>,
+    unowned_only: bool,
+) -> Result<Vec<i64>, sqlx::Error> {
     let mut q = Query::select();
     q.column((a("t"), a("id")))
         .from_as(a("documents_tag"), a("t"))

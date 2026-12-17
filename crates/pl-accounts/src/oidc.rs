@@ -634,9 +634,8 @@ mod tests {
     /// PR-384: the replay key sits in the guarded cache area and identifies issuer + id.
     #[test]
     fn jti_key_is_guarded_and_distinct() {
-        let claims = |iss: &str, jti: &str| {
-            serde_json::json!({"iss": iss, "jti": jti, "exp": 1_000_100}).as_object().cloned().unwrap_or_default()
-        };
+        let claims =
+            |iss: &str, jti: &str| serde_json::json!({"iss": iss, "jti": jti, "exp": 1_000_100}).as_object().cloned().unwrap_or_default();
         let (k, ttl) = jti_key(&claims("https://idp", "j1"), 1_000_000.0).unwrap();
         assert!(pl_core::cache::is_guarded_key(&k), "{k}");
         assert!(k.starts_with("paperrust:once:oidc-jti:") && !k.starts_with("allauth:rl:"), "{k}");
@@ -672,7 +671,10 @@ mod tests {
     /// `Content-Length` header; a normal one is parsed.
     #[tokio::test]
     async fn provider_response_size_is_limited() {
-        let small = serve_once(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"sub\":\"a\"}".to_vec()).await;
+        let small = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"sub\":\"a\"}".to_vec(),
+        )
+        .await;
         assert_eq!(get_json(&small, None, false).await.unwrap(), serde_json::json!({"sub": "a"}));
 
         let body = vec![b' '; MAX_PROVIDER_RESPONSE + 1];
@@ -693,7 +695,8 @@ mod tests {
     #[tokio::test]
     async fn downgrade_redirect_is_refused() {
         let url = serve_once(
-            b"HTTP/1.1 302 Found\r\nLocation: http://idp.example.invalid/userinfo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            b"HTTP/1.1 302 Found\r\nLocation: http://idp.example.invalid/userinfo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
         )
         .await;
         assert!(matches!(get_json(&url, Some("tok"), false).await, Err(OidcError::Request(_))));

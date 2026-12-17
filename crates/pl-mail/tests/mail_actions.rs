@@ -277,7 +277,11 @@ async fn unconfirmed_uidvalidity_changes_nothing() {
 /// STATUS reports another value → skipped.
 #[tokio::test]
 async fn uidvalidity_confirmed_by_status() {
-    let c = || fake_imap::Config { capabilities: "IMAP4rev1 AUTH=PLAIN UIDPLUS".into(), select_without_uidvalidity: true, ..Default::default() };
+    let c = || fake_imap::Config {
+        capabilities: "IMAP4rev1 AUTH=PLAIN UIDPLUS".into(),
+        select_without_uidvalidity: true,
+        ..Default::default()
+    };
     let st = mailbox();
     let port = fake_imap::start(st.clone(), c()).await;
     let r = run_mail_action(&opts(), &account(port), &rule(ACTION_DELETE, ""), &target(1, Some("7"))).await;

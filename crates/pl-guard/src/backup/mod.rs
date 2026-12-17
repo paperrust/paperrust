@@ -601,10 +601,11 @@ fn cache_use(row: &CacheRow, f: &MediaFile, now: DateTime<Utc>) -> CacheUse {
 /// Cache entries for the files of a chunk (whether they may be used: [`cache_use`]).
 async fn cached_hashes(pool: &PgPool, chunk: &[MediaFile]) -> Result<HashMap<String, CacheRow>, sqlx::Error> {
     let paths: Vec<&str> = chunk.iter().map(|f| f.path.as_str()).collect();
-    let rows = sqlx::query("SELECT path, size, mtime_ns, ctime_ns, sha256, verified_at FROM paperrust_backup_filecache WHERE path = ANY($1)")
-        .bind(&paths)
-        .fetch_all(pool)
-        .await?;
+    let rows =
+        sqlx::query("SELECT path, size, mtime_ns, ctime_ns, sha256, verified_at FROM paperrust_backup_filecache WHERE path = ANY($1)")
+            .bind(&paths)
+            .fetch_all(pool)
+            .await?;
     let mut out = HashMap::new();
     for r in rows {
         let p: String = r.try_get("path")?;
@@ -1825,7 +1826,10 @@ mod tests {
         let no_ctime = MediaFile { ctime_ns: None, ..f.clone() };
         let old = CacheRow { verified_at: Some(now - chrono::Duration::days(REVERIFY_DAYS)), ..row.clone() };
         assert_eq!(cache_use(&old, &no_ctime, now), CacheUse::Miss);
-        assert_eq!(cache_use(&CacheRow { verified_at: Some(now - chrono::Duration::days(1)), ..row.clone() }, &no_ctime, now), CacheUse::Hit);
+        assert_eq!(
+            cache_use(&CacheRow { verified_at: Some(now - chrono::Duration::days(1)), ..row.clone() }, &no_ctime, now),
+            CacheUse::Hit
+        );
         // entry of an older version: verified once within the period, on the day of its slot
         let legacy = CacheRow { ctime_ns: None, verified_at: None, ..row.clone() };
         let day0 = DateTime::<Utc>::from_timestamp(0, 0).unwrap();
@@ -1847,7 +1851,8 @@ mod tests {
         std::fs::write(tmp.join("abc.age.tmp"), b"x").unwrap();
         std::fs::write(tmp.join("keep.txt"), b"not ours").unwrap();
         prepare_tmp_dir(&tmp).unwrap();
-        let mut left: Vec<String> = std::fs::read_dir(&tmp).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let mut left: Vec<String> =
+            std::fs::read_dir(&tmp).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         left.sort();
         assert_eq!(left, vec!["keep.txt"]);
         #[cfg(unix)]

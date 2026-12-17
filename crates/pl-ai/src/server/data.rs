@@ -131,7 +131,8 @@ pub async fn load_doc(db: &PgPool, id: i64) -> DResult<Option<AiDoc>> {
          FROM documents_document d LEFT JOIN documents_document r ON r.id = d.root_document_id \
          WHERE d.id = $1 AND d.deleted_at IS NULL"
     );
-    let Some(r) = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(i32::try_from(id).unwrap_or(-1)).fetch_optional(db).await.map_err(db_err)? else {
+    let Some(r) = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(i32::try_from(id).unwrap_or(-1)).fetch_optional(db).await.map_err(db_err)?
+    else {
         return Ok(None);
     };
     let g = |c: &str| r.try_get::<Option<i32>, _>(c).ok().flatten().map(i64::from);

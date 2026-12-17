@@ -332,10 +332,11 @@ pub async fn query_documents(r: &Replica, q: &DocQuery) -> Result<Value> {
     };
     let mut out = json!({"items": items, "next_cursor": next_cursor});
     if q.count {
-        let n: i64 = bind_all(sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM document d WHERE {base_where}"))), &base_args)
-            .fetch_one(r.pool())
-            .await?
-            .get(0);
+        let n: i64 =
+            bind_all(sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM document d WHERE {base_where}"))), &base_args)
+                .fetch_one(r.pool())
+                .await?
+                .get(0);
         out["count"] = json!(n);
     }
     Ok(out)

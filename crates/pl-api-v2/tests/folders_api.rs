@@ -374,7 +374,11 @@ async fn move_honours_concurrent_owner_change() {
     let (s, body) = mv.await.unwrap();
 
     // restore the reference data before asserting
-    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE {table} SET owner_id = NULL WHERE id = $1"))).bind(doc as i32).execute(&pool).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE {table} SET owner_id = NULL WHERE id = $1")))
+        .bind(doc as i32)
+        .execute(&pool)
+        .await
+        .unwrap();
     let placed = folder_of(&pool, doc).await;
     cleanup(&pool).await;
     assert!(waited, "the move must wait for the in-flight owner change");

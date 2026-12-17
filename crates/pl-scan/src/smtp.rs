@@ -1177,7 +1177,9 @@ mod tests {
         assert_eq!(c.rate_per_minute, 30);
         assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), (SETTING_LISTEN, "nope")]), PathBuf::new()).is_err());
         assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_MAX_MB, "0")]), PathBuf::new()).is_err());
-        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_ALLOWED_IPS, "1.2.3.400")]), PathBuf::new()).is_err());
+        assert!(
+            SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_ALLOWED_IPS, "1.2.3.400")]), PathBuf::new()).is_err()
+        );
         assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_TLS_CERT, "x.pem")]), PathBuf::new()).is_err());
         assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_REQUIRE_TLS, "on")]), PathBuf::new()).is_err());
         assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_IMPLICIT_TLS, "on")]), PathBuf::new()).is_err());
@@ -1208,7 +1210,8 @@ mod tests {
         assert!(!c.require_tls && c.tls.is_none() && c.allow_plaintext);
         let c = cfg(&[on(SETTING_ENABLED), on(SETTING_ALLOW_PLAINTEXT), cert.clone(), key.clone()]).unwrap().unwrap();
         assert!(!c.require_tls && c.tls.is_some());
-        let c = cfg(&[on(SETTING_ENABLED), on(SETTING_ALLOW_PLAINTEXT), on(SETTING_REQUIRE_TLS), cert.clone(), key.clone()]).unwrap().unwrap();
+        let c =
+            cfg(&[on(SETTING_ENABLED), on(SETTING_ALLOW_PLAINTEXT), on(SETTING_REQUIRE_TLS), cert.clone(), key.clone()]).unwrap().unwrap();
         assert!(c.require_tls);
         // loopback is not a network interface
         for l in ["127.0.0.1:2525", "[::1]:2525"] {

@@ -153,7 +153,13 @@ async fn parallel_creates_keep_the_area_limit() {
     let pool = pool().await;
     let user = 990_001_i64;
     store::delete_scope(&pool, Scope::User, user).await.unwrap();
-    let values = |n: usize| AreaValues { name: format!("area {n}"), color: "#B7410E".into(), icon: "home".into(), order: n as i64, rules: Rules::default() };
+    let values = |n: usize| AreaValues {
+        name: format!("area {n}"),
+        color: "#B7410E".into(),
+        icon: "home".into(),
+        order: n as i64,
+        rules: Rules::default(),
+    };
     for n in 0..MAX_AREAS - 1 {
         store::insert_area(&pool, Scope::User, user, &values(n)).await.unwrap();
     }

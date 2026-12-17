@@ -429,8 +429,9 @@ pub async fn load_file(conn: &mut PgConnection, path: &Path) -> CliResult<usize>
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(1);
     let file = path.to_path_buf();
-    let reader =
-        tokio::task::spawn_blocking(move || read_stream(&file, BATCH_ROWS, &mut |ev| tx.blocking_send(ev).map_err(|_| "aborted".to_string())));
+    let reader = tokio::task::spawn_blocking(move || {
+        read_stream(&file, BATCH_ROWS, &mut |ev| tx.blocking_send(ev).map_err(|_| "aborted".to_string()))
+    });
     let mut total = 0usize;
     let mut current: Option<&Plan> = None;
     let mut failed: Option<CliError> = None;

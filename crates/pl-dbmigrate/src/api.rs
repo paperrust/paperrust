@@ -274,7 +274,8 @@ async fn check_doc(
     limits: Limits,
     problems: &mut Vec<String>,
 ) -> Result<()> {
-    let send = |url: String| async move { client.get(url).header("Authorization", auth).send().await.map_err(|e| anyhow!("{}", e.without_url())) };
+    let send =
+        |url: String| async move { client.get(url).header("Authorization", auth).send().await.map_err(|e| anyhow!("{}", e.without_url())) };
     let r = send(format!("{base}/api/documents/{}/", d.id)).await?;
     if !r.status().is_success() {
         problems.push(format!("API antwortet {}", r.status()));
@@ -433,10 +434,14 @@ mod tests {
     /// Audit PR-371: the token leaves this machine only over TLS; a refused address is not contacted.
     #[tokio::test]
     async fn token_only_over_tls_or_loopback() {
-        for ok in ["https://paperrust.example", "https://10.0.0.5:8443/", "http://127.0.0.1:8000", "http://localhost:8000/", "http://[::1]:8000"] {
+        for ok in
+            ["https://paperrust.example", "https://10.0.0.5:8443/", "http://127.0.0.1:8000", "http://localhost:8000/", "http://[::1]:8000"]
+        {
             assert!(check_api_url(ok).is_ok(), "{ok}");
         }
-        for bad in ["http://paperrust.example", "http://192.168.0.10:8000", "http://webserver:8000", "ftp://127.0.0.1", "127.0.0.1:8000", ""] {
+        for bad in
+            ["http://paperrust.example", "http://192.168.0.10:8000", "http://webserver:8000", "ftp://127.0.0.1", "127.0.0.1:8000", ""]
+        {
             assert!(check_api_url(bad).is_err(), "{bad}");
         }
         let one = DocRow { id: 1, ..Default::default() };

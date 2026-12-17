@@ -307,8 +307,10 @@ pub async fn restore(pool: &PgPool, dump_file: &Path, allow_missing: bool) -> Re
     }
     let mut blocking: Vec<String> = Vec::new();
     for t in extra.iter().filter(|t| t.0 != LEGACY_SCHEMA) {
-        let has_rows: bool =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT EXISTS (SELECT 1 FROM {})", fq(t)))).fetch_one(&mut *tx).await.map_err(|e| e.to_string())?;
+        let has_rows: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT EXISTS (SELECT 1 FROM {})", fq(t))))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         if has_rows {
             blocking.push(format!("{}.{}", t.0, t.1));
         }
@@ -452,10 +454,15 @@ async fn reset_sequences(
         let tbl: String = r.try_get("tbl")?;
         let col: String = r.try_get("col")?;
         let max_id: Option<i64> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT max({})::bigint FROM public.{}", qi(&col), qi(&tbl)))).fetch_one(&mut *conn).await?;
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT max({})::bigint FROM public.{}", qi(&col), qi(&tbl))))
+                .fetch_one(&mut *conn)
+                .await?;
         let saved = if seqschema == "public" { saved.get(&seqname).copied() } else { None };
         if let Some(v) = sequence_value(max_id, saved) {
-            sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT setval('{}', $1, true)", seq.replace('\'', "''")))).bind(v).execute(&mut *conn).await?;
+            sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT setval('{}', $1, true)", seq.replace('\'', "''"))))
+                .bind(v)
+                .execute(&mut *conn)
+                .await?;
         }
     }
     Ok(())

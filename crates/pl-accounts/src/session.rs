@@ -178,7 +178,10 @@ impl Session {
         Ok(Some(if self.expire_at_browser_close(s) {
             format!("{name}={key}; HttpOnly; Path=/; SameSite=Lax{secure}")
         } else {
-            format!("{name}={key}; expires={}; HttpOnly; Max-Age={age}; Path=/; SameSite=Lax{secure}", http_date(now + Duration::seconds(age)))
+            format!(
+                "{name}={key}; expires={}; HttpOnly; Max-Age={age}; Path=/; SameSite=Lax{secure}",
+                http_date(now + Duration::seconds(age))
+            )
         }))
     }
 

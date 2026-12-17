@@ -328,7 +328,8 @@ mod tests {
         assert!(!schema_matches(&other_tokenizer("content")));
         assert!(!schema_matches(&other_tokenizer("autocomplete_word")));
         assert!(!schema_matches(&other_tokenizer("notes")), "json field");
-        let unindexed = |name: &'static str| schema_with(move |d| if d.name == name { FieldDescriptor { indexed: false, ..*d } } else { *d });
+        let unindexed =
+            |name: &'static str| schema_with(move |d| if d.name == name { FieldDescriptor { indexed: false, ..*d } } else { *d });
         for name in ["title", "custom_fields", "id", "owner_id", "created"] {
             assert!(!schema_matches(&unindexed(name)), "{name} not indexed");
         }
@@ -347,8 +348,11 @@ mod tests {
         .unwrap();
         assert_eq!(check_index_dir(dir.path(), Some("en")), IndexState::SettingsMismatch("schema version".into()));
         // PR-314: an arbitrary or missing fingerprint is a mismatch
-        std::fs::write(dir.path().join(SETTINGS_FILE), format!(r#"{{"schema_version": {SCHEMA_VERSION}, "language": "en", "schema_fingerprint": "x"}}"#))
-            .unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            format!(r#"{{"schema_version": {SCHEMA_VERSION}, "language": "en", "schema_fingerprint": "x"}}"#),
+        )
+        .unwrap();
         assert_eq!(check_index_dir(dir.path(), Some("en")), IndexState::SettingsMismatch("schema fingerprint".into()));
         std::fs::write(dir.path().join(SETTINGS_FILE), format!(r#"{{"schema_version": {SCHEMA_VERSION}, "language": "en"}}"#)).unwrap();
         assert_eq!(check_index_dir(dir.path(), Some("en")), IndexState::SettingsMismatch("schema fingerprint".into()));

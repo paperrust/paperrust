@@ -38,9 +38,9 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, FixedOffset, Utc};
+use pl_authz::AuthUser;
 use pl_authz::models::{CORRESPONDENT, DOCUMENT, DOCUMENT_TYPE, STORAGE_PATH, TAG};
 use pl_authz::perms::{ObjRef, has_perms_owner_aware};
-use pl_authz::AuthUser;
 use pl_core::{ApiError, AppState, Drf, RequestContext};
 use pl_matching::{Classifier, MatchDocument, Matchable};
 use serde_json::{Value, json};
@@ -435,11 +435,23 @@ mod tests {
     use super::*;
 
     fn cand(id: i64) -> Matchable {
-        Matchable { id, class_name: "Tag".into(), name: format!("t{id}"), match_text: "x".into(), matching_algorithm: 1, is_insensitive: true }
+        Matchable {
+            id,
+            class_name: "Tag".into(),
+            name: format!("t{id}"),
+            match_text: "x".into(),
+            matching_algorithm: 1,
+            is_insensitive: true,
+        }
     }
 
     fn cands(tags: &[i64]) -> Candidates {
-        Candidates { correspondents: vec![cand(1)], tags: tags.iter().map(|i| cand(*i)).collect(), document_types: vec![], storage_paths: vec![] }
+        Candidates {
+            correspondents: vec![cand(1)],
+            tags: tags.iter().map(|i| cand(*i)).collect(),
+            document_types: vec![],
+            storage_paths: vec![],
+        }
     }
 
     fn key(hash: &str, user: i64, t: DateTime<Utc>, n: i64, c: &Candidates) -> SuggestionKey {
@@ -477,7 +489,8 @@ mod tests {
         edited.tags[1].match_text = "y".into();
         assert_ne!(before.fingerprint(), edited.fingerprint());
         // same id in another type is another candidate set
-        let moved = Candidates { correspondents: vec![], tags: vec![cand(1), cand(1), cand(2)], document_types: vec![], storage_paths: vec![] };
+        let moved =
+            Candidates { correspondents: vec![], tags: vec![cand(1), cand(1), cand(2)], document_types: vec![], storage_paths: vec![] };
         assert_ne!(before.fingerprint(), moved.fingerprint());
 
         let (kb, ka) = (key("abc", 2, t, 3, &before), key("abc", 2, t, 3, &after));

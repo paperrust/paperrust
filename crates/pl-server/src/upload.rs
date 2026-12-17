@@ -436,7 +436,8 @@ impl Lookups for PgLookups {
             // `table` is a fixed identifier from this module, never user input.
             let ids: Vec<i32> = ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
             let sql = format!("SELECT id FROM {table} WHERE id = ANY($1){}", visible_filter(&self.user, table));
-            let rows: Vec<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ids).fetch_all(&self.pool).await.map_err(ApiError::internal)?;
+            let rows: Vec<(i32,)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ids).fetch_all(&self.pool).await.map_err(ApiError::internal)?;
             Ok(rows.into_iter().map(|(i,)| i64::from(i)).collect())
         })
     }
@@ -461,7 +462,8 @@ impl Lookups for PgLookups {
             let permitted = pl_authz::objects::permitted_document_ids(Some(&self.user), "change_document", false)
                 .to_string(sea_query::PostgresQueryBuilder);
             let sql = format!("SELECT count(*) FROM documents_document WHERE deleted_at IS NULL AND id = ANY($1) AND id IN ({permitted})");
-            let (n,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ids).fetch_one(&self.pool).await.map_err(ApiError::internal)?;
+            let (n,): (i64,) =
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ids).fetch_one(&self.pool).await.map_err(ApiError::internal)?;
             Ok(n)
         })
     }
@@ -1314,7 +1316,9 @@ mod tests {
         for (name, file, content) in parts {
             out.extend_from_slice(b"--XB\r\n");
             match file {
-                Some(f) => out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\n").as_bytes()),
+                Some(f) => {
+                    out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\n").as_bytes())
+                }
                 None => out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"\r\n").as_bytes()),
             }
             out.extend_from_slice(b"\r\n");
@@ -1418,10 +1422,7 @@ mod tests {
         assert!(integer_field(&"9".repeat(60), 0, ASN_MAX).unwrap_err().contains("less than"));
         // The upload form stops at the largest storable ASN, not at upstream's 0xFFFFFFFF.
         assert_eq!(integer_field("2147483647", 0, ASN_MAX_STORABLE), Ok(2_147_483_647));
-        assert_eq!(
-            integer_field("2147483648", 0, ASN_MAX_STORABLE),
-            Err("Ensure this value is less than or equal to 2147483647.".into())
-        );
+        assert_eq!(integer_field("2147483648", 0, ASN_MAX_STORABLE), Err("Ensure this value is less than or equal to 2147483647.".into()));
         assert!(decimal_12_2("1234567890.12") && !decimal_12_2("12345678901") && !decimal_12_2("1.234") && !decimal_12_2("abc"));
         assert!(decimal_12_2("1e2") && !decimal_12_2("1e20") && decimal_12_2("0.00"));
         assert!(monetary_regex("GBP123.45") && monetary_regex("EUR-1.5") && !monetary_regex("EUR12"));

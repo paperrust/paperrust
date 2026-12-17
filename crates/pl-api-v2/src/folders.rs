@@ -1014,11 +1014,12 @@ pub async fn move_documents(State(state): State<AppState>, Caller(p): Caller, V2
     lock_documents(&mut tx, table, &ids32).await?;
     // like bulk_edit: unknown/invisible -> 400, visible but not changeable -> 403
     let vis = pl_store::visible_ids_sql_for(&user, Kind::Document);
-    let visible: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*)::int8 FROM ({vis}) v(id) WHERE v.id = ANY($1::int8[])")))
-        .bind(&ids)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db)?;
+    let visible: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*)::int8 FROM ({vis}) v(id) WHERE v.id = ANY($1::int8[])")))
+            .bind(&ids)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
     if visible != ids.len() as i64 {
         return Err(V2Error(DomainError::field("documents", "Some documents don't exist or were specified twice.")));
     }

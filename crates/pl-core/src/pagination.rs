@@ -361,9 +361,7 @@ fn orders_by_select_alias(sql: &str) -> bool {
     // a bare `"alias"` item (not `"table"."alias"`, not inside an expression)
     order[..end].split(',').any(|item| {
         let item = item.trim();
-        item.strip_prefix('"')
-            .and_then(|r| r.split_once('"'))
-            .is_some_and(|(name, tail)| !tail.starts_with('.') && aliases.contains(&name))
+        item.strip_prefix('"').and_then(|r| r.split_once('"')).is_some_and(|(name, tail)| !tail.starts_with('.') && aliases.contains(&name))
     })
 }
 

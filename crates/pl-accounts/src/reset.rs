@@ -518,7 +518,10 @@ mod tests {
         let cache = crate::cache::Cache::backend_only(&state);
         let subj = Subject { ip: None, key: Some(super::RESET_MAIL_GLOBAL_KEY), user_id: None };
         for i in 0..100 {
-            assert!(consume(&cache, super::RESET_MAIL_GLOBAL_ACTION, super::RESET_MAIL_GLOBAL_RATE, &subj, false).await.unwrap().is_some(), "{i}");
+            assert!(
+                consume(&cache, super::RESET_MAIL_GLOBAL_ACTION, super::RESET_MAIL_GLOBAL_RATE, &subj, false).await.unwrap().is_some(),
+                "{i}"
+            );
         }
         assert!(consume(&cache, super::RESET_MAIL_GLOBAL_ACTION, super::RESET_MAIL_GLOBAL_RATE, &subj, false).await.unwrap().is_none());
         let rates = crate::ratelimit::parse_rates(super::RESET_MAIL_GLOBAL_RATE);

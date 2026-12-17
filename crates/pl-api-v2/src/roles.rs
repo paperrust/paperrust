@@ -458,7 +458,10 @@ const ROLE_COLS: &str = "id, key::text, name::text, description, builtin, is_adm
 
 async fn load_roles<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> V2Result<Vec<Role>> {
     let rows: Vec<RoleRow> =
-        sqlx::query_as(sqlx::AssertSqlSafe(&*format!("SELECT {ROLE_COLS} FROM paperrust_role ORDER BY builtin DESC, id"))).fetch_all(ex).await.map_err(db)?;
+        sqlx::query_as(sqlx::AssertSqlSafe(&*format!("SELECT {ROLE_COLS} FROM paperrust_role ORDER BY builtin DESC, id")))
+            .fetch_all(ex)
+            .await
+            .map_err(db)?;
     Ok(rows.into_iter().map(role_from).collect())
 }
 

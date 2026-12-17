@@ -543,11 +543,8 @@ pub async fn prune(db: &mut PgConnection) -> Result<(), VErr> {
     let t = orphan_ids(db, T_TRIGGER, T_WF_TRIGGERS, "workflowtrigger_id", None).await?;
     delete_triggers(db, &t).await?;
     let keep = paperrust_else_action_ids(db, None).await?;
-    let a: Vec<i64> = orphan_ids(db, T_ACTION, T_WF_ACTIONS, "workflowaction_id", None)
-        .await?
-        .into_iter()
-        .filter(|id| !keep.contains(id))
-        .collect();
+    let a: Vec<i64> =
+        orphan_ids(db, T_ACTION, T_WF_ACTIONS, "workflowaction_id", None).await?.into_iter().filter(|id| !keep.contains(id)).collect();
     delete_actions(db, &a).await?;
     let e = orphan_ids(db, T_EMAIL, T_ACTION, "email_id", None).await?;
     exec_delete(db, T_EMAIL, "id", &e).await?;

@@ -27,8 +27,8 @@
 //! Django); the prefix is set by [`DjangoCache`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use sqlx::{PgPool, Row};
@@ -724,10 +724,12 @@ impl<'a> DjangoCache<'a> {
         let full = self.key(key);
         match self.backend_for(&full).await? {
             Backend::Local => Ok(self.local.get(&full)),
-            Backend::Postgres => Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT value FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE}")))
-                .bind(&full)
-                .fetch_optional(self.db)
-                .await?),
+            Backend::Postgres => Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+                "SELECT value FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE}"
+            )))
+            .bind(&full)
+            .fetch_optional(self.db)
+            .await?),
         }
     }
 
@@ -745,10 +747,12 @@ impl<'a> DjangoCache<'a> {
             }
         }
         if !pg.is_empty() {
-            let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT cache_key, value FROM paperrust_cache WHERE cache_key = ANY($1) AND {PG_LIVE}")))
-                .bind(&pg)
-                .fetch_all(self.db)
-                .await?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                "SELECT cache_key, value FROM paperrust_cache WHERE cache_key = ANY($1) AND {PG_LIVE}"
+            )))
+            .bind(&pg)
+            .fetch_all(self.db)
+            .await?;
             for r in rows {
                 found.insert(r.try_get("cache_key")?, r.try_get("value")?);
             }
@@ -793,11 +797,12 @@ impl<'a> DjangoCache<'a> {
             Backend::Postgres => {
                 if timeout == Some(0) {
                     // set and immediately expired: only "would it have been new?"
-                    let live: bool =
-                        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT EXISTS (SELECT 1 FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE})")))
-                            .bind(&full)
-                            .fetch_one(self.db)
-                            .await?;
+                    let live: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+                        "SELECT EXISTS (SELECT 1 FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE})"
+                    )))
+                    .bind(&full)
+                    .fetch_one(self.db)
+                    .await?;
                     return Ok(!live);
                 }
                 let added = sqlx::query(sqlx::AssertSqlSafe(&*format!(
@@ -847,10 +852,12 @@ impl<'a> DjangoCache<'a> {
         let (local, pg) = self.split_backend(&fulls).await?;
         let mut n = local.into_iter().filter(|k| self.local.delete(k)).count();
         if !pg.is_empty() {
-            let live: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("DELETE FROM paperrust_cache WHERE cache_key = ANY($1) RETURNING {PG_LIVE}")))
-                .bind(&pg)
-                .fetch_all(self.db)
-                .await?;
+            let live: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+                "DELETE FROM paperrust_cache WHERE cache_key = ANY($1) RETURNING {PG_LIVE}"
+            )))
+            .bind(&pg)
+            .fetch_all(self.db)
+            .await?;
             n += live.into_iter().filter(|l| *l).count();
         }
         Ok(n)
@@ -867,11 +874,12 @@ impl<'a> DjangoCache<'a> {
             },
             Backend::Postgres => {
                 let mut tx = self.db.begin().await?;
-                let cur: Option<Vec<u8>> =
-                    sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT value FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE} FOR UPDATE")))
-                        .bind(&full)
-                        .fetch_optional(&mut *tx)
-                        .await?;
+                let cur: Option<Vec<u8>> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+                    "SELECT value FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE} FOR UPDATE"
+                )))
+                .bind(&full)
+                .fetch_optional(&mut *tx)
+                .await?;
                 let Some(cur) = cur else {
                     return Ok(None);
                 };
@@ -900,10 +908,12 @@ impl<'a> DjangoCache<'a> {
             Backend::Local => Ok(self.local.compare_and_set(&full, expected, new, timeout)),
             Backend::Postgres => {
                 let mut tx = self.db.begin().await?;
-                let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT value, {PG_LIVE} AS live FROM paperrust_cache WHERE cache_key = $1 FOR UPDATE")))
-                    .bind(&full)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+                let row = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                    "SELECT value, {PG_LIVE} AS live FROM paperrust_cache WHERE cache_key = $1 FOR UPDATE"
+                )))
+                .bind(&full)
+                .fetch_optional(&mut *tx)
+                .await?;
                 let ok = match row {
                     // no row: insert; if a parallel inserter wins, it is a conflict
                     None if expected.is_none() => sqlx::query(sqlx::AssertSqlSafe(&*format!(
@@ -922,12 +932,14 @@ impl<'a> DjangoCache<'a> {
                         let cur: Vec<u8> = r.try_get("value")?;
                         let cur = live.then_some(cur.as_slice());
                         if cur == expected {
-                            sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE paperrust_cache SET value = $2, expires = {PG_EXPIRES} WHERE cache_key = $1")))
-                                .bind(&full)
-                                .bind(new)
-                                .bind(pg_timeout(timeout))
-                                .execute(&mut *tx)
-                                .await?;
+                            sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                                "UPDATE paperrust_cache SET value = $2, expires = {PG_EXPIRES} WHERE cache_key = $1"
+                            )))
+                            .bind(&full)
+                            .bind(new)
+                            .bind(pg_timeout(timeout))
+                            .execute(&mut *tx)
+                            .await?;
                             true
                         } else {
                             false

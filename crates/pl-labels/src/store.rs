@@ -160,7 +160,8 @@ fn document_sql(scope: Option<&str>) -> (String, String, Option<String>) {
 async fn collisions_inner(db: &mut PgConnection, first: u64, last: u64, scope: Option<&str>) -> Result<Collisions> {
     let (f, l) = (bound(first), bound(last));
     let (list_sql, count_sql, hidden_sql) = document_sql(scope);
-    let documents: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*list_sql)).bind(f).bind(l).bind(MAX_LISTED).fetch_all(&mut *db).await?;
+    let documents: Vec<i64> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*list_sql)).bind(f).bind(l).bind(MAX_LISTED).fetch_all(&mut *db).await?;
     let documents_total: i64 = if (documents.len() as i64) < MAX_LISTED {
         documents.len() as i64
     } else {
@@ -170,11 +171,13 @@ async fn collisions_inner(db: &mut PgConnection, first: u64, last: u64, scope: O
         Some(sql) => sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str())).bind(f).bind(l).fetch_one(&mut *db).await?,
         None => false,
     };
-    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("{RANGE_SELECT} WHERE p.first_asn <= $2 AND p.last_asn >= $1 ORDER BY p.first_asn LIMIT 20")))
-        .bind(f)
-        .bind(l)
-        .fetch_all(&mut *db)
-        .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        "{RANGE_SELECT} WHERE p.first_asn <= $2 AND p.last_asn >= $1 ORDER BY p.first_asn LIMIT 20"
+    )))
+    .bind(f)
+    .bind(l)
+    .fetch_all(&mut *db)
+    .await?;
     let printed = rows.iter().map(range_of).collect::<Result<Vec<_>>>()?;
     Ok(Collisions { documents, documents_total, printed, documents_hidden })
 }

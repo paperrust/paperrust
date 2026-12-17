@@ -360,7 +360,8 @@ mod tests {
         assert_eq!(out["url"], json!("http://localhost/hook"));
         assert!(!Value::Object(out).to_string().contains("Bearer abc"));
         // an email row has no `headers` field and stays untouched
-        let mail: Map<String, Value> = serde_json::from_value(json!({"id": 1, "subject": "s", "body": "b", "to": "a@example.com"})).unwrap();
+        let mail: Map<String, Value> =
+            serde_json::from_value(json!({"id": 1, "subject": "s", "body": "b", "to": "a@example.com"})).unwrap();
         assert_eq!(render_plain(EMAIL_FIELDS, &mail)["to"], json!("a@example.com"));
     }
 }

@@ -123,11 +123,13 @@ async fn content_doc_id(conn: &mut PgConnection, ctx: &RequestContext, root_id: 
     };
     match ctx.query.get("version") {
         None => {
-            let v: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*latest(false))).bind(root_id as i32).fetch_optional(&mut *conn).await?;
+            let v: Option<i32> =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(&*latest(false))).bind(root_id as i32).fetch_optional(&mut *conn).await?;
             Ok(v.map(i64::from).unwrap_or(root_id))
         }
         Some("") => {
-            let v: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*latest(true))).bind(root_id as i32).fetch_optional(&mut *conn).await?;
+            let v: Option<i32> =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(&*latest(true))).bind(root_id as i32).fetch_optional(&mut *conn).await?;
             Ok(v.map(i64::from).unwrap_or(root_id))
         }
         Some(p) => {

@@ -46,7 +46,8 @@ async fn transcript_generations_and_label() {
         .await
         .expect("a document");
     let marker = format!("{} (%", pl_ai::server::vision::NOTE_MARKER);
-    let visible = "SELECT count(*) FROM documents_note WHERE document_id = $1::int4 AND user_id IS NULL AND note LIKE $2 AND deleted_at IS NULL";
+    let visible =
+        "SELECT count(*) FROM documents_note WHERE document_id = $1::int4 AND user_id IS NULL AND note LIKE $2 AND deleted_at IS NULL";
     let models = "SELECT count(DISTINCT model) FROM paperrust_ai_transcript WHERE document_id = $1::int4";
 
     let run = |model: &'static str| {
@@ -118,10 +119,17 @@ async fn job_progress_is_fenced() {
     assert_eq!(book(5, lease).execute(&mut *tx).await.unwrap().rows_affected(), 0, "second attempt for the same document");
     assert_eq!(book(4, lease).execute(&mut *tx).await.unwrap().rows_affected(), 0, "cursor only moves forward");
     assert_eq!(book(6, lease).execute(&mut *tx).await.unwrap().rows_affected(), 1);
-    sqlx::query("UPDATE paperrust_ai_job SET status = 'interrupted', lease_owner = NULL WHERE id = $1").bind(job).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE paperrust_ai_job SET status = 'interrupted', lease_owner = NULL WHERE id = $1")
+        .bind(job)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     assert_eq!(book(7, lease).execute(&mut *tx).await.unwrap().rows_affected(), 0, "lease lost");
-    let (processed, last): (i32, Option<i32>) =
-        sqlx::query_as("SELECT processed, last_document_id FROM paperrust_ai_job WHERE id = $1").bind(job).fetch_one(&mut *tx).await.unwrap();
+    let (processed, last): (i32, Option<i32>) = sqlx::query_as("SELECT processed, last_document_id FROM paperrust_ai_job WHERE id = $1")
+        .bind(job)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
     assert_eq!((processed, last), (2, Some(6)));
     tx.rollback().await.expect("rollback");
 }
@@ -149,7 +157,11 @@ async fn index_queue_claim_is_won_once() {
     let (a, b, d) = tokio::join!(claim("a"), claim("b"), claim("c"));
     assert_eq!([a, b, d].iter().filter(|w| **w).count(), 1, "exactly one winner");
     // the claim ages out: after the window the next caller wins again
-    sqlx::query("UPDATE paperrust_ai_option SET updated = now() - interval '6 minutes' WHERE key = $1").bind(key).execute(&mut c).await.unwrap();
+    sqlx::query("UPDATE paperrust_ai_option SET updated = now() - interval '6 minutes' WHERE key = $1")
+        .bind(key)
+        .execute(&mut c)
+        .await
+        .unwrap();
     assert!(claim("e").await);
     sqlx::query("DELETE FROM paperrust_ai_option WHERE key = $1").bind(key).execute(&mut c).await.unwrap();
 }

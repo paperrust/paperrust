@@ -191,7 +191,8 @@ async fn main() {
         // say what is actually known about the target, not a blanket "rolled back" (audit PR-376)
         rep.target_state = Some(match (&opts.target, opts.mode) {
             (Some(t), Mode::Migrate) => {
-                let start = if rep.target_empty_at_start == Some(true) { migrate::WriteStart::Started } else { migrate::WriteStart::NotStarted };
+                let start =
+                    if rep.target_empty_at_start == Some(true) { migrate::WriteStart::Started } else { migrate::WriteStart::NotStarted };
                 migrate::target_state_after_failure(t, start).await.text()
             }
             _ => "Ziel nicht verändert (nur gelesen).".into(),

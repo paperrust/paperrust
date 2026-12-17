@@ -204,7 +204,13 @@ fn dirs(root: &Path) -> Vec<String> {
 
 async fn rows_json(pool: &PgPool, sql: &str) -> Vec<Value> {
     let wrapped = format!("SELECT to_jsonb(x)::text FROM ({sql}) x");
-    sqlx::query(sqlx::AssertSqlSafe(&*wrapped)).fetch_all(pool).await.unwrap().iter().map(|r| serde_json::from_str(&r.get::<String, _>(0)).unwrap()).collect()
+    sqlx::query(sqlx::AssertSqlSafe(&*wrapped))
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_str(&r.get::<String, _>(0)).unwrap())
+        .collect()
 }
 
 const COMPARE: &[(&str, &str)] = &[

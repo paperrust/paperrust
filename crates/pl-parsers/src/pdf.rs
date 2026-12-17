@@ -572,10 +572,13 @@ mod tests {
     fn xmp_repeated_keys_and_caps() {
         let head = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">"#;
         let tail = "</rdf:RDF></x:xmpmeta>";
-        let desc = |inner: &str| format!(r#"<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">{inner}</rdf:Description>"#);
+        let desc =
+            |inner: &str| format!(r#"<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">{inner}</rdf:Description>"#);
         let x = format!(
             "{head}{}{}{tail}",
-            desc("<dc:format>first</dc:format><dc:subject><rdf:Bag><rdf:li>b</rdf:li><rdf:li>a</rdf:li><rdf:li>b</rdf:li></rdf:Bag></dc:subject>"),
+            desc(
+                "<dc:format>first</dc:format><dc:subject><rdf:Bag><rdf:li>b</rdf:li><rdf:li>a</rdf:li><rdf:li>b</rdf:li></rdf:Bag></dc:subject>"
+            ),
             desc("<dc:format>second</dc:format><dc:rights>R</dc:rights>"),
         );
         let e = xmp_entries(x.as_bytes(), &Limits::default());

@@ -454,7 +454,10 @@ async fn sequencer_does_not_wait_for_writers() {
     // writer holds the paperrust_sync_object row locked
     let mut cw = conn().await;
     let mut tw = cw.begin().await.unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE documents_document SET title = 'two' WHERE id = {d}"))).execute(&mut *tw).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE documents_document SET title = 'two' WHERE id = {d}")))
+        .execute(&mut *tw)
+        .await
+        .unwrap();
     let r = tokio::time::timeout(Duration::from_secs(10), pl_sync::sequence_once(&pool, 50_000)).await;
     assert!(r.is_ok(), "sequencer blocked by an open writer");
     tw.commit().await.unwrap();
@@ -530,7 +533,10 @@ async fn bootstrap_below_min_cursor_completes_with_floor() {
         let floor = (page.next_cursor < page.min_cursor).then_some(page.min_cursor);
         if floor.is_some() {
             below += 1;
-            assert!(matches!(pl_sync::changes(&pool, Some(page.next_cursor), 1, Some(&[Kind::Tag])).await, Err(SyncError::CursorExpired { .. })));
+            assert!(matches!(
+                pl_sync::changes(&pool, Some(page.next_cursor), 1, Some(&[Kind::Tag])).await,
+                Err(SyncError::CursorExpired { .. })
+            ));
         }
         page = pl_sync::changes_with_floor(&pool, Some(page.next_cursor), floor, 1, Some(&[Kind::Tag])).await.unwrap();
     }

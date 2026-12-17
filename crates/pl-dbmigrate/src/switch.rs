@@ -221,7 +221,8 @@ pub fn manage_env(target: &str, media: Option<&Path>, get: &dyn Fn(&str) -> Opti
     let u = url::Url::parse(target).context("Ziel-URL ungültig")?;
     let dec = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
     // like the driver: of repeated parameters the last one counts
-    let q = |names: &[&str]| u.query_pairs().filter(|(k, v)| names.contains(&k.as_ref()) && !v.is_empty()).last().map(|(_, v)| v.into_owned());
+    let q =
+        |names: &[&str]| u.query_pairs().filter(|(k, v)| names.contains(&k.as_ref()) && !v.is_empty()).last().map(|(_, v)| v.into_owned());
     let pg = |name: &str| get(name).filter(|v| !v.is_empty());
     let pass = q(&["password"]).or_else(|| u.password().map(dec)).or_else(|| pg("PGPASSWORD")).unwrap_or_default();
     let mut env = vec![
@@ -482,7 +483,9 @@ async fn catch_up_in_place(
                         q,
                         Level::Warn,
                         "Nachholen",
-                        format!("beim Abschluss meldete die Verbindung einen Fehler ({e:#}); geprüft: die Änderungen sind vollständig festgeschrieben"),
+                        format!(
+                            "beim Abschluss meldete die Verbindung einen Fehler ({e:#}); geprüft: die Änderungen sind vollständig festgeschrieben"
+                        ),
                     );
                     Ok(true)
                 }
@@ -529,8 +532,7 @@ async fn abort_note(o: &SwitchOptions, rep: &Report, interrupted: bool) -> Strin
     match &rep.pending {
         None => {}
         Some(Pending::Schema) => parts.push(
-            "Beim Anlegen des Ziel-Schemas (paperrust manage migrate) beendet: die Ziel-Datenbank kann bereits Tabellen enthalten."
-                .into(),
+            "Beim Anlegen des Ziel-Schemas (paperrust manage migrate) beendet: die Ziel-Datenbank kann bereits Tabellen enthalten.".into(),
         ),
         Some(Pending::Import) => parts.push(
             "Während des Imports (document_importer) beendet: Ziel-Datenbank und Ziel-Medienordner können teilweise befüllt sein; \
@@ -552,7 +554,9 @@ async fn abort_note(o: &SwitchOptions, rep: &Report, interrupted: bool) -> Strin
             } {
                 Some(true) => "Nachholen: geprüft – die Änderungen an der bestehenden Datenbank sind vollständig festgeschrieben.",
                 Some(false) => "Nachholen: geprüft – zum Zeitpunkt der Prüfung war nichts festgeschrieben, die Datenbank ist unverändert.",
-                None => "Ausgang des Nachholens unbekannt (Datenbank nicht erreichbar): die bestehende Datenbank kann geändert sein oder nicht.",
+                None => {
+                    "Ausgang des Nachholens unbekannt (Datenbank nicht erreichbar): die bestehende Datenbank kann geändert sein oder nicht."
+                }
             }
             .into(),
         ),
@@ -631,7 +635,9 @@ struct IndexDir {
 /// `DATA_DIR` = `PAPERRUST_/PAPERLESS_DATA_DIR`, else `<PAPERRUST_BASE_DIR>/data`, else `./data`.
 /// Audit PR-449: the marker must go where the server looks, not to a guessed folder.
 fn search_index_dir(get: &dyn Fn(&str) -> Option<String>) -> IndexDir {
-    let var = |n: &str| ["PAPERRUST_", "PAPERLESS_", "PAPERLESS_RS_"].iter().find_map(|p| get(&format!("{p}{n}")).filter(|v| !v.trim().is_empty()));
+    let var = |n: &str| {
+        ["PAPERRUST_", "PAPERLESS_", "PAPERLESS_RS_"].iter().find_map(|p| get(&format!("{p}{n}")).filter(|v| !v.trim().is_empty()))
+    };
     match (var("DATA_DIR"), var("BASE_DIR")) {
         (Some(d), _) => IndexDir { path: PathBuf::from(d).join("index"), explicit: true },
         (None, Some(b)) => IndexDir { path: PathBuf::from(b).join("data").join("index"), explicit: true },
@@ -671,7 +677,10 @@ fn apply_index_marker_result(rep: &mut Report, quiet: bool, dir: &IndexDir, r: s
             quiet,
             Level::Info,
             "Suchindex",
-            format!("unter {} gibt es noch keinen Suchindex – nichts zu markieren, er wird aus der neuen Datenbank aufgebaut", dir.path.display()),
+            format!(
+                "unter {} gibt es noch keinen Suchindex – nichts zu markieren, er wird aus der neuen Datenbank aufgebaut",
+                dir.path.display()
+            ),
         ),
         Ok(None) => step(
             rep,
@@ -1002,7 +1011,9 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report, live_token: &mut Option<
                     step(rep, q, Level::Ok, "Import", "document_importer abgeschlossen")
                 }
                 Err(e) => {
-                    rep.changed.push("Import begonnen und abgebrochen (Ziel-Datenbank und Ziel-Medienordner können teilweise befüllt sein)".into());
+                    rep.changed.push(
+                        "Import begonnen und abgebrochen (Ziel-Datenbank und Ziel-Medienordner können teilweise befüllt sein)".into(),
+                    );
                     step(
                         rep,
                         q,
@@ -1047,7 +1058,8 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report, live_token: &mut Option<
             let state = if db.ok() {
                 None
             } else {
-                let start = if db.target_empty_at_start == Some(true) { migrate::WriteStart::Started } else { migrate::WriteStart::NotStarted };
+                let start =
+                    if db.target_empty_at_start == Some(true) { migrate::WriteStart::Started } else { migrate::WriteStart::NotStarted };
                 Some(migrate::target_state_after_failure(&target, start).await)
             };
             db.target_state = state.map(|s| s.text());
@@ -1404,7 +1416,8 @@ mod tests {
         assert_eq!(o.target.as_deref(), Some("postgres://paperless:paperless@db:5432/paperless"));
         assert_eq!(o.target_media, Some(PathBuf::from("/usr/src/paperless/media")));
         assert_eq!(o.report_dir, PathBuf::from("/usr/src/paperless/data").join("umstieg"));
-        let api = |url: &str| parse("verify", &a(&["--from", "x", "--target", "postgres://h/d", "--api-url", url, "--api-temp-token"]), &none);
+        let api =
+            |url: &str| parse("verify", &a(&["--from", "x", "--target", "postgres://h/d", "--api-url", url, "--api-temp-token"]), &none);
         assert!(api("http://127.0.0.1:8000").unwrap().api_temp_token);
         assert!(api("https://paperrust.example").is_ok());
         // audit PR-371: no token over plain HTTP to another host

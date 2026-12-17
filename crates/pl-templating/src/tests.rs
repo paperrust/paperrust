@@ -1022,7 +1022,6 @@ fn test_w9_jinja2_extras() {
     assert!(r("{{ lipsum(1, false, 3, 5) }}").ends_with(".pdf"));
 }
 
-
 /// PR-195: lipsum bounds paragraph count, word range and total work before generating; an empty
 /// or negative word range with a huge paragraph count fails fast instead of looping.
 #[test]

@@ -119,18 +119,17 @@ fn data_path(name: &str) -> String {
 
 async fn server_with(tune: impl FnOnce(&mut SmtpConfig)) -> Server {
     let scratch = tempfile::tempdir().unwrap();
-    let mut cfg =
-        SmtpConfig::from_lookup(
-            |k| match k {
-                pl_scan::smtp::SETTING_ENABLED => Some("on".to_string()),
-                // loopback: plaintext is allowed there (PR-421); the tests bind 127.0.0.1 anyway
-                pl_scan::smtp::SETTING_LISTEN => Some("127.0.0.1:2525".to_string()),
-                _ => None,
-            },
-            scratch.path().to_path_buf(),
-        )
-        .unwrap()
-        .unwrap();
+    let mut cfg = SmtpConfig::from_lookup(
+        |k| match k {
+            pl_scan::smtp::SETTING_ENABLED => Some("on".to_string()),
+            // loopback: plaintext is allowed there (PR-421); the tests bind 127.0.0.1 anyway
+            pl_scan::smtp::SETTING_LISTEN => Some("127.0.0.1:2525".to_string()),
+            _ => None,
+        },
+        scratch.path().to_path_buf(),
+    )
+    .unwrap()
+    .unwrap();
     cfg.max_bytes = 64 * 1024;
     tune(&mut cfg);
     let devices = Arc::new(Devices::default());
@@ -363,7 +362,8 @@ async fn partial_failure_is_a_temporary_failure_and_the_retry_completes() {
     pdf2.extend_from_slice(b"%two\n");
     let mut pdf3 = PDF.to_vec();
     pdf3.extend_from_slice(b"%three\n");
-    let msg = message(&[("eins.pdf", "application/pdf", PDF), ("zwei.pdf", "application/pdf", &pdf2), ("drei.pdf", "application/pdf", &pdf3)]);
+    let msg =
+        message(&[("eins.pdf", "application/pdf", PDF), ("zwei.pdf", "application/pdf", &pdf2), ("drei.pdf", "application/pdf", &pdf3)]);
     let r = c.send_mail("x@y", &msg).await;
     assert!(r.starts_with("451"), "not acknowledged: {r}");
     {

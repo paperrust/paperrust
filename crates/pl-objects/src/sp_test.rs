@@ -135,8 +135,10 @@ struct DocRow {
 }
 
 async fn load_row(db: &PgPool, id: i64) -> Result<Option<DocRow>, sqlx::Error> {
-    let Some(r) =
-        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {DOC_COLS} FROM documents_document WHERE id = $1::int8"))).bind(id).fetch_optional(db).await?
+    let Some(r) = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {DOC_COLS} FROM documents_document WHERE id = $1::int8")))
+        .bind(id)
+        .fetch_optional(db)
+        .await?
     else {
         return Ok(None);
     };
@@ -165,8 +167,10 @@ async fn load_row(db: &PgPool, id: i64) -> Result<Option<DocRow>, sqlx::Error> {
 
 async fn named(db: &PgPool, table: &str, id: Option<i64>) -> Result<Option<NamedRef>, sqlx::Error> {
     let Some(id) = id else { return Ok(None) };
-    let name: Option<String> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT name FROM {table} WHERE id = $1::int8"))).bind(id).fetch_optional(db).await?;
+    let name: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT name FROM {table} WHERE id = $1::int8")))
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
     Ok(name.map(|name| NamedRef { id: Some(id), name }))
 }
 

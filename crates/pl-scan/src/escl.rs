@@ -67,7 +67,9 @@ pub enum ScanError {
     CertificateChanged,
     /// The https scanner has no confirmed certificate yet (registered before certificates were
     /// bound to devices).
-    #[error("the TLS certificate of this scanner has not been confirmed yet; an administrator has to confirm it (or remove and add the scanner again)")]
+    #[error(
+        "the TLS certificate of this scanner has not been confirmed yet; an administrator has to confirm it (or remove and add the scanner again)"
+    )]
     CertificateUnconfirmed,
     /// The memory budget shared by all running scan jobs is used up (limit in bytes in the field).
     #[error("the server is busy with other scans (shared memory budget of {} MiB); nothing was imported", mib(*.0))]

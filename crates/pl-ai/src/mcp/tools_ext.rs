@@ -821,9 +821,16 @@ pub async fn add_note<B: Backend>(svc: &McpService<B>, actor: &Actor, params: &V
         Err(e) => return backend_error(e),
     };
     let created = notes.iter().filter(|n| n.note == note).max_by_key(|n| n.id).map(|n| n.id);
-    let recorded =
-        audit(svc, actor, "add_note", "document", Some(a.document_id), json!({"note_id": created, "note": knowledge::short(note, 500)}), None)
-            .await;
+    let recorded = audit(
+        svc,
+        actor,
+        "add_note",
+        "document",
+        Some(a.document_id),
+        json!({"note_id": created, "note": knowledge::short(note, 500)}),
+        None,
+    )
+    .await;
     ok(super::tools::with_audit_flag(
         json!({"document_id": a.document_id, "added": true, "note_id": created, "notes_count": notes.len()}),
         recorded,

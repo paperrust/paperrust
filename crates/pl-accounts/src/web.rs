@@ -333,7 +333,10 @@ impl Ctx {
             && let Some(secret) = &self.csrf_secret
         {
             let exp = http_date(Utc::now() + chrono::Duration::seconds(CSRF_COOKIE_AGE));
-            cookies.push(format!("{}={secret}; expires={exp}; Max-Age={CSRF_COOKIE_AGE}; Path=/; SameSite=Lax{secure}", self.s.csrf_cookie_name));
+            cookies.push(format!(
+                "{}={secret}; expires={exp}; Max-Age={CSRF_COOKIE_AGE}; Path=/; SameSite=Lax{secure}",
+                self.s.csrf_cookie_name
+            ));
             pl_server_vary(h);
         }
         match self.session.finish(self.st.db(), &self.cache, &self.s, status).await {

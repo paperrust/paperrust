@@ -726,7 +726,18 @@ mod tests {
     /// reads back unchanged.
     #[test]
     fn env_export_round_trips_through_the_dotenv_reader() {
-        for v in ["plain", "C:\\Users\\x\\new", "a\\nb", "say \"hi\"", "line1\nline2", "back\\\\slash\\", "cr\rlf\n", "tab\\t # no comment", "'single'", ""] {
+        for v in [
+            "plain",
+            "C:\\Users\\x\\new",
+            "a\\nb",
+            "say \"hi\"",
+            "line1\nline2",
+            "back\\\\slash\\",
+            "cr\rlf\n",
+            "tab\\t # no comment",
+            "'single'",
+            "",
+        ] {
             let line = format!("KEY=\"{}\"\n", env_quote(v));
             assert_eq!(crate::migration::parse_dotenv(&line), vec![("KEY".to_string(), v.to_string())], "{line}");
         }

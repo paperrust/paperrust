@@ -97,13 +97,18 @@ const SCANNER_COLS: &str = "id, name, base_url, uuid, model, created, tls_finger
 
 pub async fn list_scanners(pool: &PgPool) -> Result<Vec<Scanner>, sqlx::Error> {
     ensure(pool).await?;
-    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {SCANNER_COLS} FROM paperrust_scanner ORDER BY lower(name), id"))).fetch_all(pool).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {SCANNER_COLS} FROM paperrust_scanner ORDER BY lower(name), id")))
+        .fetch_all(pool)
+        .await?;
     rows.iter().map(scanner_row).collect()
 }
 
 pub async fn get_scanner(pool: &PgPool, id: i64) -> Result<Option<Scanner>, sqlx::Error> {
     ensure(pool).await?;
-    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {SCANNER_COLS} FROM paperrust_scanner WHERE id = $1"))).bind(id).fetch_optional(pool).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {SCANNER_COLS} FROM paperrust_scanner WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
     row.as_ref().map(scanner_row).transpose()
 }
 
@@ -149,11 +154,13 @@ pub async fn insert_scanner_pinned(
 /// Bind the scanner to another certificate (an administrator confirmed it). `None` = unknown id.
 pub async fn set_scanner_fingerprint(pool: &PgPool, id: i64, tls_fingerprint: &str) -> Result<Option<Scanner>, sqlx::Error> {
     ensure(pool).await?;
-    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE paperrust_scanner SET tls_fingerprint = $2 WHERE id = $1 RETURNING {SCANNER_COLS}")))
-        .bind(id)
-        .bind(tls_fingerprint)
-        .fetch_optional(pool)
-        .await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        "UPDATE paperrust_scanner SET tls_fingerprint = $2 WHERE id = $1 RETURNING {SCANNER_COLS}"
+    )))
+    .bind(id)
+    .bind(tls_fingerprint)
+    .fetch_optional(pool)
+    .await?;
     row.as_ref().map(scanner_row).transpose()
 }
 
@@ -231,7 +238,9 @@ pub async fn list_devices(pool: &PgPool) -> Result<Vec<Device>, sqlx::Error> {
     if orphaned > 0 {
         tracing::info!(target: "paperrust.scan", devices = orphaned, "intake devices of deleted users revoked");
     }
-    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("{DEVICE_SELECT} ORDER BY d.revoked_at IS NOT NULL, lower(d.name), d.id"))).fetch_all(pool).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("{DEVICE_SELECT} ORDER BY d.revoked_at IS NOT NULL, lower(d.name), d.id")))
+        .fetch_all(pool)
+        .await?;
     rows.iter().map(device_row).collect()
 }
 

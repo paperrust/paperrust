@@ -445,7 +445,10 @@ async fn check_delegation(
     if let Some(requested) = groups.filter(|g| !g.is_empty()) {
         let current: Vec<i64> = match target {
             Some(id) => {
-                sqlx::query_scalar("SELECT group_id::int8 FROM auth_user_groups WHERE user_id = $1::int8").bind(id).fetch_all(&mut *tx).await?
+                sqlx::query_scalar("SELECT group_id::int8 FROM auth_user_groups WHERE user_id = $1::int8")
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await?
             }
             None => Vec::new(),
         };

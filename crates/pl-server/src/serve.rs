@@ -78,8 +78,7 @@ pub const MIN_REQUESTS_IN_FLIGHT: usize = 16;
 const LIMIT_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// What a refused connection gets before it is closed (best effort, HTTP/1 only).
-const REFUSED_RESPONSE: &[u8] =
-    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const REFUSED_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
 /// Serve `app` on `listener` until `shutdown` resolves; then stop accepting and give
 /// open connections up to 10 s to finish.
@@ -225,9 +224,9 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 2048;
 /// [`DEFAULT_MAX_CONNECTIONS`], at least 16; invalid values → default). There is deliberately no
 /// "unlimited".
 pub fn max_connections(lookup: impl Fn(&str) -> Option<String>) -> usize {
-    lookup("PAPERRUST_MAX_CONNECTIONS").and_then(|v| v.trim().parse::<usize>().ok()).map_or(DEFAULT_MAX_CONNECTIONS, |n| {
-        n.clamp(16, tokio::sync::Semaphore::MAX_PERMITS)
-    })
+    lookup("PAPERRUST_MAX_CONNECTIONS")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_MAX_CONNECTIONS, |n| n.clamp(16, tokio::sync::Semaphore::MAX_PERMITS))
 }
 
 /// `PAPERLESS_FORCE_SCRIPT_NAME` (environment, configuration file, UI) without trailing `/`;

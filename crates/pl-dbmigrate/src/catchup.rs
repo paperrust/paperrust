@@ -486,8 +486,11 @@ pub fn last_recorded(plan: &Plan) -> Option<(String, String)> {
 pub async fn committed(url: &str, app: &str, name: &str) -> Result<bool> {
     use sqlx::Connection;
     let mut c = crate::migrate::connect_target(url).await?;
-    let n: Result<i64, sqlx::Error> =
-        sqlx::query_scalar("SELECT count(*) FROM django_migrations WHERE app = $1 AND name = $2").bind(app).bind(name).fetch_one(&mut c).await;
+    let n: Result<i64, sqlx::Error> = sqlx::query_scalar("SELECT count(*) FROM django_migrations WHERE app = $1 AND name = $2")
+        .bind(app)
+        .bind(name)
+        .fetch_one(&mut c)
+        .await;
     let _ = c.close().await;
     Ok(n? > 0)
 }

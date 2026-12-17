@@ -143,8 +143,7 @@ const WAITING_TWIN_SQL: &str = "SELECT task_id FROM paperrust_task_queue \
 /// `(secs * 1e6) as i64` saturates at about 292 000 years and `now + Duration` panics outside
 /// chrono's range, so a huge (finite) countdown or expiry aborted the caller.
 fn instant_after(now: DateTime<Utc>, secs: f64) -> DateTime<Utc> {
-    now.checked_add_signed(Duration::microseconds((secs * 1e6) as i64))
-        .unwrap_or(if secs < 0.0 { now } else { DateTime::<Utc>::MAX_UTC })
+    now.checked_add_signed(Duration::microseconds((secs * 1e6) as i64)).unwrap_or(if secs < 0.0 { now } else { DateTime::<Utc>::MAX_UTC })
 }
 
 fn sigs(v: Value) -> Vec<Signature> {

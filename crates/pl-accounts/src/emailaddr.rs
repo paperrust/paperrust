@@ -442,15 +442,14 @@ pub async fn send_verification_to_address(ctx: &mut Ctx, pk: i64, email: &str, u
 pub async fn send_verification_at_login(ctx: &mut Ctx, user_id: i64, username: &str, login_email: Option<&str>, signup: bool) -> R<bool> {
     let addr = match login_email.filter(|e| !e.is_empty()) {
         Some(e) => {
-            let row: Option<(i64, String, bool)> =
-                sqlx::query_as(
-                    "SELECT id::int8, email, verified FROM account_emailaddress WHERE user_id = $1 AND lower(email) = $2 \
+            let row: Option<(i64, String, bool)> = sqlx::query_as(
+                "SELECT id::int8, email, verified FROM account_emailaddress WHERE user_id = $1 AND lower(email) = $2 \
                      ORDER BY verified DESC, id LIMIT 1",
-                )
-                .bind(user_id)
-                .bind(e.to_lowercase())
-                .fetch_optional(ctx.st.db())
-                .await?;
+            )
+            .bind(user_id)
+            .bind(e.to_lowercase())
+            .fetch_optional(ctx.st.db())
+            .await?;
             row
         }
         None => address_for_user(ctx, user_id).await?,

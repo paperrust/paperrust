@@ -40,9 +40,9 @@ use pl_core::ApiRoute;
 use sea_query::SelectStatement;
 
 pub use db::{ConnFilterDb, CustomFieldDef, FilterDb};
-pub use pl_domain::filter::FolderCond;
 pub use error::FilterError;
 pub use params::QueryParams;
+pub use pl_domain::filter::FolderCond;
 pub use sql::DOC;
 pub use trigger::{CustomFieldQueryMatch, custom_field_query_matching_ids};
 

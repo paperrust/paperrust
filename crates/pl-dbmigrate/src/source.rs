@@ -334,11 +334,16 @@ impl Source {
 
     pub fn stream<'a>(&'a mut self, sql: &'a str, cols: &'a [&'a Column]) -> BoxStream<'a, Result<Vec<Raw>>> {
         match self {
-            Source::Sqlite(c) => sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c).map(|r| r.map_err(anyhow::Error::from).and_then(sqlite_row)).boxed(),
-            Source::MySql(c) => {
-                sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c).map(move |r| r.map_err(anyhow::Error::from).and_then(|r| mysql_row(&r, cols))).boxed()
+            Source::Sqlite(c) => {
+                sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c).map(|r| r.map_err(anyhow::Error::from).and_then(sqlite_row)).boxed()
             }
-            Source::Pg(c) => sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c).map(|r| r.map_err(anyhow::Error::from).and_then(|r| pg_row(&r))).boxed(),
+            Source::MySql(c) => sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch(c)
+                .map(move |r| r.map_err(anyhow::Error::from).and_then(|r| mysql_row(&r, cols)))
+                .boxed(),
+            Source::Pg(c) => {
+                sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c).map(|r| r.map_err(anyhow::Error::from).and_then(|r| pg_row(&r))).boxed()
+            }
         }
     }
 

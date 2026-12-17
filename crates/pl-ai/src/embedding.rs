@@ -389,7 +389,10 @@ mod tests {
             "embed-secret"
         );
         // same provider (inherited or equal origin, other path): chat key is reused as upstream does
-        assert_eq!(key(&[("PAPERLESS_AI_LLM_BACKEND", "openai-like"), ("PAPERLESS_AI_LLM_EMBEDDING_BACKEND", "openai-like")]), "chat-secret");
+        assert_eq!(
+            key(&[("PAPERLESS_AI_LLM_BACKEND", "openai-like"), ("PAPERLESS_AI_LLM_EMBEDDING_BACKEND", "openai-like")]),
+            "chat-secret"
+        );
         assert_eq!(
             key(&[
                 ("PAPERLESS_AI_LLM_BACKEND", "openai-like"),

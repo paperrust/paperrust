@@ -157,8 +157,13 @@ pub async fn create_for_password(
     verified_password: &str,
 ) -> Result<Option<(Device, String)>, DeviceError> {
     let token = generate();
-    let row: Option<(Uuid, DateTime<Utc>)> =
-        sqlx::query_as(CREATE_FOR_PASSWORD_SQL).bind(user_id).bind(name).bind(hash(&token)).bind(verified_password).fetch_optional(db).await?;
+    let row: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(CREATE_FOR_PASSWORD_SQL)
+        .bind(user_id)
+        .bind(name)
+        .bind(hash(&token))
+        .bind(verified_password)
+        .fetch_optional(db)
+        .await?;
     Ok(row.map(|r| (Device { uuid: r.0, user_id, name: name.to_string(), created: r.1, last_used: None, revoked_at: None }, token)))
 }
 

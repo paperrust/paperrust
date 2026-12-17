@@ -276,7 +276,10 @@ pub async fn delete_objects(
                     .await?;
             }
             Relation::M2m { table, column } => {
-                sqlx::query(sqlx::AssertSqlSafe(&*format!("DELETE FROM {table} WHERE {column} = ANY($1::bigint[])"))).bind(&all).execute(&mut **tx).await?;
+                sqlx::query(sqlx::AssertSqlSafe(&*format!("DELETE FROM {table} WHERE {column} = ANY($1::bigint[])")))
+                    .bind(&all)
+                    .execute(&mut **tx)
+                    .await?;
             }
         }
     }

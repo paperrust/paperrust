@@ -424,8 +424,11 @@ async fn document_counts(store: &Store, user: &User, kind: Kind, ids: &[i64]) ->
             )
         }
     };
-    let rows: Vec<(i64, i64)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ids.iter().map(|i| *i as i32).collect::<Vec<_>>()).fetch_all(&store.db).await.map_err(db_err)?;
+    let rows: Vec<(i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        .bind(ids.iter().map(|i| *i as i32).collect::<Vec<_>>())
+        .fetch_all(&store.db)
+        .await
+        .map_err(db_err)?;
     Ok(rows.into_iter().collect())
 }
 

@@ -107,7 +107,12 @@ pub fn record(mut history: Vec<f64>, rate: Rate, now: f64) -> Vec<f64> {
 
 /// Is the limit of `key` reached? Reads the history, writes nothing. `Some(wait)` = reached
 /// (`wait` as [`decide`]), `None` = below the limit.
-pub async fn peek_cached(cache: &pl_core::cache::DjangoCache<'_>, key: &str, rate: Rate, now: f64) -> Result<Option<Option<f64>>, pl_core::ApiError> {
+pub async fn peek_cached(
+    cache: &pl_core::cache::DjangoCache<'_>,
+    key: &str,
+    rate: Rate,
+    now: f64,
+) -> Result<Option<Option<f64>>, pl_core::ApiError> {
     let history = match cache.get(key).await? {
         Some(b) => crate::django_cache::unpickle_float_list(&b).map_err(pl_core::ApiError::internal)?,
         None => Vec::new(),

@@ -244,10 +244,7 @@ pub async fn acknowledge(
     if let Some(Ok(ids)) = &fields.tasks {
         // validate_tasks → _validate_task_id_list: matching rows must equal len(tasks)
         let mut q = Query::select();
-        q.expr(Expr::col((a(T), a("id"))).count())
-            .from_as(a(TABLE), a(T))
-            .cond_where(base.clone())
-            .and_where(query::id_in_list(T, ids));
+        q.expr(Expr::col((a(T), a("id"))).count()).from_as(a(TABLE), a(T)).cond_where(base.clone()).and_where(query::id_in_list(T, ids));
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
         let (n,): (i64,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
         if n != ids.len() as i64 {

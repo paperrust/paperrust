@@ -143,10 +143,11 @@ async fn stages_convert_write_and_roll_back() {
     }
     // Stage 5: identity in the row, side table resolved
     for (rel, want) in [("documents_tag", "v"), ("paperrust_tag", "r"), ("paperrust_sync_object", "v"), ("paperrust_sync_ident", "r")] {
-        let k: String = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT relkind::text FROM pg_class WHERE oid = '{rel}'::regclass")))
-            .fetch_one(&pool)
-            .await
-            .expect("relkind");
+        let k: String =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT relkind::text FROM pg_class WHERE oid = '{rel}'::regclass")))
+                .fetch_one(&pool)
+                .await
+                .expect("relkind");
         assert_eq!(k, want, "{rel}");
     }
     assert_eq!(
