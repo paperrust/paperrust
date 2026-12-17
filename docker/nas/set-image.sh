@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Setzt den Image-Namen in allen NAS-Vorlagen (docker/nas/**) auf einmal.
+# Sets the image name in all NAS templates (docker/nas/**) at once – only needed for a self-built
+# image in your own registry.
 #
-#   docker/nas/set-image.sh ghcr.io/<org>/paperrust          # Tag :latest bleibt
+#   docker/nas/set-image.sh ghcr.io/<org>/paperrust          # the tag :latest stays
 #   docker/nas/set-image.sh docker.io/<org>/paperrust
 #
-# Platzhalter bis zur Entscheidung des Inhabers: ghcr.io/paperrust/paperrust. Ersetzt wird der
-# Image-Name (ohne Tag) in docker-compose.yml, casaos/docker-compose.yml und unraid/paperrust.xml
-# sowie die Projekt-/Icon-URLs github.com/paperrust/paperrust, falls ein zweites Argument
-# (neues GitHub-Repo "<org>/<repo>") angegeben ist.
+# The templates ship with the published image ghcr.io/paperrust/paperrust. Replaced are the image
+# name (without tag) in docker-compose.yml, casaos/docker-compose.yml and unraid/paperrust.xml, and
+# the project/icon URLs github.com/paperrust/paperrust if a second argument (new GitHub repository
+# "<org>/<repo>") is given.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OLD_IMAGE="ghcr.io/paperrust/paperrust"

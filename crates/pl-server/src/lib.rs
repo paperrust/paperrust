@@ -138,6 +138,11 @@ pub fn build_app(cfg: &ServerConfig, mut plan: MountPlan, state: AppState) -> Re
             Some(mut ui) => {
                 let c = state.config();
                 ui.inject_head(&frontend::share_meta(&c.env, c.paperless_url.as_deref()));
+                // PR-286: below PAPERLESS_FORCE_SCRIPT_NAME the entry pages must load their files
+                // from `<script name>/rs/app/…`.
+                if let Some(sn) = serve::script_name() {
+                    ui.apply_script_name(sn);
+                }
                 tracing::info!(dir = %ui.root.display(), files = ui.len(), "light UI mounted at /rs/app/");
                 router = router.merge(light_ui::router(Arc::new(ui)));
                 state.set_service(light_ui::Mounted);
@@ -154,7 +159,8 @@ pub fn build_app(cfg: &ServerConfig, mut plan: MountPlan, state: AppState) -> Re
         router = router.merge(light_ui::missing_router());
     }
     // DRF authentication for the handlers (pl_authz::AuthUser / MaybeUser).
-    let authz = pl_authz::Authz::new(state.db().clone(), pl_authz::AuthConfig::from_core(state.config()));
+    // PR-239: failed Basic logins are counted in the shared cache, across server processes.
+    let authz = pl_authz::Authz::new(state.db().clone(), pl_authz::AuthConfig::from_core(state.config())).with_cache(state.clone());
     let bus = state.service::<pl_queue::EventBus>();
     let router = router
         .with_state(state)

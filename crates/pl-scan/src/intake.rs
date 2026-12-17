@@ -20,12 +20,62 @@ pub struct IntakeDoc {
     pub title: Option<String>,
     pub owner_id: i64,
     pub source: DocumentSource,
+    /// Fixed task id. Handing over the same id again changes nothing in the queue, so a
+    /// hand-over whose answer was lost can be repeated without a second import (PR-414,
+    /// PR-116). `None` = a new id per call.
+    pub task_id: Option<uuid::Uuid>,
 }
 
 /// Target of the hand-over (replaceable for tests).
 pub trait Intake: Send + Sync {
     /// → task ID (`PaperlessTask.task_id`).
     fn submit(&self, doc: IntakeDoc) -> BoxFuture<'_, Result<String, String>>;
+
+    /// Does the pipeline know the task with this id? `None` = cannot tell (no answer either).
+    /// Used after a failed [`Intake::submit`] to tell "not queued" from "queued, answer lost".
+    fn is_queued(&self, _task_id: uuid::Uuid) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async { None })
+    }
+}
+
+/// Outcome of [`hand_over`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handover {
+    /// The pipeline has the task (task id). The file now belongs to the consumer.
+    Queued(String),
+    /// Certainly not queued (last error). The caller may remove the file.
+    NotQueued(String),
+    /// Unknown whether the task was queued (last error): the file must stay, a later hand-over
+    /// with the same task id is harmless.
+    Unknown(String),
+}
+
+/// Hand `doc` to the pipeline with a fixed task id, up to `attempts` times (`delay` before the
+/// second attempt, doubled each time). After a failed attempt the queue is asked whether the
+/// task arrived anyway (lost answer after the commit); a repeated attempt uses the same task id,
+/// so it can never create a second import.
+pub async fn hand_over(intake: &dyn Intake, mut doc: IntakeDoc, attempts: u32, delay: std::time::Duration) -> Handover {
+    let task_id = *doc.task_id.get_or_insert_with(uuid::Uuid::new_v4);
+    let mut wait = delay;
+    let mut last = String::new();
+    for attempt in 1..=attempts.max(1) {
+        match intake.submit(doc.clone()).await {
+            Ok(id) => return Handover::Queued(id),
+            Err(e) => last = e,
+        }
+        if intake.is_queued(task_id).await == Some(true) {
+            return Handover::Queued(task_id.to_string());
+        }
+        if attempt < attempts {
+            tokio::time::sleep(wait).await;
+            wait = wait.saturating_mul(2);
+        }
+    }
+    match intake.is_queued(task_id).await {
+        Some(true) => Handover::Queued(task_id.to_string()),
+        Some(false) => Handover::NotQueued(last),
+        None => Handover::Unknown(last),
+    }
 }
 
 /// Production: via the server's queue.
@@ -41,9 +91,13 @@ impl Intake for QueueIntake {
                 owner_id: Some(doc.owner_id),
                 ..Default::default()
             };
-            let id = pl_consumer::task::enqueue_consume(self.0.as_ref(), &input, &overrides).await?;
+            let id = pl_consumer::task::enqueue_consume_with_id(self.0.as_ref(), &input, &overrides, doc.task_id).await?;
             Ok(id.to_string())
         })
+    }
+
+    fn is_queued(&self, task_id: uuid::Uuid) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async move { self.0.status(task_id).await.ok().map(|t| t.is_some()) })
     }
 }
 
@@ -124,6 +178,8 @@ pub(crate) mod testing {
     #[derive(Default)]
     pub struct RecordingQueue {
         pub calls: Mutex<Vec<Call>>,
+        /// `EnqueueOptions::task_id` of every call
+        pub ids: Mutex<Vec<Option<Uuid>>>,
     }
 
     impl pl_queue::TaskQueue for RecordingQueue {
@@ -137,7 +193,10 @@ pub(crate) mod testing {
                 if let Ok(mut c) = self.calls.lock() {
                     c.push((task_name.to_string(), kwargs, opts.trigger_source.clone()));
                 }
-                Ok(Uuid::new_v4())
+                if let Ok(mut i) = self.ids.lock() {
+                    i.push(opts.task_id);
+                }
+                Ok(opts.task_id.unwrap_or_else(Uuid::new_v4))
             })
         }
         fn status(&self, _task_id: Uuid) -> BoxFuture<'_, Result<Option<TaskInfo>, QueueError>> {
@@ -173,6 +232,7 @@ mod tests {
                 title: Some("Brief".into()),
                 owner_id: 7,
                 source: DocumentSource::WebUI,
+                task_id: None,
             })
             .await
             .unwrap();
@@ -184,5 +244,86 @@ mod tests {
         assert_eq!(kw["overrides"]["owner_id"], 7);
         assert_eq!(kw["overrides"]["title"], "Brief");
         assert_eq!(kw["input_doc"]["mime_type"], "application/pdf");
+    }
+
+    /// Intake that fails the first `fail` submits; `arrived` = the task was queued although the
+    /// submit reported an error (answer lost after the commit); `known` = what the queue answers.
+    struct Flaky {
+        fail: std::sync::atomic::AtomicU32,
+        arrived: bool,
+        knows: bool,
+        ids: std::sync::Mutex<Vec<uuid::Uuid>>,
+    }
+
+    impl Flaky {
+        fn new(fail: u32, arrived: bool, knows: bool) -> Self {
+            Flaky { fail: fail.into(), arrived, knows, ids: Default::default() }
+        }
+    }
+
+    impl Intake for Flaky {
+        fn submit(&self, doc: IntakeDoc) -> BoxFuture<'_, Result<String, String>> {
+            use std::sync::atomic::Ordering;
+            Box::pin(async move {
+                let id = doc.task_id.expect("fixed task id");
+                self.ids.lock().unwrap().push(id);
+                if self.fail.load(Ordering::SeqCst) > 0 {
+                    self.fail.fetch_sub(1, Ordering::SeqCst);
+                    return Err("queue down".into());
+                }
+                Ok(id.to_string())
+            })
+        }
+        fn is_queued(&self, _task_id: uuid::Uuid) -> BoxFuture<'_, Option<bool>> {
+            let r = self.knows.then_some(self.arrived);
+            Box::pin(async move { r })
+        }
+    }
+
+    fn doc() -> IntakeDoc {
+        IntakeDoc { path: "x.pdf".into(), filename: "x.pdf".into(), title: None, owner_id: 1, source: DocumentSource::WebUI, task_id: None }
+    }
+
+    /// PR-414: temporary queue errors are retried with the same task id; the outcomes "not
+    /// queued" and "unknown" are told apart.
+    #[tokio::test]
+    async fn hand_over_retries_with_one_task_id() {
+        let ms = std::time::Duration::from_millis(1);
+        // two failures, then success: one task id for all three attempts
+        let f = Flaky::new(2, false, true);
+        let Handover::Queued(id) = hand_over(&f, doc(), 5, ms).await else { panic!("not queued") };
+        let ids = f.ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.iter().all(|i| i.to_string() == id));
+        // the answer was lost but the task is in the queue: no second submit
+        let f = Flaky::new(u32::MAX, true, true);
+        assert!(matches!(hand_over(&f, doc(), 5, ms).await, Handover::Queued(_)));
+        assert_eq!(f.ids.lock().unwrap().len(), 1);
+        // queue reachable and the task is not there: certainly not queued
+        let f = Flaky::new(u32::MAX, false, true);
+        assert_eq!(hand_over(&f, doc(), 3, ms).await, Handover::NotQueued("queue down".into()));
+        assert_eq!(f.ids.lock().unwrap().len(), 3);
+        // queue gives no answer: unknown, the caller keeps the file
+        let f = Flaky::new(u32::MAX, false, false);
+        assert_eq!(hand_over(&f, doc(), 2, ms).await, Handover::Unknown("queue down".into()));
+        // a given task id is used as is
+        let fixed = uuid::Uuid::new_v4();
+        let f = Flaky::new(0, false, true);
+        assert_eq!(hand_over(&f, IntakeDoc { task_id: Some(fixed), ..doc() }, 1, ms).await, Handover::Queued(fixed.to_string()));
+    }
+
+    /// The queue intake passes the fixed id on (idempotent enqueue in pl-queue).
+    #[tokio::test]
+    async fn queue_intake_uses_the_fixed_task_id() {
+        let t = tempfile::tempdir().unwrap();
+        let p = spool(t.path(), "scan.pdf", b"%PDF-1.4\n%%EOF\n").unwrap();
+        let q = Arc::new(testing::RecordingQueue::default());
+        let intake = QueueIntake(q.clone());
+        let fixed = uuid::Uuid::new_v4();
+        let d = IntakeDoc { path: p, filename: "scan.pdf".into(), title: None, owner_id: 7, source: DocumentSource::WebUI, task_id: Some(fixed) };
+        intake.submit(d).await.unwrap();
+        assert_eq!(q.ids.lock().unwrap().as_slice(), &[Some(fixed)]);
+        // RecordingQueue::status knows nothing → "not queued"
+        assert_eq!(intake.is_queued(fixed).await, Some(false));
     }
 }

@@ -254,9 +254,9 @@ fn sort_expr(field: &str) -> &'static str {
 }
 
 pub(crate) fn bind_all<'q>(
-    mut q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    mut q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     args: &[Arg],
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     for a in args {
         q = match a {
             Arg::S(s) => q.bind(s.clone()),
@@ -307,7 +307,7 @@ pub async fn query_documents(r: &Replica, q: &DocQuery) -> Result<Value> {
     );
     let mut args = w.args.clone();
     args.push(Arg::I(limit + 1));
-    let rows = bind_all(sqlx::query(&sql), &args).fetch_all(r.pool()).await?;
+    let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &args).fetch_all(r.pool()).await?;
     let has_more = rows.len() as i64 > limit;
     let mut items = Vec::new();
     let mut last: Option<(Value, i64)> = None;
@@ -332,7 +332,7 @@ pub async fn query_documents(r: &Replica, q: &DocQuery) -> Result<Value> {
     };
     let mut out = json!({"items": items, "next_cursor": next_cursor});
     if q.count {
-        let n: i64 = bind_all(sqlx::query(&format!("SELECT count(*) FROM document d WHERE {base_where}")), &base_args)
+        let n: i64 = bind_all(sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM document d WHERE {base_where}"))), &base_args)
             .fetch_one(r.pool())
             .await?
             .get(0);
@@ -410,7 +410,7 @@ pub async fn list_objects(
     );
     let mut args = w.args.clone();
     args.push(Arg::I(limit + 1));
-    let rows = bind_all(sqlx::query(&sql), &args).fetch_all(r.pool()).await?;
+    let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(&*sql)), &args).fetch_all(r.pool()).await?;
     let has_more = rows.len() as i64 > limit;
     let mut items = Vec::new();
     let mut last = None;
@@ -427,7 +427,7 @@ pub async fn list_objects(
     };
     let mut out = json!({"items": items, "next_cursor": next_cursor});
     if count {
-        let n: i64 = bind_all(sqlx::query(&format!("SELECT count(*) FROM object o WHERE {base_where}")), &base_args)
+        let n: i64 = bind_all(sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM object o WHERE {base_where}"))), &base_args)
             .fetch_one(r.pool())
             .await?
             .get(0);

@@ -77,8 +77,13 @@ pub fn bind_to_rule(data: &mut Map<String, Value>, rule_id: i64) {
     }
 }
 
-async fn render_flow(st: &AppState, conn: &mut PgConnection, user: &User, mu: &MailUser, rule: &pl_mail::rules::RuleRow) -> AResult<Value> {
+/// PR-009: never waits for a second pool connection while holding one. The mail rule part reads
+/// through the pool (pl-mail takes its own connections); only afterwards one connection is taken
+/// for the workflows.
+async fn render_flow(st: &AppState, user: &User, mu: &MailUser, rule: &pl_mail::rules::RuleRow) -> AResult<Value> {
     let rule_v = pl_mail::rules::render(st.db(), mu, false, rule).await.map_err(from_mail)?;
+    let mut conn = st.db().acquire().await?;
+    let conn = &mut *conn;
     let mut wfs = Vec::new();
     for id in linked_workflows(conn, i64::from(rule.id)).await? {
         if let Some(l) = crate::workflows::load(conn, id).await? {
@@ -93,8 +98,9 @@ pub async fn list(State(st): State<AppState>, who: Who) -> Result<Response, AErr
     let user = who.require(&[VIEW_WORKFLOW])?;
     let mu = mail_user(user)?;
     require_rule_perm(&st, &mu, &Method::GET).await?;
-    let mut conn = st.db().acquire().await?;
-    let all: Vec<i32> = sqlx::query_scalar("SELECT id FROM paperless_mail_mailrule ORDER BY \"order\", id").fetch_all(&mut *conn).await?;
+    // PR-009: every step takes its connection from the pool for one statement only; none is held
+    // while pl-mail asks the pool for another one.
+    let all: Vec<i32> = sqlx::query_scalar("SELECT id FROM paperless_mail_mailrule ORDER BY \"order\", id").fetch_all(st.db()).await?;
     let visible = pl_mail::perms::permitted_among(st.db(), &mu, MAIL_RULE, "view_mailrule", &all).await.map_err(from_mail)?;
     let ids: Vec<i32> = all.into_iter().filter(|i| visible.contains(i)).collect();
     let rows = sqlx::query(
@@ -105,7 +111,7 @@ pub async fn list(State(st): State<AppState>, who: Who) -> Result<Response, AErr
          FROM paperless_mail_mailrule r WHERE r.id = ANY($1) ORDER BY r.\"order\", r.id",
     )
     .bind(&ids)
-    .fetch_all(&mut *conn)
+    .fetch_all(st.db())
     .await?;
     let mut items = Vec::new();
     for r in rows {
@@ -125,8 +131,7 @@ pub async fn get_one(State(st): State<AppState>, who: Who, Path(id): Path<String
     let id = common::path_id(&id)?;
     let rule = pl_mail::rules::load_for(st.db(), &mu, &Method::GET, id as i32).await.map_err(from_mail)?;
     workflow_ext::ensure_pool(st.db()).await?;
-    let mut conn = st.db().acquire().await?;
-    Ok(json_resp(StatusCode::OK, &render_flow(&st, &mut conn, user, &mu, &rule).await?))
+    Ok(json_resp(StatusCode::OK, &render_flow(&st, user, &mu, &rule).await?))
 }
 
 /// POST /mail-flows `{"mail_rule", "workflows": [...]}`
@@ -145,8 +150,7 @@ pub async fn create(State(st): State<AppState>, who: Who, headers: HeaderMap, bo
     let rule = pl_mail::rules::save_in(&mut tx, st.db(), &mu, &rule_data, None, false).await.map_err(prefix_mail)?;
     save_workflows(&mut tx, i64::from(rule.id), wfs, &[]).await?;
     tx.commit().await?;
-    let mut conn = st.db().acquire().await?;
-    Ok(json_resp(StatusCode::CREATED, &render_flow(&st, &mut conn, user, &mu, &rule).await?))
+    Ok(json_resp(StatusCode::CREATED, &render_flow(&st, user, &mu, &rule).await?))
 }
 
 /// PUT/PATCH /mail-flows/{rule} `{"mail_rule"?, "workflows"?, "delete_workflow_ids"?}`
@@ -178,8 +182,7 @@ pub async fn update(st: AppState, who: Who, id: String, headers: HeaderMap, body
     };
     save_workflows(&mut tx, i64::from(rule.id), wfs, &delete).await?;
     tx.commit().await?;
-    let mut conn = st.db().acquire().await?;
-    Ok(json_resp(StatusCode::OK, &render_flow(&st, &mut conn, user, &mu, &rule).await?))
+    Ok(json_resp(StatusCode::OK, &render_flow(&st, user, &mu, &rule).await?))
 }
 
 pub async fn put(State(st): State<AppState>, who: Who, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Result<Response, AErr> {

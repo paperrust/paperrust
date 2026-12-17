@@ -3,7 +3,7 @@
   import { t } from '../../lib/i18n'
   import { api } from '../../api/client'
   import type { Document, DocumentNote, NoteFormat } from '../../api/v1'
-  import { noteFormat, renderNoteMarkdown } from '../../components/document-notes/notes'
+  import { draftAfterSave, noteFormat, renderNoteMarkdown } from '../../components/document-notes/notes'
   import { data } from '../../stores/data.svelte'
   import { session } from '../../stores/settings.svelte'
   import { toastService } from '../../stores/toasts.svelte'
@@ -21,12 +21,15 @@
   const who = (n: DocumentNote) => (typeof n.user === 'object' && n.user ? [n.user.first_name, n.user.last_name].filter(Boolean).join(' ') || n.user.username : data.username((n.user as number) ?? null))
 
   async function add() {
-    if (!text.trim()) return
+    // one request at a time: Ctrl+Enter (key repeat) and the button share this guard
+    const sent = text
+    if (busy || !sent.trim()) return
     busy = true
     try {
-      onchange(await api.addNote(doc.id, text.trim(), format))
-      text = ''
-      preview = false
+      onchange(await api.addNote(doc.id, sent.trim(), format))
+      // the field stays editable while saving: only what was sent is cleared, a newer draft is kept
+      text = draftAfterSave(sent, text)
+      if (!text) preview = false
     } catch (e) {
       toastService.showError(t('m.workspace.error_saving_note'), e)
     } finally {

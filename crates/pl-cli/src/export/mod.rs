@@ -13,6 +13,7 @@ pub mod fernet;
 pub mod importer;
 pub mod medialock;
 pub mod noteformat;
+pub mod private;
 pub mod pypath;
 pub mod safepath;
 pub mod tagtree;
@@ -28,6 +29,9 @@ pub const EXPORTER_CRYPTO_SALT_NAME: &str = "__salt_hex__";
 pub const EXPORTER_CRYPTO_KEY_ITERATIONS_NAME: &str = "__key_iters__";
 pub const EXPORTER_CRYPTO_KEY_SIZE_NAME: &str = "__key_size__";
 pub const EXPORTER_CRYPTO_ALGO_NAME: &str = "__key_algo__";
+/// PaperRust (PR-417): `metadata.json` of a `--split-manifest` export lists its parts (archive
+/// names of the `*-manifest.json` files). paperless-ngx ignores unknown keys in `metadata.json`.
+pub const EXPORTER_SPLIT_MANIFESTS_NAME: &str = "__paperrust_split_manifests__";
 
 /// `paperless.version.__full_version_str__`.
 pub fn version() -> &'static str {

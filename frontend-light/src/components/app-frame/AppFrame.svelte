@@ -1,5 +1,7 @@
 <!-- Port of app-frame/app-frame.component.html (markup/classes 1:1, only reading parts in F0). -->
 <script lang="ts">
+  import { withPrefix } from '../../lib/script-prefix'
+  import { clearAccountStorage } from '../../stores/account-storage'
   import '../../styles/components/app-frame.css'
   import type { Snippet } from 'svelte'
   import { t, tRich } from '../../lib/i18n'
@@ -43,7 +45,7 @@
     consumerStatus.uploadFiles(files)
   }
 
-  const DOCS_URL = '/rs/docs/README.md' // built-in docs (offline, matching version)
+  const DOCS_URL = withPrefix('/rs/docs/README.md') // built-in docs (offline, matching version)
   const REPO_URL = 'https://github.com/paperrust/paperrust'
   const UPSTREAM_URL = 'https://github.com/paperless-ngx/paperless-ngx'
   const LICENSE_URL = 'https://www.gnu.org/licenses/gpl-3.0.html'
@@ -212,7 +214,7 @@
             <pngx-bs-icon class="me-2" name="stars">{@html icon('stars')}</pngx-bs-icon>{t('frame.switch_paperrust_design')}
           </button>
           {#if !localDesktop}
-            <a class="dropdown-item nav-link d-flex" href="/accounts/logout/">
+            <a class="dropdown-item nav-link d-flex" href={withPrefix('/accounts/logout/')} onclick={() => clearAccountStorage()}>
               <pngx-bs-icon class="me-2" name="door-open">{@html icon('door-open')}</pngx-bs-icon>{t('common.logout')}
             </a>
           {/if}

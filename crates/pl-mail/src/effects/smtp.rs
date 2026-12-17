@@ -34,6 +34,9 @@ pub struct EmailSettings {
     pub enabled: bool,
     /// Tests only: additional trusted certificates (DER).
     pub extra_roots: Vec<Vec<u8>>,
+    /// Loop protection (audit 2026-12 B): value of `X-PaperRust-Instance` on every message
+    /// ([`crate::loopguard`]); empty = header left out (`Auto-Submitted` is always set).
+    pub instance_marker: String,
 }
 
 impl EmailSettings {
@@ -49,6 +52,7 @@ impl EmailSettings {
             timeout: Duration::from_secs(30),
             enabled: core.email_enabled,
             extra_roots: Vec::new(),
+            instance_marker: crate::loopguard::marker_from_core(core),
         }
     }
 }
@@ -135,6 +139,28 @@ fn sanitize_address(a: &str) -> Result<String, String> {
     let a = a.trim();
     if a.is_empty() || a.contains(['\r', '\n']) {
         return Err(format!("Invalid address \"{a}\""));
+    }
+    Ok(a.to_string())
+}
+
+/// A recipient: exactly one mailbox, either `addr-spec` or `Name <addr-spec>`. Several
+/// addresses in one entry, stray angle brackets or an address that is no valid mailbox are
+/// refused here, before anything is sent (upstream leaves that to the mail server).
+fn sanitize_recipient(a: &str) -> Result<String, String> {
+    let a = a.trim();
+    let bad = || format!("Invalid address \"{}\"", a.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>());
+    if a.is_empty() || a.chars().any(char::is_control) {
+        return Err(bad());
+    }
+    let spec = match (a.find('<'), a.rfind('>')) {
+        (None, None) => a,
+        (Some(open), Some(close)) if open < close && close == a.len() - 1 && a.matches('<').count() == 1 && a.matches('>').count() == 1 => {
+            a[open + 1..close].trim()
+        }
+        _ => return Err(bad()),
+    };
+    if !crate::documents_email::is_valid_email(spec) {
+        return Err(bad());
     }
     Ok(a.to_string())
 }
@@ -244,7 +270,7 @@ pub fn build_message(
         subject.to_string()
     };
     let from = sanitize_address(&s.from_email)?;
-    let recipients: Vec<String> = to.iter().map(|a| sanitize_address(a)).collect::<Result<_, _>>()?;
+    let recipients: Vec<String> = to.iter().map(|a| sanitize_recipient(a)).collect::<Result<_, _>>()?;
     let mut head = String::new();
     head.push_str(&format!("Subject: {}\r\n", encode_header_value(&subject)));
     head.push_str(&format!("From: {}\r\n", encode_header_value(&from)));
@@ -252,6 +278,12 @@ pub fn build_message(
     head.push_str(&format!("Date: {}\r\n", chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S -0000")));
     let domain = gethostname_fqdn();
     head.push_str(&format!("Message-ID: <{}@{domain}>\r\n", uuid::Uuid::new_v4().simple()));
+    // Loop protection (audit 2026-12 B): automatic mail, marked with this instance.
+    head.push_str(crate::loopguard::AUTO_SUBMITTED);
+    head.push_str("\r\n");
+    if is_marker(&s.instance_marker) {
+        head.push_str(&format!("{}: {}\r\n", crate::loopguard::INSTANCE_HEADER, s.instance_marker));
+    }
     let mut data = String::new();
     let mut raw: Vec<u8> = Vec::new();
     if attachments.is_empty() {
@@ -302,6 +334,11 @@ pub fn build_message(
     Ok(OutgoingMail { from: envelope_addr(&from), recipients: recipients.iter().map(|r| envelope_addr(r)).collect(), data: raw })
 }
 
+/// A marker that can go into a header line as is (alphanumeric, bounded).
+fn is_marker(m: &str) -> bool {
+    !m.is_empty() && m.len() <= 64 && m.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 /// `DNS_NAME` (socket.getfqdn) – here the host name.
 fn gethostname_fqdn() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "localhost".into()).to_lowercase()
@@ -329,9 +366,25 @@ impl std::fmt::Display for SmtpError {
     }
 }
 
+/// A reply may have this many lines (EHLO lists one extension per line).
+const MAX_REPLY_LINES: usize = 256;
+/// A reply may have this many bytes in total.
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
 impl Smtp {
+    /// One complete reply. The whole reply has one deadline (`EMAIL_TIMEOUT`) and a line and
+    /// byte limit: the per-read timeout alone restarts with every continuation line.
     async fn read_reply(&mut self) -> Result<(u16, Vec<String>), SmtpError> {
+        let limit = self.timeout;
+        match tokio::time::timeout(limit, self.read_reply_lines()).await {
+            Ok(r) => r,
+            Err(_) => Err(SmtpError("timed out".into())),
+        }
+    }
+
+    async fn read_reply_lines(&mut self) -> Result<(u16, Vec<String>), SmtpError> {
         let mut lines = Vec::new();
+        let mut total = 0usize;
         loop {
             let line = loop {
                 if let Some(p) = self
@@ -359,6 +412,10 @@ impl Smtp {
             };
             let code: u16 = line.get(..3).and_then(|c| c.parse().ok()).ok_or_else(|| SmtpError("Connection unexpectedly closed".into()))?;
             let more = line.as_bytes().get(3) == Some(&b'-');
+            total += line.len() + 2;
+            if lines.len() >= MAX_REPLY_LINES || total > MAX_REPLY_BYTES {
+                return Err(SmtpError("reply too long".into()));
+            }
             lines.push(line.get(4..).unwrap_or("").to_string());
             if !more {
                 return Ok((code, lines));
@@ -469,7 +526,17 @@ fn quotedata(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Whether the login data may be sent on this connection: only over TLS (implicit or after
+/// STARTTLS). A loopback peer is exempt (local relay; nobody on the network can listen in).
+fn auth_allowed(encrypted: bool, peer_is_loopback: bool) -> bool {
+    encrypted || peer_is_loopback
+}
+
 /// Django SMTP backend: connect, (STARTTLS), log in, send, QUIT. Returns: number sent.
+///
+/// Authentication: `AUTH PLAIN`, else `AUTH LOGIN` (CRAM-MD5 is not supported). Both carry the
+/// password in the clear, so they are only used on an encrypted connection ([`auth_allowed`]);
+/// otherwise the send fails before any credential leaves the process (Known differences).
 pub async fn send(s: &EmailSettings, mail: &OutgoingMail) -> Result<usize, SmtpError> {
     if mail.recipients.is_empty() {
         return Ok(0);
@@ -480,9 +547,12 @@ pub async fn send(s: &EmailSettings, mail: &OutgoingMail) -> Result<usize, SmtpE
         Ok(Err(e)) => return Err(SmtpError(e.to_string())),
         Err(_) => return Err(SmtpError("timed out".into())),
     };
+    let peer_is_loopback = tcp.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+    let mut encrypted = false;
     let mut stream: Box<dyn Stream> = Box::new(tcp);
     if s.use_ssl {
         stream = tls(stream, &s.host, s).await?;
+        encrypted = true;
     }
     let mut c = Smtp { stream, buf: Vec::new(), timeout: s.timeout, esmtp: Vec::new() };
     let (code, _) = c.read_reply().await?;
@@ -502,9 +572,16 @@ pub async fn send(s: &EmailSettings, mail: &OutgoingMail) -> Result<usize, SmtpE
         let plain = std::mem::replace(&mut c.stream, Box::new(tokio::io::duplex(1).0));
         c.stream = tls(plain, &s.host, s).await?;
         c.buf.clear();
+        encrypted = true;
         c.ehlo_or_helo(&name).await?;
     }
     if !s.host_user.is_empty() && !s.host_password.is_empty() {
+        if !auth_allowed(encrypted, peer_is_loopback) {
+            let _ = c.cmd("QUIT").await;
+            return Err(SmtpError(
+                "SMTP login refused: the connection is not encrypted (enable PAPERRUST_EMAIL_USE_TLS or PAPERRUST_EMAIL_USE_SSL)".into(),
+            ));
+        }
         let auth = c.has_extn("auth").ok_or_else(|| SmtpError("SMTP AUTH extension not supported by server.".into()))?;
         let methods: Vec<String> = auth.split_whitespace().map(|m| m.to_uppercase()).collect();
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
@@ -579,6 +656,91 @@ mod tests {
     #[test]
     fn dot_stuffing() {
         assert_eq!(quotedata(b"a\n.b\r\nc"), b"a\r\n..b\r\nc\r\n.\r\n".to_vec());
+    }
+
+    /// PR-065: every envelope recipient is exactly one valid mailbox.
+    #[test]
+    fn recipients_are_single_mailboxes() {
+        assert_eq!(sanitize_recipient(" a@example.org "), Ok("a@example.org".into()));
+        assert_eq!(sanitize_recipient("Ann Example <a@example.org>"), Ok("Ann Example <a@example.org>".into()));
+        for bad in [
+            "",
+            "not an address",
+            "a@example.org b@example.org",
+            "a@example.org;b@example.org",
+            "a@example.org> <b@example.org",
+            "<a@example.org> trailing",
+            "Ann <a@example.org> <b@example.org>",
+            "a@example.org\r\nRCPT TO:<x@example.org>",
+            "Ann <not-an-address>",
+        ] {
+            assert!(sanitize_recipient(bad).is_err(), "{bad:?}");
+        }
+        let s = EmailSettings {
+            host: "127.0.0.1".into(),
+            port: 1,
+            host_user: String::new(),
+            host_password: String::new(),
+            from_email: "paperless@example.org".into(),
+            use_tls: false,
+            use_ssl: false,
+            timeout: Duration::from_secs(1),
+            enabled: true,
+            extra_roots: Vec::new(),
+            instance_marker: "0123abcd".into(),
+        };
+        let m = build_message(&s, "s", "b", &["Ann <a@example.org>".into(), "b@example.org".into()], &[]).unwrap();
+        assert_eq!(m.recipients, vec!["a@example.org".to_string(), "b@example.org".to_string()]);
+        // audit 2026-12 B: loop protection headers on every message, never a header injection
+        let text = String::from_utf8_lossy(&m.data).into_owned();
+        assert!(text.contains("\r\nAuto-Submitted: auto-generated\r\n"), "{text}");
+        assert!(text.contains("\r\nX-PaperRust-Instance: 0123abcd\r\n"), "{text}");
+        let bad = EmailSettings { instance_marker: "x\r\nBcc: e@example.org".into(), ..s.clone() };
+        let m2 = build_message(&bad, "s", "b", &["a@example.org".into()], &[]).unwrap();
+        assert!(!String::from_utf8_lossy(&m2.data).contains("Bcc:"));
+        let err = build_message(&s, "s", "b", &["a@example.org b@example.org".into()], &[]).unwrap_err();
+        assert!(err.starts_with("Invalid address"), "{err}");
+    }
+
+    /// PR-063: no login data on an unencrypted connection to another host.
+    #[test]
+    fn login_needs_encryption() {
+        assert!(auth_allowed(true, false));
+        assert!(auth_allowed(false, true), "local relay on loopback");
+        assert!(!auth_allowed(false, false));
+    }
+
+    async fn reply_from(server: &'static [u8], repeat: bool) -> Result<(u16, Vec<String>), SmtpError> {
+        let (client, mut srv) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            loop {
+                if srv.write_all(server).await.is_err() {
+                    return;
+                }
+                if !repeat {
+                    // keep the connection open without sending more
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let mut c = Smtp { stream: Box::new(client), buf: Vec::new(), timeout: Duration::from_millis(600), esmtp: Vec::new() };
+        c.read_reply().await
+    }
+
+    /// PR-068: a reply that never ends is cut off by the limits / the deadline of the whole reply.
+    #[tokio::test]
+    async fn endless_reply_is_bounded() {
+        assert_eq!(reply_from(b"250-a\r\n250 b\r\n", false).await, Ok((250, vec!["a".to_string(), "b".to_string()])));
+        // continuation lines forever, each well within the per-read timeout
+        let start = std::time::Instant::now();
+        let r = reply_from(b"250-still thinking\r\n", true).await;
+        assert_eq!(r, Err(SmtpError("timed out".into())));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // far too many lines at once
+        let flood: &'static [u8] = Box::leak("250-x\r\n".repeat(400).into_bytes().into_boxed_slice());
+        assert_eq!(reply_from(flood, false).await, Err(SmtpError("reply too long".into())));
     }
 
     #[test]

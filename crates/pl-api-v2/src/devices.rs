@@ -36,6 +36,9 @@ pub struct DeviceOut {
     pub last_used: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Answer for wrong credentials (also when the password changed between check and token creation).
+const BAD_CREDENTIALS: &str = "Unable to log in with provided credentials.";
+
 fn dev_err(e: DeviceError) -> V2Error {
     match e {
         DeviceError::NotInstalled => V2Error(DomainError::NotInstalled("device tokens (paperrust_device_token)")),
@@ -73,6 +76,7 @@ async fn create_inner(state: AppState, req: Request) -> V2Result<Response> {
     let authz = parts.extensions.get::<Authz>().cloned().ok_or_else(|| V2Error(DomainError::Internal("pl_authz::Authz missing".into())))?;
     // S7: client IP (ipware over headers + TCP peer) in the failed-login log
     let headers = parts.headers.clone();
+    let client = pl_auth_api::token::client_ident(&state, &parts);
     let meta = pl_authz::RequestMeta {
         remote_addr: parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip()),
         ..Default::default()
@@ -83,16 +87,35 @@ async fn create_inner(state: AppState, req: Request) -> V2Result<Response> {
     if name.is_empty() || name.chars().count() > 128 {
         return Err(V2Error(DomainError::field("device_name", "Must be 1–128 characters.")));
     }
-    // F3: throttle per username (X-Forwarded-For is freely choosable)
-    pl_auth_api::token::check_username_throttle(&state, &b.username).await.map_err(throttle_err)?;
+    // F3 + DoS audit 2026-12: per-username limit that counts failed passwords only, exactly as
+    // `/api/token/` does it (same keys). While the name is locked, an address without own failures
+    // for it still gets its password checked, so nobody can lock the owner out by repeating the name.
+    let locked = pl_auth_api::token::username_limit_reached(&state, &b.username).await.map_err(throttle_err)?;
+    let pair_used_up =
+        locked.is_some() && pl_auth_api::token::pair_limit_reached(&state, &client, &b.username).await.map_err(throttle_err)?;
+    if let Err(wait) = pl_auth_api::token::username_gate(locked, pair_used_up) {
+        return Err(V2Error(DomainError::Throttled { wait: wait.map(|w| w.ceil().max(0.0) as u64) }));
+    }
     let Some(user) = authz.authenticate_credentials_from(&b.username, &b.password, &headers, &meta).await.map_err(auth_error)? else {
-        return Err(V2Error(DomainError::invalid("Unable to log in with provided credentials.")));
+        pl_auth_api::token::record_login_failure(&state, &client, &b.username).await.map_err(throttle_err)?;
+        if let Some(wait) = locked {
+            return Err(V2Error(DomainError::Throttled { wait: wait.map(|w| w.ceil().max(0.0) as u64) }));
+        }
+        return Err(V2Error(DomainError::invalid(BAD_CREDENTIALS)));
     };
+    if locked.is_some() {
+        pl_auth_api::token::clear_username_failures(&state, &b.username).await.map_err(throttle_err)?;
+    }
     let db = state.db();
     if pl_authz::user::is_mfa_enabled(db, user.id).await.map_err(DomainError::internal)? {
         let Some(code) = b.code.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
             return Err(V2Error(DomainError::field("code", "MFA code is required")));
         };
+        // Audit 2026-12 finding B: the same per-user budget of second-factor attempts as
+        // `/api/token/` and the login page, counted before the code is compared.
+        if let Err(wait) = pl_auth_api::mfa_budget::consume(&state.cache(), user.id).await.map_err(throttle_err)? {
+            return Err(V2Error(DomainError::Throttled { wait: wait.map(|w| w.ceil().max(0.0) as u64) }));
+        }
         let auths = pl_auth_api::db::authenticators(db, user.id, Some("totp")).await.map_err(DomainError::internal)?;
         // F6: without a TOTP secret (MFA only with other methods) never check against an empty secret
         let Some(secret) =
@@ -115,8 +138,14 @@ async fn create_inner(state: AppState, req: Request) -> V2Result<Response> {
         if !fresh {
             return Err(V2Error(DomainError::field("code", "Invalid MFA code")));
         }
+        pl_auth_api::mfa_budget::clear(&state.cache(), user.id).await.map_err(|e| V2Error(DomainError::Internal(format!("{e:?}"))))?;
     }
-    let (dev, token) = device::create(db, user.id, name).await.map_err(dev_err)?;
+    // PR-020: the token is issued only while the stored password hash is still the one the credentials
+    // were checked against (the user row is share-locked for the insert). A password change in between
+    // is answered exactly like wrong credentials.
+    let Some((dev, token)) = device::create_for_password(db, user.id, name, &user.password).await.map_err(dev_err)? else {
+        return Err(V2Error(DomainError::invalid(BAD_CREDENTIALS)));
+    };
     let body = json!({ "token": token, "device": out(dev) });
     let mut r = (StatusCode::CREATED, axum::Json(body)).into_response();
     r.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));

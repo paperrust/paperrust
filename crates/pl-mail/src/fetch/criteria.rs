@@ -6,7 +6,7 @@
 
 use chrono::NaiveDate;
 
-use super::client::quote;
+use super::client::{is_atom, quote};
 
 pub const ACTION_DELETE: i16 = 1;
 pub const ACTION_MOVE: i16 = 2;
@@ -115,7 +115,15 @@ impl Param {
         match self {
             Param::Seen(v) => if *v { "SEEN" } else { "UNSEEN" }.into(),
             Param::Flagged(v) => if *v { "FLAGGED" } else { "UNFLAGGED" }.into(),
-            Param::NoKeyword(k) => format!("UNKEYWORD {k}"),
+            // An atom goes out unchanged (like imap_tools). Anything else is sent as one quoted
+            // string: the server rejects it, but it cannot add search keys or commands.
+            Param::NoKeyword(k) => {
+                if is_atom(k) {
+                    format!("UNKEYWORD {k}")
+                } else {
+                    format!("UNKEYWORD {}", quote(k))
+                }
+            }
             Param::From(v) => format!("FROM {}", quote(v)),
             Param::To(v) => format!("TO {}", quote(v)),
             Param::Subject(v) => format!("SUBJECT {}", quote(v)),
@@ -323,6 +331,17 @@ mod tests {
         let tag2 = MailAction::Tag { color: None, keyword: Some("paperless".into()), gmail: false };
         let r2 = RuleFilter { maximum_age: 1, filter_body: Some("b".into()), filter_to: Some("t".into()), ..Default::default() };
         assert_eq!(make_criterias(&r2, &tag2, today), "(BODY \"b\" SINCE 9-Mar-2025 UNKEYWORD paperless TO \"t\")");
+    }
+
+    /// PR-062: a keyword cannot widen the search or carry a second command.
+    #[test]
+    fn keyword_stays_one_argument() {
+        let today = d(2025, 3, 10);
+        let r0 = RuleFilter::default();
+        let tag = |k: &str| MailAction::Tag { color: None, keyword: Some(k.into()), gmail: false };
+        assert_eq!(make_criterias(&r0, &tag("paperless"), today), "(UNKEYWORD paperless)");
+        assert_eq!(make_criterias(&r0, &tag("a) OR (ALL"), today), "(UNKEYWORD \"a) OR (ALL\")");
+        assert_eq!(make_criterias(&r0, &tag("x\" y"), today), "(UNKEYWORD \"x\\\" y\")");
     }
 
     #[test]

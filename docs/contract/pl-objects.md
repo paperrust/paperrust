@@ -152,11 +152,12 @@ Löschen: 204 ohne Body.
   create (action 0, nach dem Speichern; Tag-Felder seit L6 ohne treenode-Buchhaltung, siehe „Tag-Baum“), update (1, nur geänderte Felder, vor dem Speichern
   gegen DB-Stand), delete (2, je gelöschtem Objekt inkl. kaskadierter Kind-Tags). `changes` = JSON
   `{feld: [alt, neu]}` als Strings (`"None"` für leer; FK als id-String; Rückwärtsrelationen mit
-  `related_name` als `"documents.Document.None"` bzw. `"documents.Tag.None"`). `actor_id`/`actor_email` = Nutzer nur,
-  wenn Djangos Middlewares ihn **vor** DRF kennen (`AuditlogMiddleware._get_actor`: Session, Auto-Login,
-  Remote-User-Middleware bei `PAPERLESS_ENABLE_HTTP_REMOTE_USER_API`); Token-, Basic- und DEBUG-Angular-Auth →
-  beide `NULL` (`pl_core::client::audit_actor`, `drf::request_user_source`),
-  `remote_addr` (erster Eintrag aus `X-Forwarded-For`, sonst Peer-IP), `remote_port` (`X-Forwarded-Port`),
+  `related_name` als `"documents.Document.None"` bzw. `"documents.Tag.None"`). `actor_id`/`actor_email` = der angemeldete
+  Nutzer bei jeder Anmeldeart (`pl_core::client::audit_actor_attributed`; upstream: nur wenn Djangos
+  Middlewares ihn **vor** DRF kennen – Session, Auto-Login, Remote-User-Middleware –, bei Token-, Basic- und
+  DEBUG-Angular-Auth beide `NULL`; Known differences, PR-374),
+  `remote_addr` (Peer-IP; `X-Forwarded-For` nur von einem Proxy aus `PAPERLESS_TRUSTED_PROXIES`), `remote_port`
+  (`X-Forwarded-Port`, nur von einem solchen Proxy, sonst `NULL`; Known differences, PR-305),
   `cid` (`X-Correlation-ID`), `object_repr` = name, `content_type_id`, `object_pk`, `object_id`, `timestamp`.
 - **Tag-Baum** (seit L6 Schritt 1): keine Neuberechnung mehr nach Speichern/Löschen – nur die Elternkante
   `tn_parent_id` wird geschrieben (v3.4.2: `update_tree()` schrieb alle `tn_*`-Spalten aller Tags neu und
@@ -296,10 +297,24 @@ Quelle: `StoragePathViewSet.test` + `get_permissions` (`action == "test"` →
 - **Review 2 N21 (korrigiert, W11):** Der bedingte `UniqueTogetherValidator(name, owner IS NULL)` meldet nie
   etwas (siehe Schreiben, Schritt 2b); Duplikate mit owner null → `{"error": ["Object violates owner / name
   unique constraint"]}` aus `MatchingModelSerializer.validate` (W2-Paritätsfälle `*.create.duplicate` Schritt 3).
-- **Audit-Akteur bei Basic/Token mit zusätzlich gültigem Session-Cookie:** Django schreibt dann den
-  Session-Nutzer als actor (Middleware), DRF authentifiziert aber per Basic/Token (vor Session in der
-  Klassenliste). Rust kennt in dem Fall nur die DRF-Methode → actor `NULL`. Seltener Mischfall; Behebung
-  braucht die Session-Auswertung auch bei Header-Auth in pl-authz (CORE-REQUEST).
+- **Audit-Akteur bei jeder Anmeldeart (Audit PR-374, bewusst anders als upstream):** `actor_id`/`actor_email`
+  im Audit-Log sind immer der angemeldete Nutzer, auch bei Token- und Basic-Anmeldung
+  (`pl_core::client::audit_actor_attributed`). Upstream lässt den actor dort `NULL`, weil
+  `AuditlogMiddleware` vor der DRF-Anmeldung läuft; damit wären Änderungen von API-Clients nicht zuordenbar.
+  Aufgezeichnet werden nur Nutzer-ID und E-Mail, nie Token oder Passwort. Mischfall Basic/Token mit
+  zusätzlich gültigem Session-Cookie: Django schreibt den Session-Nutzer, Rust den per Basic/Token
+  angemeldeten Nutzer.
+- **`remote_addr`/`remote_port` im Audit-Log (Audit PR-305, bewusst anders als upstream):** es gilt die
+  Adresse der TCP-Verbindung; `X-Forwarded-For` / `X-Forwarded-Port` zählen nur, wenn diese Gegenstelle in
+  `PAPERLESS_TRUSTED_PROXIES` steht (`pl_core::client::audit_remote_addr_trusted` /
+  `audit_remote_port_trusted`, Auswertung von rechts). Ohne vertrauenswürdigen Proxy ist `remote_port` `NULL`.
+  Upstream übernimmt beide Header von jedem Client. Ohne `ConnectInfo` bleibt `remote_addr` `NULL`.
+- **Umbenennen ohne `owner` (Beweis-Befund O-F1, 2026-12-11, bewusst anders als upstream):** PUT/PATCH, das den
+  Namen ändert und `owner` nicht nennt, wird unter der Zeilensperre zusätzlich gegen `(neuer Name, Besitzer der
+  Zeile)` geprüft (`write::late_unique_probe`) → 400 `{"error": "Object violates owner / name unique constraint"}`.
+  Vorher prüfte nur `MatchingModelSerializer.validate` gegen den **anfragenden Nutzer**; das Umbenennen eines
+  Objekts ohne Besitzer auf den Namen eines anderen Objekts ohne Besitzer lief in den Unique-Index
+  `*_name_uniq` und endete als 500 (upstream: IntegrityError → 500). Beweis: `verification/lean/PaperRustProof/Objects.lean`.
 - **Review 2 N22:** `id__in` als JSON-Liste in `bulk_edit_objects.filters` wird akzeptiert; upstream 500
   (`value.split(",")` auf Liste). Bewusst toleranter.
 - **Review 2 N25:** `fancy_regex` hat ein Kompilierlimit (10 MB); extrem verschachtelte, aber
@@ -312,9 +327,9 @@ Quelle: `StoragePathViewSet.test` + `get_permissions` (`action == "test"` →
    Fehlertext identisch.
 2. **Übersetzungen**: Fehlertexte nur Englisch (Django `LocaleMiddleware` übersetzt per `Accept-Language`).
 3. **Audit-Log**: Schlüsselreihenfolge in `changes` ist upstream hash-abhängig (`set` von Feldern); in der DB
-   liegt `jsonb`, die Reihenfolge ist dort ohnehin normalisiert → keine sichtbare Abweichung. `remote_addr`:
-   upstream sieht hinter einem Reverse Proxy dessen Adresse; Rust nimmt `X-Forwarded-For[0]`, sonst die Peer-IP
-   (nur wenn der Server `ConnectInfo` liefert, sonst `NULL`). `timestamp` = `clock_timestamp()`.
+   liegt `jsonb`, die Reihenfolge ist dort ohnehin normalisiert → keine sichtbare Abweichung. `remote_addr`/
+   `remote_port`: siehe oben (PR-305, Peer-IP; Forwarded-Header nur von vertrauenswürdigen Proxys).
+   `timestamp` = `clock_timestamp()`.
 4. **treenode-Cache**: entfällt seit L6 Schritt 1 (keine treenode-Spalten mehr, kein Cache-Eintrag wird
    berührt; Django v3.4.2 kann Tags auf einer migrierten DB ohnehin nicht mehr lesen).
 5. **Request-Körper**: nur JSON (`application/json`). Form-/Multipart-Körper (DRF-Standardparser) → Rust 415.
@@ -329,10 +344,40 @@ Quelle: `StoragePathViewSet.test` + `get_permissions` (`action == "test"` →
    bleibt (upstream: `apply_async` wirft bei Broker-Fehler ebenfalls → 500, DB-Änderung ebenfalls schon
    gespeichert). Seit 2026-11-14 PaperRust-Warteschlange statt Celery/Redis.
 
+Abweichungen aus der Prüfung 2026-11-29 (bewusst anders als upstream):
+- **PR-307 `ordering=last_correspondence`** (auf- und absteigend) funktioniert auch ohne den Parameter
+  `last_correspondence`: der Wert wird dann nur zum Sortieren in die Abfrage genommen und nicht ausgegeben
+  (upstream: FieldError → 500).
+- **PR-193 `user_can_change` in der Tag-Liste** stimmt auch für mitgelieferte Kind-Tags: die Freigaben werden für
+  die Seite **und** alle darunter gezeigten Kinder in einer Abfrage geladen (upstream: nur für die Seitenzeilen,
+  freigegebene Kinder melden dort fälschlich `false`).
+- **PR-187/PR-188 Tag-Baum unter Sperre.** Jede Änderung der Hierarchie (Anlegen mit `parent`, Ändern, Löschen,
+  `bulk_edit_objects` delete) nimmt in ihrer Transaktion `objects::lock_tag_tree` (`pg_advisory_xact_lock`).
+  Danach wird neu geprüft: beim Löschen, ob der Nutzer **alle jetzt** darunter hängenden Tags löschen darf
+  (sonst 403 vor jeder Änderung), beim Umhängen `Tag.clean()` (kein Zyklus, Tiefe) auf dem gesperrten Baum.
+  Die Ausgabe (`children`) bricht bei einem bereits vorhandenen Zyklus ab, statt endlos zu laufen.
+  Schreiber außerhalb von pl-objects, die `tn_parent_id` ändern, müssen dieselbe Sperre nehmen.
+- **PR-189 Update auf aktuellem Stand.** PUT/PATCH sperrt die Zeile (`FOR UPDATE`) und baut auf dem Stand auf,
+  der dann in der Datenbank steht; nicht genannte Felder (auch `owner`) behalten, was eine andere Anfrage
+  inzwischen geschrieben hat. Hat sich der Besitzer seit der Rechteprüfung geändert, wird die Prüfung mit der
+  aktuellen Zeile wiederholt (bis zu 3 Versuche, danach 409). Bei einem fremden Objekt wird die
+  `change`-Freigabe nach dem Sperren in derselben Transaktion noch einmal gelesen
+  (`pl_authz::perms::guardian_has_perm_on`); fehlt sie inzwischen, wird nichts geschrieben und die Prüfung
+  ebenso wiederholt (Antwort dann 404/403 wie sonst). Die Freigabezeilen selbst sind dabei nicht gesperrt:
+  ein Entzug, der erst nach diesem Lesen festgeschrieben wird, greift ab der nächsten Anfrage.
+- **PR-192 Abgelehntes Update hinterlässt nichts.** Die späte Eindeutigkeitsprüfung (Name/Besitzer) läuft vor
+  `set_permissions`; bei einem Konflikt wird die Transaktion verworfen (upstream: Rechte sind dann schon gesetzt).
+- **PR-190 Audit bei `bulk_edit_objects` `set_permissions`.** Bei eingeschaltetem Audit-Log ein Eintrag
+  (`action` update) je Objekt, dessen Besitzer oder Freigaben sich wirklich ändern: `changes.owner` und/oder
+  `changes.permissions` = `[alt, neu]` (Freigaben als JSON-Text wie `permissions` der API, ids sortiert), Akteur
+  wie bei den übrigen Einträgen, die Einträge eines Aufrufs teilen die Korrelations-ID (`cid`). Gleiche
+  Transaktion wie die Änderung; auch der alte Stand der Freigaben wird in dieser Transaktion gelesen
+  (`get_permission_grantees_on`). Upstream schreibt hier nichts. Speicherpfade sind wie sonst nicht im Audit-Log.
+- **PR-191 `bulk_edit_objects` delete von Speicherpfaden** stößt wie das Einzel-Löschen `bulk_update_documents`
+  für die betroffenen Dokumente an (upstream vergisst das). Offen (CORE-REQUEST): die Aufgabe wird weiter
+  **nach** dem Commit eingereiht; schlägt das Einreihen fehl, fehlt die Nacharbeit.
+
 Upstream-Eigenheiten, die bewusst **nachgebaut** sind:
-- `ordering=last_correspondence` ohne Parameter `last_correspondence` → 500 (FieldError).
-- `user_can_change` in der Tag-Liste ist für Kind-Tags außerhalb der Seite `false` (Batch-Kontext ohne Eintrag),
-  wenn der Nutzer weder Besitzer noch Superuser ist.
 - ~~`update_document_parent_tags`: Vorfahren als Strings → Dokumente gelten immer als betroffen~~ – seit L6
   Schritt 1 wie upstream 8aa99a381: Ganzzahl-Vergleich, nur wirklich fehlende Paare/Dokumente.
 - Audit-`create`/`delete`: FK-Felder ohne Wert erscheinen als `["None", "None"]`, Rückwärtsrelationen als

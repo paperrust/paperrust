@@ -8,6 +8,7 @@
 //! `checksum` max_length 64 → SHA-256, older collections MD5 with 32 characters),
 //! src/documents/sanity_checker.py (same checks: missing, checksum, orphaned).
 
+use crate::assist::{Located, Root};
 use crate::export::{DocRow, ExportSource, ManifestSummary};
 use crate::source::Source;
 use anyhow::Result;
@@ -80,11 +81,38 @@ pub const OBJECTS: &[ObjectType] = &[
 
 pub type Counts = BTreeMap<&'static str, i64>;
 
-/// Checksums equal? MD5 (32 characters, paperless-ngx 2.x) against SHA-256 (64, after the conversion like
-/// upstream documents.0016) is not a contradiction: whether the SHA-256 matches the file is checked by the
-/// file check of the target.
+/// Checksums equal (same method, same value)? A change of the method – MD5 (32 characters,
+/// paperless-ngx 2.x) in the source, SHA-256 (64, after the conversion like upstream
+/// documents.0016) in the target – is no longer accepted by length alone (audit PR-432); see
+/// [`cross_checksum`].
 pub fn same_checksum(source: &str, target: &str) -> bool {
-    source.eq_ignore_ascii_case(target) || (source.len() == 32 && target.len() == 64)
+    source.eq_ignore_ascii_case(target)
+}
+
+/// Result of comparing a source checksum with a target checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cross {
+    Same,
+    Different,
+    /// MD5 in the source, SHA-256 in the target, and the source file could not be read to prove
+    /// that both describe the same bytes
+    Unconfirmed,
+}
+
+/// Compare across a change of the digest method: `source_sha256` is the SHA-256 computed from the
+/// source file while its MD5 was checked (`FileSummary::sha256_of_md5`).
+pub fn cross_checksum(source: &str, target: &str, source_sha256: Option<&str>) -> Cross {
+    if same_checksum(source, target) {
+        Cross::Same
+    } else if source.len() == 32 && target.len() == 64 {
+        match source_sha256 {
+            Some(h) if h.eq_ignore_ascii_case(target) => Cross::Same,
+            Some(_) => Cross::Different,
+            None => Cross::Unconfirmed,
+        }
+    } else {
+        Cross::Different
+    }
 }
 
 /// Counts per object kind from a database (tables that do not exist there are missing).
@@ -193,6 +221,10 @@ pub enum FileIssue {
     Mismatch { expected: String, actual: String },
     NoFilename,
     Unreadable(String),
+    /// The stored path leaves the media/export folder (absolute, `..`, link): not read (PR-023)
+    OutsideRoot,
+    /// Thumbnail exists only as legacy `.png`; the server reads `{id:07}.webp` only (PR-435)
+    PngOnly,
 }
 
 impl FileIssue {
@@ -202,6 +234,27 @@ impl FileIssue {
             FileIssue::Mismatch { .. } => "checksum-mismatch",
             FileIssue::NoFilename => "no-filename",
             FileIssue::Unreadable(_) => "unreadable",
+            FileIssue::OutsideRoot => "outside-root",
+            FileIssue::PngOnly => "png-only",
+        }
+    }
+
+    /// Is a target problem already present in the source in a way that the switchover did not
+    /// make worse (audit PR-433)? Only the same kind of damage, or a source that had no usable
+    /// file at all, counts; a file that became unreadable or carries other bytes does not.
+    /// `source_sha256`: SHA-256 of the source file if its checksum was MD5.
+    fn not_worse_than(&self, source: &FileIssue, source_sha256: Option<&str>) -> bool {
+        use FileIssue::*;
+        match (source, self) {
+            (NoFilename, NoFilename) | (Missing | NoFilename, Missing) => true,
+            // nothing usable in the source either
+            (Missing | NoFilename, Mismatch { .. } | Unreadable(_) | PngOnly) => true,
+            (Unreadable(_), Unreadable(_)) | (OutsideRoot, OutsideRoot) | (PngOnly, PngOnly) => true,
+            // both files differ from their database checksum: the same bytes on both sides?
+            (Mismatch { actual: a, .. }, Mismatch { actual: b, .. }) => {
+                a.eq_ignore_ascii_case(b) || source_sha256.is_some_and(|h| h.eq_ignore_ascii_case(b))
+            }
+            _ => false,
         }
     }
 }
@@ -224,6 +277,14 @@ impl FileProblem {
             }
             FileIssue::NoFilename => format!("{what}: kein Dateiname in Datenbank/Manifest"),
             FileIssue::Unreadable(e) => format!("{what} nicht lesbar ({}): {e}", self.path),
+            FileIssue::OutsideRoot => {
+                format!("{what}: der gespeicherte Pfad ({}) führt aus dem vorgesehenen Ordner hinaus – nicht gelesen", self.path)
+            }
+            FileIssue::PngOnly => format!(
+                "{what} liegt nur als PNG vor ({}); PaperRust liest nur .webp – nach dem Start \
+                 `paperrust manage document_thumbnails` ausführen, bis dahin fehlt die Vorschau",
+                self.path
+            ),
         }
     }
     fn to_json(&self) -> Value {
@@ -251,6 +312,9 @@ pub struct FileSummary {
     pub md5: u64,
     pub sha256: u64,
     pub problems: Vec<FileProblem>,
+    /// SHA-256 of every file whose database checksum is MD5 (computed in the same pass): the common
+    /// method to compare with a target that already stores SHA-256 (audit PR-432)
+    pub sha256_of_md5: HashMap<(i64, FileKind), String>,
 }
 
 impl FileSummary {
@@ -278,35 +342,62 @@ pub enum Files<'a> {
     Export(&'a ExportSource),
 }
 
-enum Hasher {
-    Md5(md5::Md5),
-    Sha256(sha2::Sha256),
+/// Streaming checksum of a file using the method that matches the stored checksum (32 characters
+/// = MD5, otherwise SHA-256). For MD5 the SHA-256 is computed in the same pass.
+pub(crate) struct FileDigest {
+    md5: Option<md5::Md5>,
+    sha256: sha2::Sha256,
+    bytes: u64,
 }
 
-/// Checksum of the file using the method that matches the stored checksum (32 characters = MD5,
-/// otherwise SHA-256).
-fn hash_reader(mut r: impl Read, expected: &str) -> std::io::Result<(String, u64, bool)> {
-    use sha2::Digest;
-    let md5 = expected.len() == 32;
-    let mut h = if md5 { Hasher::Md5(md5::Md5::new()) } else { Hasher::Sha256(sha2::Sha256::new()) };
+pub(crate) struct Hashed {
+    /// digest in the method of the expected checksum (hex)
+    pub actual: String,
+    pub bytes: u64,
+    pub md5: bool,
+    pub sha256: String,
+}
+
+impl FileDigest {
+    pub(crate) fn new(expected: &str) -> FileDigest {
+        use sha2::Digest;
+        FileDigest { md5: (expected.len() == 32).then(md5::Md5::new), sha256: sha2::Sha256::new(), bytes: 0 }
+    }
+
+    pub(crate) fn update(&mut self, b: &[u8]) {
+        use sha2::Digest;
+        self.bytes += b.len() as u64;
+        if let Some(h) = &mut self.md5 {
+            h.update(b);
+        }
+        self.sha256.update(b);
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(crate) fn finish(self) -> Hashed {
+        use sha2::Digest;
+        let sha256 = crate::value::hex(&self.sha256.finalize());
+        match self.md5 {
+            Some(h) => Hashed { actual: crate::value::hex(&h.finalize()), bytes: self.bytes, md5: true, sha256 },
+            None => Hashed { actual: sha256.clone(), bytes: self.bytes, md5: false, sha256 },
+        }
+    }
+}
+
+fn hash_reader(mut r: impl Read, expected: &str) -> std::io::Result<Hashed> {
+    let mut h = FileDigest::new(expected);
     let mut buf = vec![0u8; 1 << 16];
-    let mut n = 0u64;
     loop {
         let k = r.read(&mut buf)?;
         if k == 0 {
             break;
         }
-        n += k as u64;
-        match &mut h {
-            Hasher::Md5(h) => h.update(&buf[..k]),
-            Hasher::Sha256(h) => h.update(&buf[..k]),
-        }
+        h.update(&buf[..k]);
     }
-    let hex = match h {
-        Hasher::Md5(h) => crate::value::hex(&h.finalize()),
-        Hasher::Sha256(h) => crate::value::hex(&h.finalize()),
-    };
-    Ok((hex, n, md5))
+    Ok(h.finish())
 }
 
 struct Task {
@@ -317,13 +408,27 @@ struct Task {
     expected: Option<String>,
 }
 
-fn media_path(media: &Path, kind: FileKind, rel: &str) -> std::path::PathBuf {
-    let sub = match kind {
-        FileKind::Original => "originals",
-        FileKind::Archive => "archive",
-        FileKind::Thumbnail => "thumbnails",
-    };
-    media.join("documents").join(sub).join(rel)
+/// Where [`check_one`] looks: the three folders of a media root (files are only read below
+/// them, audit PR-023) or an export.
+enum Roots<'a> {
+    Media { originals: Root, archive: Root, thumbnails: Root },
+    Export(&'a ExportSource),
+}
+
+impl<'a> Roots<'a> {
+    fn new(files: &Files<'a>) -> Roots<'a> {
+        match files {
+            Files::Media(m) => {
+                let d = m.join("documents");
+                Roots::Media {
+                    originals: Root::new(&d.join("originals")),
+                    archive: Root::new(&d.join("archive")),
+                    thumbnails: Root::new(&d.join("thumbnails")),
+                }
+            }
+            Files::Export(e) => Roots::Export(e),
+        }
+    }
 }
 
 /// Check all files of the documents (in parallel with `threads` readers).
@@ -367,15 +472,16 @@ pub fn check_files(files: &Files, docs: &[DocRow], threads: usize) -> FileSummar
             None => {}
         }
     }
+    let roots = Roots::new(files);
     let next = AtomicUsize::new(0);
-    let out = Mutex::new(Vec::<(usize, Result<Option<(String, u64, bool)>, FileIssue>)>::new());
+    let out = Mutex::new(Vec::<(usize, Result<Option<Hashed>, FileIssue>)>::new());
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
             s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(t) = tasks.get(i) else { break };
-                    let r = check_one(files, t);
+                    let r = check_one(&roots, t);
                     out.lock().unwrap_or_else(|e| e.into_inner()).push((i, r));
                 }
             });
@@ -403,10 +509,11 @@ pub fn check_files(files: &Files, docs: &[DocRow], threads: usize) -> FileSummar
             Files::Export(_) => t.rel.clone(),
         };
         match r {
-            Ok(Some((actual, n, md5))) => {
-                sum.bytes += n;
+            Ok(Some(Hashed { actual, bytes, md5, sha256 })) => {
+                sum.bytes += bytes;
                 if md5 {
                     sum.md5 += 1;
+                    sum.sha256_of_md5.insert((t.doc, t.kind), sha256);
                 } else {
                     sum.sha256 += 1;
                 }
@@ -425,25 +532,35 @@ pub fn check_files(files: &Files, docs: &[DocRow], threads: usize) -> FileSummar
     sum
 }
 
-fn check_one(files: &Files, t: &Task) -> Result<Option<(String, u64, bool)>, FileIssue> {
-    match files {
-        Files::Media(m) => {
-            let mut p = media_path(m, t.kind, &t.rel);
-            if t.kind == FileKind::Thumbnail && !p.is_file() {
-                p.set_extension("png");
-            }
-            if !p.is_file() {
-                return Err(FileIssue::Missing);
-            }
+fn check_one(roots: &Roots, t: &Task) -> Result<Option<Hashed>, FileIssue> {
+    match roots {
+        Roots::Media { originals, archive, thumbnails } => {
+            let root = match t.kind {
+                FileKind::Original => originals,
+                FileKind::Archive => archive,
+                FileKind::Thumbnail => thumbnails,
+            };
+            let p = match root.locate(&t.rel) {
+                Located::File(p) => p,
+                Located::Outside => return Err(FileIssue::OutsideRoot),
+                Located::Missing => {
+                    // legacy collections: `{id:07}.png` – present, but the server cannot serve it
+                    let png = t.rel.strip_suffix(".webp").map(|b| format!("{b}.png"));
+                    return Err(match png.filter(|_| t.kind == FileKind::Thumbnail).map(|png| root.locate(&png)) {
+                        Some(Located::File(_)) => FileIssue::PngOnly,
+                        _ => FileIssue::Missing,
+                    });
+                }
+            };
             let Some(exp) = &t.expected else {
                 return Ok(None);
             };
             let f = std::fs::File::open(&p).map_err(|e| FileIssue::Unreadable(e.to_string()))?;
             hash_reader(f, exp).map(Some).map_err(|e| FileIssue::Unreadable(e.to_string()))
         }
-        Files::Export(e) => {
+        Roots::Export(e) => {
             if !e.exists(&t.rel) {
-                return Err(FileIssue::Missing);
+                return Err(if e.outside(&t.rel) { FileIssue::OutsideRoot } else { FileIssue::Missing });
             }
             let Some(exp) = &t.expected else {
                 return Ok(None);
@@ -520,6 +637,8 @@ pub struct CountRow {
     pub label: &'static str,
     pub source: Option<i64>,
     pub target: Option<i64>,
+    /// Target counts were read (false in a dry run: `target` is then always `None`).
+    pub target_read: bool,
 }
 
 impl CountRow {
@@ -527,6 +646,8 @@ impl CountRow {
         match (self.source, self.target) {
             (a, b) if a == b => Level::Ok,
             (None, Some(0)) | (Some(0), None) => Level::Ok,
+            // table missing in the target while the source has rows: data lost (review finding 7)
+            (_, None) if self.target_read => Level::Fail,
             (_, None) => Level::Info,
             _ => Level::Fail,
         }
@@ -546,6 +667,9 @@ pub struct Spot {
     pub status: String,
     pub api_url: Option<String>,
     pub message: Option<String>,
+    /// Stable code for `status == "error"` (one of the `REASON_*` constants in [`crate::api`]):
+    /// why the sample could not run. Programs match this, not `message` (audit PR-026).
+    pub reason: Option<String>,
     pub rows: Vec<SpotRow>,
 }
 
@@ -574,6 +698,30 @@ pub struct Report {
     pub findings: Vec<Finding>,
     pub findings_total: BTreeMap<&'static str, usize>,
     pub verdict: Option<Level>,
+    /// What the run has changed durably so far (target schema created, database moved, files
+    /// copied, …), in order. Empty = everything was only read (audit PR-376).
+    pub changed: Vec<String>,
+    /// The changing operation that is running right now; if the run ends while this is set, its
+    /// outcome is unknown until it is checked.
+    pub pending: Option<Pending>,
+    /// The run was interrupted (Ctrl+C)
+    pub interrupted: bool,
+}
+
+/// A changing operation of the switchover (audit PR-376).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending {
+    /// `paperrust manage migrate` on the target
+    Schema,
+    /// `paperrust manage document_importer`
+    Import,
+    /// database move into the empty target (one transaction)
+    DbMove,
+    /// catching up migrations in place (source = target, one transaction); `app.name` is the
+    /// migration recorded last, its row tells whether the transaction was committed
+    CatchUp { app: String, name: String },
+    /// copying the media folder
+    MediaCopy,
 }
 
 impl Report {
@@ -596,6 +744,7 @@ impl Report {
                 label: o.label,
                 source: source.get(o.key).copied(),
                 target: target.and_then(|t| t.get(o.key).copied()),
+                target_read: target.is_some(),
             })
             .collect();
         if target.is_some() {
@@ -616,22 +765,34 @@ impl Report {
         let t: HashMap<i64, &DocRow> = target.iter().map(|d| (d.id, d)).collect();
         let s_ids: HashSet<i64> = source.iter().map(|d| d.id).collect();
         self.docs_compared = source.len();
+        // MD5 in the source, SHA-256 in the target: equal only if the source file itself has that
+        // SHA-256 (audit PR-432); without a readable source file the point stays unconfirmed
+        let src_sha: HashMap<(i64, FileKind), String> = self.source_files.as_ref().map(|f| f.sha256_of_md5.clone()).unwrap_or_default();
+        let sha = |id: i64, kind: FileKind| src_sha.get(&(id, kind)).map(String::as_str);
+        let mut unconfirmed: Vec<i64> = Vec::new();
         for s in source {
             let Some(d) = t.get(&s.id) else {
                 self.finding(Level::Fail, "Dokument", format!("Dokument {} ({}) fehlt im Ziel", s.id, s.title));
                 continue;
             };
             let mut diff = vec![];
-            if !same_checksum(&s.checksum, &d.checksum) {
-                diff.push("Prüfsumme");
+            let mut open = false;
+            match cross_checksum(&s.checksum, &d.checksum, sha(s.id, FileKind::Original)) {
+                Cross::Same => {}
+                Cross::Different => diff.push("Prüfsumme"),
+                Cross::Unconfirmed => open = true,
             }
-            let arch_same = match (s.archive_checksum.as_deref(), d.archive_checksum.as_deref()) {
-                (Some(a), Some(b)) => same_checksum(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            if !arch_same {
-                diff.push("Archiv-Prüfsumme");
+            match (s.archive_checksum.as_deref(), d.archive_checksum.as_deref()) {
+                (Some(a), Some(b)) => match cross_checksum(a, b, sha(s.id, FileKind::Archive)) {
+                    Cross::Same => {}
+                    Cross::Different => diff.push("Archiv-Prüfsumme"),
+                    Cross::Unconfirmed => open = true,
+                },
+                (None, None) => {}
+                _ => diff.push("Archiv-Prüfsumme"),
+            }
+            if open {
+                unconfirmed.push(s.id);
             }
             if s.title != d.title {
                 diff.push("Titel");
@@ -652,6 +813,20 @@ impl Report {
         for d in target.iter().filter(|d| !s_ids.contains(&d.id)) {
             self.finding(Level::Warn, "Dokument", format!("Dokument {} ({}) ist im Ziel, aber nicht in der Quelle", d.id, d.title));
         }
+        if !unconfirmed.is_empty() {
+            let first: Vec<String> = unconfirmed.iter().take(10).map(i64::to_string).collect();
+            self.finding(
+                Level::Warn,
+                "Dokument",
+                format!(
+                    "{} Dokument(e): Gleichheit der Dateien NICHT bestätigt – die Quelle führt MD5-, das Ziel SHA-256-Prüfsummen, \
+                     und die Quelldatei war nicht lesbar, um beide zu vergleichen (Medienordner der Quelle mit --media angeben). \
+                     Betroffen z. B. Dokument {}",
+                    unconfirmed.len(),
+                    first.join(", ")
+                ),
+            );
+        }
     }
 
     /// Findings from the file check. `dry_run`: only source checked → everything at most WARN.
@@ -661,7 +836,12 @@ impl Report {
         let mut add = vec![];
         if let Some(t) = &self.target_files {
             for p in &t.problems {
-                let pre = src_keys.contains_key(&(p.doc, p.kind));
+                // "already like this in the source" only if the target is provably not worse (review
+                // finding 5, audit PR-433): same kind of damage with the same bytes, or no usable
+                // file in the source either. A file that is newly unreadable, newly missing or
+                // carries other bytes than the damaged source file is a loss of the switchover.
+                let src_sha = self.source_files.as_ref().and_then(|s| s.sha256_of_md5.get(&(p.doc, p.kind))).map(String::as_str);
+                let pre = src_keys.get(&(p.doc, p.kind)).is_some_and(|s| p.issue.not_worse_than(s, src_sha));
                 let level = if p.kind == FileKind::Thumbnail || pre { Level::Warn } else { Level::Fail };
                 let mut m = format!("Ziel: {}", p.describe());
                 if pre {
@@ -718,11 +898,16 @@ impl Report {
     }
 
     pub fn finish(&mut self) -> Level {
+        // findings from the full counters, not from the bounded detail list (review finding 6)
+        let counted = [Level::Ok, Level::Info, Level::Warn, Level::Fail]
+            .into_iter()
+            .filter(|l| self.findings_total.get(l.as_str()).is_some_and(|n| *n > 0));
         let worst = self
             .steps
             .iter()
             .map(|s| s.level)
             .chain(self.findings.iter().map(|f| f.level))
+            .chain(counted)
             .chain(self.counts.iter().map(CountRow::level).filter(|_| self.target.is_some()))
             .max()
             .unwrap_or(Level::Ok);
@@ -770,11 +955,14 @@ impl Report {
                 "status": self.spot.status,
                 "api_url": self.spot.api_url,
                 "message": self.spot.message,
+                "reason": self.spot.reason,
                 "documents": self.spot.rows.iter().map(|r| json!({
                     "id": r.id, "title": r.title, "ok": r.problems.is_empty(), "problems": r.problems
                 })).collect::<Vec<_>>(),
             },
             "findings_total": self.findings_total,
+            "interrupted": self.interrupted,
+            "durable_changes": self.changed,
             "findings": self.findings.iter().map(|f| json!({"level": f.level.as_str(), "area": f.area, "message": f.message})).collect::<Vec<_>>(),
         })
     }
@@ -866,12 +1054,18 @@ impl Report {
                 s.push_str(&format!("  … {} weitere Befunde (nur gezählt)\n", total - shown));
             }
         }
+        // "unchanged" is only claimed while nothing was changed durably (audit PR-376)
+        let failed = if self.changed.is_empty() {
+            "Umstieg NICHT in Ordnung – Befunde prüfen, Quelle ist unverändert.".to_string()
+        } else {
+            format!("Umstieg NICHT in Ordnung – Befunde prüfen. Bereits dauerhaft geändert: {}.", self.changed.join("; "))
+        };
         s.push_str(&format!(
             "\nErgebnis: {} – {}\n",
             self.verdict().as_str(),
             match (self.verdict(), self.mode.as_str()) {
                 (Level::Fail, "dry-run") => "Umstieg so NICHT möglich, siehe Befunde.",
-                (Level::Fail, _) => "Umstieg NICHT in Ordnung – Befunde prüfen, Quelle ist unverändert.",
+                (Level::Fail, _) => failed.as_str(),
                 (Level::Warn, _) => "Umstieg möglich/erfolgt, aber Hinweise beachten.",
                 (_, "dry-run") => "Probelauf ohne Befund – der Umstieg kann starten.",
                 _ => "Alles übernommen und geprüft.",
@@ -898,8 +1092,8 @@ impl Report {
         let f = self.target_files.as_ref().or(self.source_files.as_ref());
         if let Some(f) = f {
             let n = |pred: fn(&FileIssue) -> bool| f.problems.iter().filter(|p| pred(&p.issue)).count();
-            let missing = n(|i| matches!(i, FileIssue::Missing | FileIssue::NoFilename));
-            let broken = n(|i| matches!(i, FileIssue::Mismatch { .. } | FileIssue::Unreadable(_)));
+            let missing = n(|i| matches!(i, FileIssue::Missing | FileIssue::NoFilename | FileIssue::PngOnly));
+            let broken = n(|i| matches!(i, FileIssue::Mismatch { .. } | FileIssue::Unreadable(_) | FileIssue::OutsideRoot));
             let place = if self.target_files.is_some() { "im Ziel" } else { "in der Quelle" };
             s.push_str(&format!("  Dateien {place}: {} gefunden und in Ordnung, {missing} fehlen, {broken} beschädigt\n", f.ok));
         }
@@ -1089,6 +1283,7 @@ mod tests {
             kinds,
             vec![
                 (2, FileKind::Original, "checksum-mismatch"),
+                (2, FileKind::Thumbnail, "png-only"),
                 (3, FileKind::Original, "missing"),
                 (3, FileKind::Thumbnail, "missing"),
                 (4, FileKind::Original, "no-filename"),
@@ -1189,6 +1384,7 @@ mod tests {
             status: "done".into(),
             api_url: Some("http://127.0.0.1:1".into()),
             message: None,
+            reason: None,
             rows: vec![
                 SpotRow { id: 1, title: "a".into(), problems: vec![] },
                 SpotRow { id: 2, title: "b".into(), problems: vec!["Titel".into()] },
@@ -1202,21 +1398,192 @@ mod tests {
         let h = r.to_html();
         assert!(h.contains("C:/export &lt;x&gt;") && h.contains("class=\"b fail\""));
         let mut r = base_report();
-        r.spot = Spot { status: "error".into(), message: Some("Verbindung".into()), ..Default::default() };
+        r.spot = Spot {
+            status: "error".into(),
+            message: Some("Verbindung".into()),
+            reason: Some(crate::api::REASON_API_UNREACHABLE.into()),
+            ..Default::default()
+        };
         r.spot_findings();
         assert_eq!(r.finish(), Level::Warn);
+        assert_eq!(r.to_json()["spot_check"]["reason"], "api_unreachable");
         let d = tempfile::tempdir().unwrap();
         assert_eq!(r.write(d.path()).unwrap().len(), 3);
         assert!(d.path().join("umstieg-bericht.html").is_file());
     }
 
+    /// Review finding 5: a source file with a wrong checksum that is completely missing in the
+    /// target got worse – FAIL, not "nothing got worse".
     #[test]
-    fn md5_source_sha256_target_is_no_difference() {
+    fn source_mismatch_but_missing_in_target_is_fail() {
+        let p = |issue| FileProblem { doc: 1, kind: FileKind::Original, path: "p".into(), issue };
+        let mut r = base_report();
+        r.source_files =
+            Some(FileSummary { problems: vec![p(FileIssue::Mismatch { expected: "e".into(), actual: "a".into() })], ..Default::default() });
+        r.target_files = Some(FileSummary { problems: vec![p(FileIssue::Missing)], ..Default::default() });
+        r.file_findings();
+        assert_eq!(r.finish(), Level::Fail);
+        assert!(!r.to_text().contains("nichts verschlechtert"));
+    }
+
+    /// Review finding 6: the verdict comes from all findings, not from the truncated detail list.
+    #[test]
+    fn verdict_counts_findings_beyond_the_detail_limit() {
+        let mut r = base_report();
+        for i in 0..MAX_LIST * 4 {
+            r.finding(Level::Warn, "Datei", format!("w{i}"));
+        }
+        r.finding(Level::Fail, "Dokument", "Dokument 99 fehlt im Ziel");
+        assert_eq!(r.findings.len(), MAX_LIST * 4, "detail list stays bounded");
+        assert_eq!(r.finish(), Level::Fail);
+    }
+
+    /// Review finding 7: a table missing in the target while the source has rows is FAIL.
+    #[test]
+    fn missing_target_table_with_source_rows_is_fail() {
+        let mut src = Counts::new();
+        src.insert("documents", 2);
+        src.insert("notes", 3);
+        let mut tgt = Counts::new();
+        tgt.insert("documents", 2);
+        let mut r = base_report();
+        r.set_counts(&src, Some(&tgt));
+        let notes = r.counts.iter().find(|c| c.key == "notes").unwrap();
+        assert_eq!(notes.level(), Level::Fail);
+        assert_eq!(r.finish(), Level::Fail);
+        assert!(r.to_text().contains("Notizen: Quelle 3, Ziel -"), "{}", r.to_text());
+        // dry run (target not read yet): no verdict from the counts
+        let mut r = base_report();
+        r.set_counts(&src, None);
+        assert_eq!(r.finish(), Level::Ok);
+    }
+
+    /// Audit PR-432: MD5 in the source and SHA-256 in the target are equal only if the source
+    /// file itself has that SHA-256; without the file the point is unconfirmed, never "equal".
+    #[test]
+    fn md5_source_sha256_target_needs_proof() {
         let md5 = "0123456789abcdef0123456789abcdef";
         let sha = "a".repeat(64);
-        assert!(same_checksum(md5, &sha));
+        assert!(!same_checksum(md5, &sha), "length alone proves nothing");
         assert!(same_checksum(md5, &md5.to_uppercase()));
-        assert!(!same_checksum(&sha, md5), "Ziel MD5, Quelle SHA-256 wäre ein Rückschritt");
-        assert!(!same_checksum(&sha, &"b".repeat(64)));
+        assert_eq!(cross_checksum(md5, &sha, None), Cross::Unconfirmed);
+        assert_eq!(cross_checksum(md5, &sha, Some(&sha.to_uppercase())), Cross::Same);
+        assert_eq!(cross_checksum(md5, &sha, Some(&"b".repeat(64))), Cross::Different);
+        assert_eq!(cross_checksum(&sha, md5, Some(&sha)), Cross::Different, "Ziel MD5, Quelle SHA-256 wäre ein Rückschritt");
+        assert_eq!(cross_checksum(&sha, &"b".repeat(64), None), Cross::Different);
+    }
+
+    /// Audit PR-432, end to end over files: source media with MD5 checksums, target with SHA-256.
+    #[test]
+    fn md5_to_sha256_switch_compares_the_files() {
+        let md5_of = |b: &[u8]| crate::value::hex(&md5::Md5::digest(b));
+        let src_media = media_with(&[("originals/a.pdf", b"AAAA"), ("originals/b.pdf", b"BBBB"), ("archive/a.pdf", b"arch")]);
+        let mut a = doc(1, "a.pdf", b"");
+        a.checksum = md5_of(b"AAAA");
+        a.archive_filename = Some("a.pdf".into());
+        a.archive_checksum = Some(md5_of(b"arch"));
+        let mut b = doc(2, "b.pdf", b"");
+        b.checksum = md5_of(b"BBBB");
+        let source = vec![a.clone(), b.clone()];
+        // target: document 1 identical, document 2 describes other bytes (and its own file matches)
+        let mut ta = a.clone();
+        ta.checksum = sha256_hex(b"AAAA");
+        ta.archive_checksum = Some(sha256_hex(b"arch"));
+        let mut tb = b.clone();
+        tb.checksum = sha256_hex(b"other");
+        let target = vec![ta.clone(), tb];
+
+        let mut r = base_report();
+        r.source_files = Some(check_files(&Files::Media(src_media.path()), &source, 2));
+        assert_eq!(r.source_files.as_ref().unwrap().md5, 3);
+        r.compare_docs(&source, &target);
+        assert_eq!(r.findings.len(), 1, "{:?}", r.findings);
+        assert!(r.findings[0].message.contains("Dokument 2") && r.findings[0].message.contains("Prüfsumme"));
+        assert_eq!(r.finish(), Level::Fail);
+
+        // without the source files nothing is confirmed: WARN, not OK
+        let mut r = base_report();
+        r.compare_docs(std::slice::from_ref(&a), std::slice::from_ref(&ta));
+        assert_eq!(r.finish(), Level::Warn);
+        assert!(r.findings[0].message.contains("NICHT bestätigt"), "{:?}", r.findings);
+    }
+
+    /// Audit PR-433: a target file that became unreadable or carries other bytes than the damaged
+    /// source file is a loss (FAIL), not "already like this in the source".
+    #[test]
+    fn new_target_damage_is_not_preexisting() {
+        let p = |issue| FileProblem { doc: 1, kind: FileKind::Original, path: "p".into(), issue };
+        let mism = |actual: &str| FileIssue::Mismatch { expected: "e".into(), actual: actual.into() };
+        let verdict = |src: FileIssue, tgt: FileIssue| {
+            let mut r = base_report();
+            r.source_files = Some(FileSummary { problems: vec![p(src)], ..Default::default() });
+            r.target_files = Some(FileSummary { problems: vec![p(tgt)], ..Default::default() });
+            r.file_findings();
+            r.finish()
+        };
+        assert_eq!(verdict(mism("a"), FileIssue::Unreadable("io".into())), Level::Fail, "newly unreadable");
+        assert_eq!(verdict(mism("a"), mism("b")), Level::Fail, "other bytes than the damaged source file");
+        assert_eq!(verdict(mism("a"), mism("A")), Level::Warn, "same damaged bytes");
+        assert_eq!(verdict(FileIssue::Unreadable("x".into()), FileIssue::Unreadable("y".into())), Level::Warn);
+        assert_eq!(verdict(FileIssue::Missing, mism("b")), Level::Warn, "source had no file at all");
+        assert_eq!(verdict(FileIssue::Unreadable("x".into()), FileIssue::Missing), Level::Fail);
+        assert_eq!(verdict(mism("a"), FileIssue::OutsideRoot), Level::Fail);
+        // MD5 in the source, SHA-256 in the target: the SHA-256 of the source file decides
+        let mut r = base_report();
+        let mut src = FileSummary { problems: vec![p(mism("md5md5"))], ..Default::default() };
+        src.sha256_of_md5.insert((1, FileKind::Original), "abc".into());
+        r.source_files = Some(src);
+        r.target_files = Some(FileSummary { problems: vec![p(mism("ABC"))], ..Default::default() });
+        r.file_findings();
+        assert_eq!(r.finish(), Level::Warn);
+    }
+
+    /// Audit PR-023: database paths that leave the media folder are reported and never hashed.
+    #[test]
+    fn media_paths_outside_the_root_are_not_read() {
+        let m = media_with(&[("originals/a.pdf", b"AAAA"), ("thumbnails/0000001.webp", b"w"), ("thumbnails/0000002.webp", b"w")]);
+        std::fs::write(m.path().join("secret.txt"), b"secret").unwrap();
+        let a = doc(1, "a.pdf", b"AAAA");
+        // would match if it were read: the checksum of the foreign file is "confirmed" by the old code
+        let mut b = doc(2, "../../secret.txt", b"secret");
+        b.archive_filename = Some(m.path().join("secret.txt").to_string_lossy().into_owned());
+        b.archive_checksum = Some(sha256_hex(b"secret"));
+        let s = check_files(&Files::Media(m.path()), &[a, b], 2);
+        let kinds: Vec<(i64, FileKind, &str)> = s.problems.iter().map(|p| (p.doc, p.kind, p.issue.code())).collect();
+        assert_eq!(kinds, vec![(2, FileKind::Archive, "outside-root"), (2, FileKind::Original, "outside-root")]);
+        assert_eq!(s.ok, 3, "document 1 and both thumbnails");
+        assert!(s.problems[0].describe().contains("nicht gelesen"));
+    }
+
+    /// Audit PR-435: a thumbnail that exists only as PNG is not confirmed – the server opens
+    /// `{id:07}.webp` (pl-files `thumbnail_path`) and nothing else.
+    #[test]
+    fn png_only_thumbnail_is_reported_with_recovery_step() {
+        let m = media_with(&[("originals/a.pdf", b"AAAA"), ("thumbnails/0000007.png", b"p")]);
+        let s = check_files(&Files::Media(m.path()), &[doc(7, "a.pdf", b"AAAA")], 1);
+        assert_eq!(s.problems.len(), 1);
+        assert_eq!((s.problems[0].kind, s.problems[0].issue.code()), (FileKind::Thumbnail, "png-only"));
+        assert!(s.problems[0].describe().contains("document_thumbnails"));
+        // the name the server serves does not exist
+        assert!(!m.path().join("documents").join("thumbnails").join(format!("{:07}.webp", 7)).exists());
+        let mut r = base_report();
+        r.target_files = Some(s);
+        r.file_findings();
+        assert_eq!(r.finish(), Level::Warn);
+        assert!(r.to_text().contains("1 fehlen"), "{}", r.to_text());
+    }
+
+    /// Audit PR-376: "source unchanged" is only claimed while nothing was changed durably.
+    #[test]
+    fn failed_result_names_durable_changes() {
+        let mut r = base_report();
+        r.mode = "switch".into();
+        r.step(Level::Fail, "Import", "kaputt");
+        r.finish();
+        assert!(r.to_text().contains("Quelle ist unverändert"));
+        r.changed.push("Ziel-Datenbank: Schema angelegt".into());
+        let t = r.to_text();
+        assert!(!t.contains("Quelle ist unverändert") && t.contains("Bereits dauerhaft geändert: Ziel-Datenbank: Schema angelegt"), "{t}");
+        assert_eq!(r.to_json()["durable_changes"][0], "Ziel-Datenbank: Schema angelegt");
     }
 }

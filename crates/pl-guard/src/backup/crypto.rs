@@ -9,6 +9,11 @@
 //!   (`keys/repo.key.age`, age-scrypt). For restoring, the passphrase is needed (or the
 //!   key file shown at setup).
 
+// age 0.13 marks X25519 (classic, not post-quantum) as deprecated in favour of `age::pq`. Existing
+// backup targets hold X25519 keys, so they stay (feature `legacy`); moving new targets to PQ keys
+// is a separate change (key format, restore of old targets).
+#![allow(deprecated)]
+
 use std::io::{Read, Write};
 use std::path::Path;
 

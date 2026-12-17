@@ -203,7 +203,7 @@ async fn audit<B: Backend>(
     id: Option<i64>,
     after: Value,
     reason: Option<String>,
-) {
+) -> bool {
     let entry = AuditEntry {
         actor_id: actor.user_id(),
         channel: "mcp",
@@ -219,9 +219,7 @@ async fn audit<B: Backend>(
         after: Some(after),
         confidence: None,
     };
-    if let Err(e) = svc.backend.audit(&entry).await {
-        tracing::warn!(target: "pl_ai::audit", error = %e, "audit write failed");
-    }
+    super::tools::record_audit(svc, &entry).await
 }
 
 fn need_view_documents(actor: &Actor) -> Option<ToolResult> {
@@ -330,9 +328,8 @@ async fn resolve_name<B: Backend>(
         after: Some(entry_json(&created)),
         confidence: None,
     };
-    if let Err(e) = svc.backend.audit(&entry).await {
-        tracing::warn!(target: "pl_ai::audit", error = %e, "audit write failed");
-    }
+    // a missing record is logged as an error there; the object exists and is used
+    let _ = super::tools::record_audit(svc, &entry).await;
     Ok(Resolved { id: created.id, name: created.name, how: "created", score: None })
 }
 
@@ -390,10 +387,29 @@ pub async fn add_document<B: Backend>(svc: &McpService<B>, actor: &Actor, params
             "fetching URLs is disabled on this server (PAPERRUST_AI_MCP_ALLOW_URL_FETCH); send the file as file_base64 instead",
         );
     }
+    // PR-318: a URL fetch leaves the server before the primary API sees the token again, so the
+    // credential is checked now instead of trusting the login cache (revoked token, deactivated user).
+    let fresh;
+    let actor = if a.url.is_some() {
+        fresh = match svc.reverify(actor).await {
+            Ok(f) => f,
+            Err(m) => return tool_error(m),
+        };
+        if !fresh.has_perm("documents.add_document") {
+            return tool_error("permission denied: you may not add documents");
+        }
+        &fresh
+    } else {
+        actor
+    };
     if let Err(wait) = svc.ingests.try_take(&actor.rate_key, 1) {
         return tool_error(format!("ingest limit reached for this token; retry in {wait} s"));
     }
-    let max = svc.settings.max_upload_bytes;
+    // PR-328: content inside the request (file_base64, text) can never be larger than what fits
+    // into the request body the server accepts; the error names that real limit. A URL is fetched
+    // by the server itself, so the configured maximum applies there in full.
+    let fetch_max = svc.settings.max_upload_bytes;
+    let max = svc.settings.max_inline_upload_bytes.map_or(fetch_max, |m| m.min(fetch_max));
     // 1. Content
     let (bytes, given_name, source) = if let Some(b) = &a.file_base64 {
         match ingest::decode_base64(b, max) {
@@ -416,7 +432,7 @@ pub async fn add_document<B: Backend>(svc: &McpService<B>, actor: &Actor, params
         (t.as_bytes().to_vec(), format!("{base}.{}", if md { "md" } else { "txt" }), "text".to_string())
     } else {
         let url = a.url.clone().unwrap_or_default();
-        match ingest::fetch_url(&url, max, svc.settings.url_fetch_allow_internal_for_tests).await {
+        match ingest::fetch_url(&url, fetch_max, svc.settings.url_fetch_allow_internal_for_tests).await {
             Ok(f) => (f.bytes, f.filename, format!("url:{}", f.final_url)),
             Err(m) => return tool_error(format!("URL rejected: {m}")),
         }
@@ -512,16 +528,19 @@ pub async fn add_document<B: Backend>(svc: &McpService<B>, actor: &Actor, params
         "task_id": task_id, "filename": filename, "mime_type": mime, "size": size, "sha256": sha, "source": source,
         "title": req.title, "created": req.created, "resolved": Value::Object(resolved.clone()),
     });
-    audit(svc, actor, "add_document", "document", None, after, None).await;
-    ok(json!({
-        "task_id": task_id,
-        "status": "queued",
-        "filename": filename,
-        "mime_type": mime,
-        "size": size,
-        "resolved": Value::Object(resolved),
-        "next": "Poll get_task_status with task_id; workflows, OCR and automatic matching run as for any upload.",
-    }))
+    let recorded = audit(svc, actor, "add_document", "document", None, after, None).await;
+    ok(super::tools::with_audit_flag(
+        json!({
+            "task_id": task_id,
+            "status": "queued",
+            "filename": filename,
+            "mime_type": mime,
+            "size": size,
+            "resolved": Value::Object(resolved),
+            "next": "Poll get_task_status with task_id; workflows, OCR and automatic matching run as for any upload.",
+        }),
+        recorded,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -802,7 +821,11 @@ pub async fn add_note<B: Backend>(svc: &McpService<B>, actor: &Actor, params: &V
         Err(e) => return backend_error(e),
     };
     let created = notes.iter().filter(|n| n.note == note).max_by_key(|n| n.id).map(|n| n.id);
-    audit(svc, actor, "add_note", "document", Some(a.document_id), json!({"note_id": created, "note": knowledge::short(note, 500)}), None)
-        .await;
-    ok(json!({"document_id": a.document_id, "added": true, "note_id": created, "notes_count": notes.len()}))
+    let recorded =
+        audit(svc, actor, "add_note", "document", Some(a.document_id), json!({"note_id": created, "note": knowledge::short(note, 500)}), None)
+            .await;
+    ok(super::tools::with_audit_flag(
+        json!({"document_id": a.document_id, "added": true, "note_id": created, "notes_count": notes.len()}),
+        recorded,
+    ))
 }

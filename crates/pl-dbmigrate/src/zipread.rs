@@ -120,29 +120,40 @@ impl ZipIndex {
             // ZIP64 extra field (0x0001): only the values that are 0xFFFFFFFF in the fixed part
             let mut x = i + 46 + nlen;
             let xend = x + xlen;
+            // Audit PR-024: a field must end inside the extra area of this entry (never read into
+            // the next entry or past the directory) and a ZIP64 field must hold every value the
+            // fixed part announces; anything else is a damaged archive, not a panic.
             while x + 4 <= xend {
                 let id = u16le(&cd, x);
                 let sz = u16le(&cd, x + 2) as usize;
-                let mut p = x + 4;
+                let fend = x + 4 + sz;
+                if fend > xend {
+                    bail!("{}: Extrafeld im Zentralverzeichnis beschädigt (reicht über sein Ende hinaus)", path.display());
+                }
                 if id == 1 {
-                    let take = |p: &mut usize| -> Option<u64> {
-                        (*p + 8 <= x + 4 + sz).then(|| {
-                            let v = u64le(&cd, *p);
-                            *p += 8;
-                            v
-                        })
+                    let mut p = x + 4;
+                    let mut take = || -> Result<u64> {
+                        if p + 8 > fend {
+                            bail!("{}: ZIP64-Extrafeld im Zentralverzeichnis zu kurz", path.display());
+                        }
+                        let v = u64le(&cd, p);
+                        p += 8;
+                        Ok(v)
                     };
                     if size == 0xFFFF_FFFF {
-                        size = take(&mut p).unwrap_or(size);
+                        size = take()?;
                     }
                     if compressed == 0xFFFF_FFFF {
-                        compressed = take(&mut p).unwrap_or(compressed);
+                        compressed = take()?;
                     }
                     if header_offset == 0xFFFF_FFFF {
-                        header_offset = take(&mut p).unwrap_or(header_offset);
+                        header_offset = take()?;
                     }
                 }
-                x += 4 + sz;
+                x = fend;
+            }
+            if x != xend {
+                bail!("{}: Extrafeld im Zentralverzeichnis abgeschnitten", path.display());
             }
             entries.push(Entry { name, method, compressed, size, header_offset });
             i = end;
@@ -195,6 +206,12 @@ pub mod testzip {
     use std::io::Write;
 
     pub fn build(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        build_ex(files, &[], None)
+    }
+
+    /// Like [`build`], with an extra field and an overridden size value in every central
+    /// directory entry (damaged/ZIP64 archives).
+    pub fn build_ex(files: &[(&str, &[u8], bool)], cd_extra: &[u8], cd_size: Option<u32>) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
         for (name, data, deflate) in files {
@@ -228,11 +245,13 @@ pub mod testzip {
             cd.extend_from_slice(&[0, 0, 0, 0]);
             cd.extend_from_slice(&crc.to_le_bytes());
             cd.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&cd_size.unwrap_or(data.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&[0; 12]);
+            cd.extend_from_slice(&(cd_extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&[0; 10]);
             cd.extend_from_slice(&off.to_le_bytes());
             cd.extend_from_slice(name.as_bytes());
+            cd.extend_from_slice(cd_extra);
         }
         let cd_off = out.len() as u32;
         out.extend_from_slice(&cd);
@@ -282,5 +301,34 @@ mod tests {
         std::fs::write(&not, b"hello world, not a zip at all....").unwrap();
         assert!(!looks_like_zip(&not));
         assert!(ZipIndex::open(&not).is_err());
+    }
+
+    /// Audit PR-024: shortened or overlong extra fields give an error, no panic and no value read
+    /// from the following entry.
+    #[test]
+    fn damaged_zip64_extra_field_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.zip");
+        let files: &[(&str, &[u8], bool)] = &[("manifest.json", b"[]", false), ("b.txt", b"hello", false)];
+        let open = |extra: &[u8], size: Option<u32>| {
+            std::fs::write(&p, testzip::build_ex(files, extra, size)).unwrap();
+            ZipIndex::open(&p)
+        };
+        // valid ZIP64 field: the 64-bit size replaces the 0xFFFFFFFF marker
+        let mut ok = vec![1, 0, 8, 0];
+        ok.extend_from_slice(&2u64.to_le_bytes());
+        let z = open(&ok, Some(0xFFFF_FFFF)).unwrap();
+        assert_eq!(z.get("manifest.json").unwrap().size, 2);
+        // declared 8 bytes, only 4 present: the field would reach into the next entry / past the end
+        let e = open(&[1, 0, 8, 0, 9, 9, 9, 9], Some(0xFFFF_FFFF)).unwrap_err().to_string();
+        assert!(e.contains("Extrafeld"), "{e}");
+        // ZIP64 field too short for the announced value
+        let e = open(&[1, 0, 4, 0, 9, 9, 9, 9], Some(0xFFFF_FFFF)).unwrap_err().to_string();
+        assert!(e.contains("zu kurz"), "{e}");
+        // overlong declaration in a foreign field and a cut-off field header
+        assert!(open(&[0x55, 0x55, 0xFF, 0xFF], None).is_err());
+        assert!(open(&[1, 0, 0], None).is_err());
+        // unknown, well-formed fields are skipped
+        assert!(open(&[0x55, 0x55, 2, 0, 7, 7], None).is_ok());
     }
 }

@@ -23,8 +23,8 @@ use crate::perms::{OperationNeeds, has_document_permissions};
 use crate::selection;
 use crate::user::CurrentUser;
 
-/// Logged-in user (`IsAuthenticated`) from pl-authz; second field = the middleware sets the
-/// auditlog actor ([`crate::user::middleware_sets_actor`]).
+/// Logged-in user (`IsAuthenticated`) from pl-authz; second field = the user is recorded as
+/// auditlog actor ([`crate::user::records_audit_actor`]: always since audit PR-374).
 pub struct Authed(pub CurrentUser, pub bool);
 
 impl<S: Send + Sync> FromRequestParts<S> for Authed {
@@ -33,8 +33,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Authed {
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         match pl_authz::AuthUser::from_request_parts(parts, state).await {
             Ok(u) => {
-                // auditlog actor like AuditlogMiddleware (session/AutoLogin/RemoteUser)
-                let actor = crate::user::middleware_sets_actor(u.context().method);
+                // auditlog actor: the authenticated user, whatever the method (audit PR-374;
+                // upstream AuditlogMiddleware: only session/AutoLogin/RemoteUser)
+                let actor = crate::user::records_audit_actor(u.context().method);
                 Ok(Authed(u.user().clone(), actor))
             }
             Err(e) => Err(e.into_response()),
@@ -129,10 +130,11 @@ pub(crate) async fn run_method(
     params: &Params,
     kwargs_ok: bool,
     with_audit: bool,
+    needs: OperationNeeds,
 ) -> Result<(), String> {
     let mut attempt = 1;
     loop {
-        match run_method_once(state, user, session, meta, ids, method, params, kwargs_ok, with_audit).await {
+        match run_method_once(state, user, session, meta, ids, method, params, kwargs_ok, with_audit, needs).await {
             Ok(()) => return Ok(()),
             Err(e) if e.retryable && attempt < pl_consumer::db::MAX_ATTEMPTS => {
                 tracing::warn!(target: "paperless.bulk_edit", attempt, method = method.name(), "bulk edit retried after: {}", e.message);
@@ -155,10 +157,47 @@ async fn run_method_once(
     params: &Params,
     kwargs_ok: bool,
     with_audit: bool,
+    needs: OperationNeeds,
 ) -> Result<(), Attempt> {
+    let media_lock = state.live_config().media_lock.clone();
+    // `txscope::run` wraps begin … commit: files renamed by the method are moved back if the
+    // transaction does not commit (audit PR-215).
+    let prepared =
+        crate::txscope::run(&media_lock, run_method_tx(state, user, session, meta, ids, method, params, kwargs_ok, with_audit, needs))
+            .await?;
+    for p in prepared {
+        // after the commit: do not retry an enqueue error (the change is saved)
+        p.publish(state).await.map_err(|e| Attempt { message: e.to_string(), retryable: false })?;
+    }
+    Ok(())
+}
+
+/// One attempt, `begin … commit` (see [`run_method`]). Returns the tasks still to publish after
+/// the commit (only with a dispatcher other than the PaperRust queue).
+#[allow(clippy::too_many_arguments)]
+async fn run_method_tx(
+    state: &AppState,
+    user: &CurrentUser,
+    session: bool,
+    meta: &RequestMeta,
+    ids: &[i64],
+    method: Method,
+    params: &Params,
+    kwargs_ok: bool,
+    with_audit: bool,
+    needs: OperationNeeds,
+) -> Result<Vec<pl_core::tasks::PreparedTask>, Attempt> {
     let mut tx = state.inner.db.begin().await?;
     if kwargs_ok {
         bulk_edit::lock_documents(&mut tx, ids, params).await?;
+        // Audit PR-214: the permission check of the handler/task ran on another connection before
+        // this transaction. Repeat it here with the current state – user (active, groups, model
+        // permissions), owners and grants as stored now, read in this transaction after the rows
+        // are locked. A grant or ownership revoked while the request waited (also across a
+        // deadlock retry) stops the change; a later revocation waits for this commit.
+        if !crate::perms::has_document_permissions_now(&mut tx, user.id, ids, needs).await? {
+            return Err(Attempt { message: PERMISSION_LOST.into(), retryable: false });
+        }
     }
     let snap = if with_audit && state.config().audit_log_enabled { method.snapshot() } else { None };
     let old = match snap {
@@ -179,7 +218,9 @@ async fn run_method_once(
         ),
         media: crate::files::MediaCfg::from_config(&state.live_config()),
     };
-    let tasks: Vec<Task> = bulk_edit::execute(&mut tx, ids, params, &ex).await?;
+    let mut tasks: Vec<Task> = bulk_edit::execute(&mut tx, ids, params, &ex).await?;
+    // Audit PR-267: a queued manual workflow run carries the user who asked for it.
+    bulk_edit::name_actor(&mut tasks, user.id);
     if let (Some(s), Some(old)) = (snap, old) {
         let new = audit::snapshot(&mut tx, ids, s).await?;
         audit::log_bulk_edit(&mut tx, user, meta, ids, s.field_name(), &old, &new, method.name()).await?;
@@ -198,16 +239,53 @@ async fn run_method_once(
         }
         let p = pl_core::tasks::prepare_task(state, t.request())?;
         if p.records_in_caller() {
+            // Dispatcher without a PaperlessTask of its own (not the PaperRust queue): row in
+            // this transaction, publish after the commit as upstream (`on_commit`).
             enqueue::record(&mut tx, t).await?;
+            prepared.push(p);
+            continue;
         }
-        prepared.push(p);
+        // Audit PR-218: PaperRust queue → enqueue the follow-up task in THIS transaction
+        // (`PgQueue::enqueue_in`, the queue's own API for exactly this). The change and its
+        // follow-up work commit together; a crash or queue error between "commit" and "publish"
+        // can no longer leave changed metadata without index/file follow-up, and a retried
+        // attempt enqueues nothing twice (the failed attempt is rolled back as a whole).
+        let req = t.request();
+        let opts = enqueue_options(&req);
+        pl_queue::PgQueue::new(state.db().clone(), 1)
+            .enqueue_in(&mut tx, &req.name, req.kwargs, opts)
+            .await
+            .map_err(|e| Attempt { message: format!("enqueue {}: {e}", t.name), retryable: false })?;
     }
     tx.commit().await?;
-    for p in prepared {
-        // after the commit: do not retry an enqueue error (the change is saved)
-        p.publish(state).await.map_err(|e| Attempt { message: e.to_string(), retryable: false })?;
+    Ok(prepared)
+}
+
+/// Log text of a bulk change refused by the re-check inside the transaction (audit PR-214).
+pub(crate) const PERMISSION_LOST: &str = "Insufficient permissions (changed while the request was waiting)";
+
+/// `TaskRequest` → options of the PaperRust queue, the same mapping as the dispatcher that
+/// pl-server attaches (`pl_server::worker::enqueue_options`).
+pub(crate) fn enqueue_options(req: &pl_core::tasks::TaskRequest) -> pl_queue::EnqueueOptions {
+    let mut headers = req.headers.clone();
+    let trigger_source = match headers.remove("trigger_source") {
+        Some(Value::String(s)) => Some(s),
+        Some(other) => {
+            headers.insert("trigger_source".into(), other);
+            None
+        }
+        None => None,
+    };
+    pl_queue::EnqueueOptions {
+        args: req.args.clone(),
+        task_id: req.task_id,
+        trigger_source,
+        headers,
+        countdown: req.countdown,
+        expires: req.expires,
+        time_limit: req.time_limit.0,
+        ..Default::default()
     }
-    Ok(())
 }
 
 /// bulk_edit methods that [`crate::hooks::PdfOps`] provides ([`crate::pdf_edit::NativePdfOps`]).
@@ -326,7 +404,7 @@ async fn bulk_edit_inner(
                 if PDF_METHODS.contains(&name)
                     && let Some(ops) = crate::hooks::pdf_ops()
                 {
-                    let meta = RequestMeta::from_request(headers, peer);
+                    let meta = RequestMeta::for_state(state, headers, peer);
                     if let Some(r) = ops.bulk_edit(state, user, name, &data, &meta).await {
                         return Ok(r);
                     }
@@ -374,7 +452,7 @@ async fn bulk_edit_inner(
     }
     drop(conn);
 
-    let meta = RequestMeta::from_request(headers, peer);
+    let meta = RequestMeta::for_state(state, headers, peer);
     // PaperRust (upstream dev 60a35edee, own implementation): large metadata changes in the
     // background, small ones still immediately (crate::bulk_task).
     let min_docs = crate::bulk_task::async_min_docs(pl_core::config::var);
@@ -388,8 +466,10 @@ async fn bulk_edit_inner(
             }
         };
     }
-    match run_method(state, user, session, &meta, &ids, method, &params, kwargs_ok, true).await {
+    match run_method(state, user, session, &meta, &ids, method, &params, kwargs_ok, true, method.needs()).await {
         Ok(()) => Ok(ok_result()),
+        // audit PR-214: permission lost between the first check and the locked transaction
+        Err(e) if e == PERMISSION_LOST => Err(ApiError::ForbiddenText("Insufficient permissions")),
         // tests/chaos C1: database gone → 503 "unreachable" instead of 400 "check logs" (nothing changed,
         // the transaction is rolled back; the user can retry right away)
         Err(e) if pl_consumer::consumer::is_db_unavailable_text(&e) => {
@@ -459,10 +539,11 @@ async fn reprocess_inner(
         return Err(ApiError::ForbiddenText("Insufficient permissions"));
     }
     drop(conn);
-    let meta = RequestMeta::from_request(headers, peer);
+    let meta = RequestMeta::for_state(state, headers, peer);
     let params = Params::Reprocess { remote_ocr, ai_ocr };
-    match run_method(state, user, session, &meta, &ids, Method::Reprocess, &params, true, false).await {
+    match run_method(state, user, session, &meta, &ids, Method::Reprocess, &params, true, false, OperationNeeds::default()).await {
         Ok(()) => Ok(ok_result()),
+        Err(e) if e == PERMISSION_LOST => Err(ApiError::ForbiddenText("Insufficient permissions")),
         Err(e) => {
             tracing::warn!("An error occurred performing document reprocess: {e}");
             Err(ApiError::BadRequestText("Error performing document reprocess, check logs for more detail.".into()))

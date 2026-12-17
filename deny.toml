@@ -15,16 +15,9 @@ yanked = "deny"
 # Each ignored advisory needs an issue/justification comment.
 # Bewertung: results/release/security/BERICHT.md Abschnitt "Abhängigkeiten" (2026-11-18).
 ignore = [
-    # rsa 0.9 (Marvin, Zeitseitenkanal bei RSA-*Entschlüsselung*): nur über sqlx-mysql
-    # (pl-dbmigrate, Umstieg von MariaDB/MySQL); der Client *verschlüsselt* dort nur das Passwort
-    # mit dem öffentlichen Schlüssel des Servers, kein privater Schlüssel im Prozess -> nicht
-    # erreichbar. Behebung erst mit sqlx 0.9 (rsa 0.10), CORE-REQUEST.
-    { id = "RUSTSEC-2023-0071", reason = "nur RSA-Verschlüsselung mit öffentlichem Schlüssel (sqlx-mysql), kein privater Schlüssel" },
-    # libsqlite3-sys 0.30 (SQLite < 3.54, -wal mit anderer Seitengröße liefert alten Speicher):
-    # nur lokaler Angriff mit präparierter DB+WAL; PaperRust öffnet nur eigene SQLite-Dateien
-    # (KI-Index, Sync-Cache) und beim Umstieg die vom Admin genannte paperless-ngx-DB.
-    # Behebung braucht sqlx 0.9 + rusqlite >= 0.41 (gleiche libsqlite3-sys), CORE-REQUEST.
-    { id = "RUSTSEC-2026-0459", reason = "nur lokale, vom Admin bereitgestellte SQLite-Dateien; Update braucht sqlx 0.9" },
+    # Fixed 2026-12-17 by the move to sqlx 0.9 (vendor/sea-query-binder): rsa 0.10 (RUSTSEC-2023-0071),
+    # libsqlite3-sys 0.40 / SQLite 3.54 (RUSTSEC-2026-0459); tantivy 0.27 brings lru 0.18
+    # (RUSTSEC-2026-0253), age 0.13 brings curve25519-dalek 5 (RUSTSEC-2026-0620).
     # zip 3.0.0 nur über WordCraft (pl-pdftools Kindprozess paperrust-pdftool, Office -> PDF):
     # liest DOCX/XLSX per ZipArchive::by_name, nutzt weder extract() noch ZipStreamReader noch
     # AES-Einträge -> keine der Meldungen erreichbar; läuft zudem im begrenzten Kindprozess.
@@ -37,12 +30,6 @@ ignore = [
     # Nicht mehr gepflegt (keine Sicherheitslücke): Ablösung geplant, kein Release-Blocker.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, keine Lücke; Ablösung (jiff) eigenes Vorhaben" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, keine Lücke" },
-    { id = "RUSTSEC-2026-0374", reason = "basic-toml unmaintained (nur Build/Konfiguration), keine Lücke" },
-    { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 unmaintained, nur zur Übersetzungszeit" },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained (Schriften im PDF-Kindprozess), keine Lücke" },
-    # lru 0.16 (tantivy): Use-after-free nur, wenn eine Panik *innerhalb* von LruCache::pop auftritt
-    # (Drop eines Werts panikt); tantivy speichert dort keine Werte mit panikendem Drop.
-    { id = "RUSTSEC-2026-0253", reason = "nur bei panikendem Drop in LruCache::pop; tantivy-Werte paniken nicht" },
 ]
 
 [licenses]

@@ -30,8 +30,8 @@ async fn admin() -> PgPool {
 
 async fn fresh_db() -> PgPool {
     let a = admin().await;
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&a).await.expect("drop");
-    sqlx::query(&format!("CREATE DATABASE {DB} TEMPLATE template0")).execute(&a).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&a).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {DB} TEMPLATE template0"))).execute(&a).await.expect("create");
     let url = format!("postgres://paperless:paperless@127.0.0.1:54329/{DB}");
     // load the schema on a separate connection (the dump sets search_path to '').
     let schema: String =
@@ -39,7 +39,7 @@ async fn fresh_db() -> PgPool {
     {
         use sqlx::Connection as _;
         let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
-        sqlx::raw_sql(&schema).execute(&mut c).await.expect("schema");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*schema)).execute(&mut c).await.expect("schema");
         c.close().await.expect("close");
     }
     sqlx::postgres::PgPoolOptions::new().max_connections(4).connect(&url).await.expect("db")
@@ -47,7 +47,7 @@ async fn fresh_db() -> PgPool {
 
 async fn drop_db() {
     let a = admin().await;
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&a).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&a).await;
 }
 
 fn app(db: &PgPool, extra: &[(&str, &str)]) -> axum::Router {

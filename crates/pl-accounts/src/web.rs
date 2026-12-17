@@ -41,8 +41,38 @@ internal_from!(sqlx::Error, tokio::task::JoinError, crate::session::SessionError
 
 pub type R<T> = Result<T, Internal>;
 
-/// Django's `server_error` page (DEBUG=False, no 500.html).
+/// Text of an [`Internal`] that means "server busy" (DoS audit 2026-12: no password-hashing
+/// slot free in time). [`server_error`] answers it with a 503 page and `Retry-After` instead of
+/// the 500 page, so a correct password is never reported as wrong.
+pub const BUSY: &str = "\u{1}server busy";
+
+impl From<pl_authz::hashers::HashError> for Internal {
+    fn from(e: pl_authz::hashers::HashError) -> Self {
+        match e {
+            pl_authz::hashers::HashError::Busy => Internal(BUSY.to_string()),
+            pl_authz::hashers::HashError::Failed(m) => Internal(m),
+        }
+    }
+}
+
+/// 503 page for [`BUSY`].
+fn busy_page() -> Response {
+    let mut r = Response::new(Body::from(format!(
+        "\n<!doctype html>\n<html lang=\"en\">\n<head>\n  <title>Service Unavailable (503)</title>\n</head>\n<body>\n  <h1>Service Unavailable (503)</h1><p>{}</p>\n</body>\n</html>\n",
+        pl_core::overload::BUSY_DETAIL
+    )));
+    *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    r.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    r.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static(pl_core::overload::BUSY_RETRY_AFTER));
+    r
+}
+
+/// Django's `server_error` page (DEBUG=False, no 500.html); [`BUSY`] → 503 page.
 pub fn server_error(e: &Internal) -> Response {
+    if e.0 == BUSY {
+        tracing::warn!(target: "pl_accounts", "password hashing busy; answered 503");
+        return busy_page();
+    }
     tracing::error!(target: "pl_accounts", "internal error: {}", e.0);
     let mut r = Response::new(Body::from(
         "\n<!doctype html>\n<html lang=\"en\">\n<head>\n  <title>Server Error (500)</title>\n</head>\n<body>\n  <h1>Server Error (500)</h1><p></p>\n</body>\n</html>\n",
@@ -294,19 +324,27 @@ impl Ctx {
             h.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=0, no-cache, no-store, must-revalidate, private"));
         }
         let mut cookies: Vec<String> = Vec::new();
+        // `PAPERRUST_COOKIE_SECURE`: every cookie of the account pages is HTTPS-only (PR-363)
+        let secure = self.s.cookie_secure_attr();
         if let Some(c) = self.messages.finish(&self.s.secret_key, Utc::now().timestamp()) {
-            cookies.push(c);
+            cookies.push(format!("{c}{secure}"));
         }
         if self.csrf_needs_update
             && let Some(secret) = &self.csrf_secret
         {
             let exp = http_date(Utc::now() + chrono::Duration::seconds(CSRF_COOKIE_AGE));
-            cookies.push(format!("{}={secret}; expires={exp}; Max-Age={CSRF_COOKIE_AGE}; Path=/; SameSite=Lax", self.s.csrf_cookie_name));
+            cookies.push(format!("{}={secret}; expires={exp}; Max-Age={CSRF_COOKIE_AGE}; Path=/; SameSite=Lax{secure}", self.s.csrf_cookie_name));
             pl_server_vary(h);
         }
         match self.session.finish(self.st.db(), &self.cache, &self.s, status).await {
             Ok(Some(c)) => cookies.push(c),
             Ok(None) => {}
+            // SessionMiddleware: `UpdateError` -> `SessionInterrupted` (BadRequest) -> plain 400
+            // page; the view's response and its cookies are discarded.
+            Err(crate::session::SessionError::Interrupted) => {
+                tracing::warn!(target: "pl_accounts", "session was deleted before the request completed (concurrent logout?)");
+                return axum::response::IntoResponse::into_response(pl_core::ApiError::django_bad_request());
+            }
             Err(e) => return server_error(&Internal(format!("{e:?}"))),
         }
         let h = resp.headers_mut();

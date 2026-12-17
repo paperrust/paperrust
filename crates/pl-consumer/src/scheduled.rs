@@ -115,13 +115,13 @@ async fn candidates(conn: &mut PgConnection, s: &Schedule, now: DateTime<Utc>, t
     const ORDER: &str = " ORDER BY created DESC, id";
     let ids: Vec<i32> = match s.date_field {
         Some(ScheduleDateField::Added) => {
-            sqlx::query_scalar(&format!("{BASE} AND added <= $1{ORDER}")).bind(thr).fetch_all(&mut *conn).await?
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("{BASE} AND added <= $1{ORDER}"))).bind(thr).fetch_all(&mut *conn).await?
         }
         Some(ScheduleDateField::Modified) => {
-            sqlx::query_scalar(&format!("{BASE} AND modified <= $1{ORDER}")).bind(thr).fetch_all(&mut *conn).await?
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("{BASE} AND modified <= $1{ORDER}"))).bind(thr).fetch_all(&mut *conn).await?
         }
         Some(ScheduleDateField::Created) => {
-            sqlx::query_scalar(&format!("{BASE} AND created <= $1{ORDER}")).bind(local_date(thr, tz)).fetch_all(&mut *conn).await?
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("{BASE} AND created <= $1{ORDER}"))).bind(local_date(thr, tz)).fetch_all(&mut *conn).await?
         }
         Some(ScheduleDateField::CustomField) => {
             // cap earliest date to avoid massive scans
@@ -150,7 +150,7 @@ async fn candidates(conn: &mut PgConnection, s: &Schedule, now: DateTime<Utc>, t
             if matched.is_empty() {
                 Vec::new()
             } else {
-                sqlx::query_scalar(&format!("{BASE} AND id = ANY($1){ORDER}")).bind(&matched).fetch_all(&mut *conn).await?
+                sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("{BASE} AND id = ANY($1){ORDER}"))).bind(&matched).fetch_all(&mut *conn).await?
             }
         }
         None => Vec::new(),

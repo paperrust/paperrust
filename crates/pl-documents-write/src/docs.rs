@@ -61,7 +61,7 @@ pub async fn update_columns(conn: &mut PgConnection, d: &DocRow, fields: &[&str]
         return Ok(());
     }
     let sql = format!("UPDATE documents_document SET {} WHERE id = $1", sets.join(", "));
-    let mut q = sqlx::query(&sql).bind(d.id as i32);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(d.id as i32);
     for c in &q_parts {
         q = match *c {
             "title" => q.bind(d.title.clone()),

@@ -211,6 +211,13 @@ impl LabelJob {
             return invalid("count", format!("Must be between 1 and {MAX_LABELS}."));
         }
         let start = self.start.unwrap_or(default_start);
+        // Audit PR-038: `start` is a caller-supplied u64. Bound it first and add checked, so a
+        // huge value is the same field error in debug and release builds (no overflow panic, no
+        // wrapped range).
+        if start > ASN_MAX_STORABLE {
+            return invalid("start", format!("The start number must not exceed the largest storable ASN ({ASN_MAX_STORABLE})."));
+        }
+        // Cannot overflow: start <= i32::MAX and count <= MAX_LABELS.
         let last = start + u64::from(count) - 1;
         if last > ASN_MAX_STORABLE {
             return invalid("start", format!("The last number ({last}) would exceed the largest storable ASN ({ASN_MAX_STORABLE})."));
@@ -243,7 +250,9 @@ pub type Plan = Vec<Vec<(u32, u64)>>;
 
 impl Resolved {
     pub fn last(&self) -> u64 {
-        self.start + u64::from(self.count) - 1
+        // `resolve` guarantees `start + count - 1 <= ASN_MAX_STORABLE`; saturating so a hand-built
+        // value can never panic or wrap either (audit PR-038).
+        self.start.saturating_add(u64::from(self.count).saturating_sub(1))
     }
 
     pub fn content(&self, asn: u64) -> String {
@@ -274,7 +283,7 @@ impl Resolved {
                     continue;
                 }
                 cur.push((slot, asn));
-                asn += 1;
+                asn = asn.saturating_add(1);
                 left -= 1;
             }
             pages.push(cur);
@@ -543,6 +552,17 @@ mod tests {
         assert_eq!(e(LabelJob { preset: Some("custom".into()), ..Default::default() }), "sheet");
         // exactly at the limit it works
         LabelJob { start: Some(ASN_MAX_STORABLE), count: Some(1), ..job() }.resolve("ASN", 1).unwrap();
+        // Audit PR-038: start numbers beyond the data model (up to u64::MAX) are a field error,
+        // never an overflow (debug panic / wrapped range in release).
+        for start in [ASN_MAX_STORABLE + 1, u64::MAX - 1, u64::MAX] {
+            assert_eq!(e(LabelJob { start: Some(start), count: Some(1), ..job() }), "start");
+            assert_eq!(e(LabelJob { start: Some(start), count: Some(MAX_LABELS), ..job() }), "start");
+            assert_eq!(e(LabelJob { start: Some(start), sheets: Some(2), ..job() }), "start");
+        }
+        match job().resolve("ASN", u64::MAX) {
+            Err(LabelError::Invalid(f, _)) => assert_eq!(f, "start"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

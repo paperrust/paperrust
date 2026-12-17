@@ -30,6 +30,7 @@ pub mod models;
 pub mod objects;
 pub mod owned;
 pub mod perms;
+pub mod session;
 pub mod signing;
 pub mod user;
 

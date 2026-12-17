@@ -19,6 +19,9 @@ use tokio::sync::Notify;
 
 pub const USER: &str = "alice";
 pub const PASS: &str = "alice-pass";
+/// Second account on the same server (account switch in one profile).
+pub const USER2: &str = "bob";
+pub const PASS2: &str = "bob-pass";
 
 pub fn sha(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
@@ -56,12 +59,26 @@ pub struct MockState {
     pub tokens: HashSet<String>,
     pub devices: HashMap<String, String>,
     pub views: HashMap<String, Vec<String>>,
+    /// Saved views the server cannot evaluate (full-text rule → 501 when resolved alone).
+    pub unsupported_views: HashSet<String>,
+    /// Files without `Content-Length` (chunked transfer).
+    pub chunked: bool,
     /// Protokoll: (Methode, Pfad+Query, Authorization vorhanden)
     pub log: Vec<(String, String, bool)>,
     pub auth_headers: Vec<String>,
     /// Range-Anfragen an Dateien
     pub ranges: Vec<String>,
     pub next_legacy: i64,
+    /// token → user name (for `/me` and the v1 mock lists)
+    pub token_user: HashMap<String, String>,
+    /// user name → account UUID reported by `/me` (default: alice = uid(8, 1), bob = uid(8, 2));
+    /// changing it simulates a deleted account whose name was given to a new one
+    pub user_uuid: HashMap<String, String>,
+    /// Refusals: `feed` (503 not_installed), `ids:<kind>` / `resolve` / `v1:<endpoint>` (403),
+    /// `range:shifted` (206 with another start than requested)
+    pub deny: HashSet<String>,
+    /// Delay of the v1 mock lists in ms (answer arrives after an account switch)
+    pub v1_delay_ms: u64,
 }
 
 pub struct Mock {
@@ -242,7 +259,8 @@ async fn server(State(m): State<M>, h: HeaderMap) -> Response {
 }
 
 async fn create_device(State(m): State<M>, axum::Json(b): axum::Json<Value>) -> Response {
-    if b["username"] != USER || b["password"] != PASS {
+    let known = (b["username"] == USER && b["password"] == PASS) || (b["username"] == USER2 && b["password"] == PASS2);
+    if !known {
         return (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({"error": {"code": "invalid", "message": "Unable to log in with provided credentials."}})),
@@ -253,6 +271,7 @@ async fn create_device(State(m): State<M>, axum::Json(b): axum::Json<Value>) -> 
     let dev = uuid::Uuid::new_v4().to_string();
     let mut s = m.st.lock().unwrap();
     s.tokens.insert(token.clone());
+    s.token_user.insert(token.clone(), b["username"].as_str().unwrap_or_default().to_string());
     s.devices.insert(dev.clone(), token.clone());
     (StatusCode::CREATED, axum::Json(json!({"token": token, "device": {"uuid": dev, "name": b["device_name"], "created": "2024-01-01T00:00:00Z", "last_used": null}})))
         .into_response()
@@ -287,6 +306,9 @@ async fn changes(State(m): State<M>, h: HeaderMap, Query(q): Query<HashMap<Strin
     need_auth!(m, h);
     if !m.st.lock().unwrap().feed {
         return err(StatusCode::NOT_IMPLEMENTED, "not_implemented");
+    }
+    if m.st.lock().unwrap().deny.contains("feed") {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "not_installed");
     }
     let cursor: Option<i64> = match q.get("cursor") {
         None => None,
@@ -348,6 +370,9 @@ async fn ids(State(m): State<M>, h: HeaderMap, Query(q): Query<HashMap<String, S
     need_auth!(m, h);
     let s = m.st.lock().unwrap();
     let kind = q.get("kind").cloned().unwrap_or_default();
+    if s.deny.contains(&format!("ids:{kind}")) {
+        return err(StatusCode::FORBIDDEN, "permission_denied");
+    }
     let items: Vec<Value> = live(&s, &kind).map(|o| json!([o.uuid, o.rev])).collect();
     let as_of = if s.feed { json!(s.next_seq - 1) } else { Value::Null };
     axum::Json(json!({"items": items, "as_of_seq": as_of})).into_response()
@@ -356,10 +381,24 @@ async fn ids(State(m): State<M>, h: HeaderMap, Query(q): Query<HashMap<String, S
 async fn resolve(State(m): State<M>, h: HeaderMap, axum::Json(b): axum::Json<Value>) -> Response {
     need_auth!(m, h);
     let s = m.st.lock().unwrap();
+    if s.deny.contains("resolve") {
+        return err(StatusCode::FORBIDDEN, "permission_denied");
+    }
     let strs = |k: &str| -> Vec<String> {
         b[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };
     let (docs, tags, views) = (strs("documents"), strs("tags"), strs("saved_views"));
+    // like pl-store: unsupported views are skipped, only a request of nothing but those → 501
+    let (skipped, views): (Vec<String>, Vec<String>) = views.into_iter().partition(|v| s.unsupported_views.contains(v));
+    if views.is_empty() && docs.is_empty() && tags.is_empty() && !strs("saved_views").is_empty() {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            axum::Json(
+                json!({"error": {"code": "not_implemented", "message": "saved view uses full-text rule 20 which cannot be resolved yet"}}),
+            ),
+        )
+            .into_response();
+    }
     let mut out = Vec::new();
     for o in live(&s, "document") {
         let otags: Vec<&str> = o.json["tags"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
@@ -372,7 +411,7 @@ async fn resolve(State(m): State<M>, h: HeaderMap, axum::Json(b): axum::Json<Val
         }
     }
     let as_of = if s.feed { json!(s.next_seq - 1) } else { Value::Null };
-    axum::Json(json!({"documents": out, "as_of_seq": as_of})).into_response()
+    axum::Json(json!({"documents": out, "as_of_seq": as_of, "skipped_saved_views": skipped})).into_response()
 }
 
 async fn batch(State(m): State<M>, h: HeaderMap, axum::Json(b): axum::Json<Value>) -> Response {
@@ -392,9 +431,16 @@ async fn batch(State(m): State<M>, h: HeaderMap, axum::Json(b): axum::Json<Value
     axum::Json(json!({"items": items, "missing": missing})).into_response()
 }
 
+fn user_of(m: &M, h: &HeaderMap) -> String {
+    let t = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|a| a.strip_prefix("Bearer ")).unwrap_or_default();
+    m.st.lock().unwrap().token_user.get(t).cloned().unwrap_or_else(|| USER.to_string())
+}
+
 async fn me(State(m): State<M>, h: HeaderMap) -> Response {
     need_auth!(m, h);
-    axum::Json(json!({"uuid": uid(8, 1), "legacy_id": 3, "username": USER, "first_name": "", "last_name": "", "email": "",
+    let user = user_of(&m, &h);
+    let uuid = m.st.lock().unwrap().user_uuid.get(&user).cloned().unwrap_or_else(|| uid(8, if user == USER { 1 } else { 2 }));
+    axum::Json(json!({"uuid": uuid, "legacy_id": 3, "username": user, "first_name": "", "last_name": "", "email": "",
         "is_superuser": false, "is_staff": false, "groups": [], "permissions": [], "auth": "device_token"}))
     .into_response()
 }
@@ -433,6 +479,8 @@ async fn file(State(m): State<M>, h: HeaderMap, Path((u, variant)): Path<(String
             && let Some(start) = r.strip_prefix("bytes=").and_then(|x| x.strip_suffix('-')).and_then(|x| x.parse::<usize>().ok())
             && start < data.len()
         {
+            // faulty server/cache in between: answers with another slice than requested
+            let start = if m.st.lock().unwrap().deny.contains("range:shifted") { start.saturating_sub(1) } else { start };
             let body = data[start..].to_vec();
             return (
                 StatusCode::PARTIAL_CONTENT,
@@ -446,6 +494,10 @@ async fn file(State(m): State<M>, h: HeaderMap, Path((u, variant)): Path<(String
                 .into_response();
         }
     }
+    if m.st.lock().unwrap().chunked {
+        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = data.chunks(512).map(|c| Ok(bytes::Bytes::copy_from_slice(c))).collect();
+        return (StatusCode::OK, [(header::ETAG, etag)], Body::from_stream(futures::stream::iter(chunks))).into_response();
+    }
     (StatusCode::OK, [(header::ETAG, etag), (header::ACCEPT_RANGES, "bytes".into())], data).into_response()
 }
 
@@ -455,9 +507,27 @@ async fn v1_ui_settings(State(m): State<M>, h: HeaderMap) -> Response {
         .into_response()
 }
 
+/// Any other v1 list (`/api/<endpoint>/`): answers with the requesting user, optionally late or 403.
+async fn v1_list(State(m): State<M>, h: HeaderMap, Path(ep): Path<String>) -> Response {
+    need_auth!(m, h);
+    let user = user_of(&m, &h);
+    let (delay, denied) = {
+        let s = m.st.lock().unwrap();
+        (s.v1_delay_ms, s.deny.contains(&format!("v1:{ep}")))
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    if denied {
+        return (StatusCode::FORBIDDEN, axum::Json(json!({"detail": "You do not have permission to perform this action."}))).into_response();
+    }
+    axum::Json(json!({"count": 1, "next": null, "previous": null, "results": [{"id": 99, "from_server_for": user}]})).into_response()
+}
+
 pub fn router(m: M) -> Router {
     Router::new()
         .route("/api/ui_settings/", get(v1_ui_settings))
+        .route("/api/{endpoint}/", get(v1_list))
         .route("/rs/api/v2/server", get(server))
         .route("/rs/api/v2/me", get(me))
         .route("/rs/api/v2/ui_settings", get(ui_settings))

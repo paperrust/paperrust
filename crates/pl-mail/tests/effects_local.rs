@@ -88,6 +88,7 @@ fn email_settings(port: u16) -> EmailSettings {
         timeout: Duration::from_secs(5),
         enabled: true,
         extra_roots: Vec::new(),
+        instance_marker: String::new(),
     }
 }
 

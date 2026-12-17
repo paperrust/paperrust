@@ -142,6 +142,10 @@ fn bare_trigger(t: &Map<String, Value>) -> Map<String, Value> {
     o.insert("is_insensitive".into(), json!(true));
     if t.get("type").and_then(Value::as_i64) == Some(1) {
         o.insert("sources".into(), json!(SOURCES_ALL));
+        // The workflow API (paperless-ngx `WorkflowTriggerSerializer.validate`, same rule in
+        // pl-workflows `trigger_validate`) rejects a consumption trigger without a file name,
+        // path or mail rule filter. `*` matches every file name, so it changes nothing.
+        o.insert("filter_filename".into(), json!("*"));
     }
     o
 }
@@ -286,6 +290,18 @@ mod tests {
         assert!(c.else_workflow.is_none());
         let codes: Vec<&str> = c.warnings.iter().map(|w| w.0).collect();
         assert_eq!(codes, vec!["ai_condition_dropped", "else_not_expressible"]);
+        // consumption trigger: the else trigger carries a neutral file name filter, otherwise
+        // the workflow API answers "File name, path or mail rule filter are required"
+        let wf4 = json!({"name": "Scans", "triggers": [{"type": 1, "sources": [1], "filter_filename": null,
+            "filter_path": null, "filter_mailrule": null}]});
+        let c = convert(&wf4, &els, false);
+        let w = c.else_workflow.unwrap();
+        assert_eq!(w["triggers"][0]["sources"], json!([2, 3, 4]));
+        assert_eq!(w["triggers"][0]["filter_filename"], "*");
+        assert!(w["triggers"][0].get("filter_mailrule").is_none());
+        // other trigger types get no file name filter
+        let c = convert(&wf, &els, false);
+        assert!(c.else_workflow.unwrap()["triggers"][0].get("filter_filename").is_none());
         // without conditions else never runs
         let wf3 = json!({"name": "x", "triggers": [{"type": 3}]});
         assert_eq!(convert(&wf3, &els, false).warnings[0].0, "else_never_runs");

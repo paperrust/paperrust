@@ -14,7 +14,7 @@ use axum::body::Body;
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use pl_authz::AuthUser;
 use pl_core::{ApiError, AppState, QueryParams};
 use serde_json::Value;
@@ -47,23 +47,51 @@ pub fn oauth_callback_url(cfg: &pl_core::Config) -> String {
     format!("{base}{}api/oauth/callback/", cfg.base_url)
 }
 
-/// `request.session.get("oauth_state")`.
-async fn session_oauth_state(state: &AppState, headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+/// How long a state from the session list `oauth_states` is accepted.
+pub const OAUTH_STATE_TTL_SECS: i64 = 600;
+
+/// The states this session may complete an authorization with.
+///
+/// upstream keeps one value, `oauth_state`, replaced by every load of the UI settings, so a
+/// second tab invalidates a sign-in already started. PaperRust also accepts the list
+/// `oauth_states`: an object `{"<state>": <created, unix seconds>}` (entries older than
+/// [`OAUTH_STATE_TTL_SECS`] are ignored) or an array of state strings.
+pub fn accepted_states(session: &serde_json::Map<String, Value>, now_unix: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(s) = session.get("oauth_state").and_then(Value::as_str) {
+        out.push(s.to_string());
+    }
+    match session.get("oauth_states") {
+        Some(Value::Object(m)) => {
+            for (state, created) in m {
+                let fresh = created.as_i64().is_some_and(|c| c <= now_unix && now_unix - c <= OAUTH_STATE_TTL_SECS);
+                if fresh {
+                    out.push(state.clone());
+                }
+            }
+        }
+        Some(Value::Array(a)) => out.extend(a.iter().filter_map(Value::as_str).map(str::to_string)),
+        _ => {}
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// `request.session.get("oauth_state")` (+ the PaperRust list, see [`accepted_states`]).
+async fn session_oauth_states(state: &AppState, headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
     let cfg = state.config();
     let cookies = pl_authz::csrf::parse_cookies(headers);
     let Some(key) = pl_authz::csrf::cookie(&cookies, &cfg.session_cookie_name).map(str::to_string) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     if key.chars().count() < 8 || key.contains('\0') {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let row: Option<(String,)> = sqlx::query_as("SELECT session_data FROM django_session WHERE session_key = $1 AND expire_date > now()")
         .bind(&key)
         .fetch_optional(state.db())
         .await?;
-    Ok(row.and_then(|(d,)| {
-        pl_authz::signing::decode_session(&d, &cfg.secret_key).get("oauth_state").and_then(Value::as_str).map(str::to_string)
-    }))
+    Ok(row.map(|(d,)| accepted_states(&pl_authz::signing::decode_session(&d, &cfg.secret_key), Utc::now().timestamp())).unwrap_or_default())
 }
 
 /// Which provider the callback is for.
@@ -131,13 +159,13 @@ pub async fn callback(State(state): State<AppState>, auth: AuthUser, headers: He
     // Gmail passes scope as a query param, Outlook does not
     let scope = params.get("scope").map(str::to_string);
     let cfg = state.config().clone();
-    let stored = match session_oauth_state(&state, &headers).await {
+    let stored = match session_oauth_states(&state, &headers).await {
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
     let given = params.get("state").unwrap_or("");
     // validate_state: settings.DEBUG or (len(state) > 0 and state == self.state)
-    if !(cfg.debug || (!given.is_empty() && stored.as_deref() == Some(given))) {
+    if !(cfg.debug || (!given.is_empty() && stored.iter().any(|s| s == given))) {
         tracing::error!(target: "paperless_mail", "Invalid oauth callback request: state validation failed");
         return bad_request(INVALID);
     }
@@ -147,22 +175,21 @@ pub async fn callback(State(state): State<AppState>, auth: AuthUser, headers: He
     };
     let mail = crate::ctx::config(&cfg);
     let now = Utc::now();
-    let (account_type, imap_server, name, token_url, client_id, client_secret) = match provider {
+    // client id/secret as they are now (a change saved in the settings applies without restart)
+    let (account_type, imap_server, name, token_url, (client_id, client_secret)) = match provider {
         Provider::Gmail => (
             crate::oauth::ACCOUNT_TYPE_GMAIL,
             "imap.gmail.com",
             format!("Gmail OAuth {}", py_now_str(now)),
             mail.gmail_token_url.clone(),
-            mail.gmail_client_id.clone().unwrap_or_default(),
-            mail.gmail_client_secret.clone().unwrap_or_default(),
+            mail.gmail_credentials(),
         ),
         Provider::Outlook => (
             crate::oauth::ACCOUNT_TYPE_OUTLOOK,
             "outlook.office365.com",
             format!("Outlook OAuth {}", py_now_str(now)),
             mail.outlook_token_url.clone(),
-            mail.outlook_client_id.clone().unwrap_or_default(),
-            mail.outlook_client_secret.clone().unwrap_or_default(),
+            mail.outlook_credentials(),
         ),
     };
     let redirect_base = oauth_redirect_url(&cfg);
@@ -178,7 +205,10 @@ pub async fn callback(State(state): State<AppState>, auth: AuthUser, headers: He
     ) else {
         return ApiError::internal("KeyError in OAuth token response").into_response();
     };
-    let expiration = Utc::now() + Duration::seconds(expires_in);
+    // upstream: `timedelta(seconds=…)` / the addition raise OverflowError → 500 (no panic here)
+    let Some(expiration) = crate::oauth::expiration_after(Utc::now(), expires_in) else {
+        return ApiError::internal("OverflowError in OAuth token response").into_response();
+    };
     // MailAccount.objects.update_or_create(password, is_token, imap_server, refresh_token,
     // expiration, owner, defaults={name, username "", imap_security SSL, imap_port 993, account_type})
     let inserted: Result<(i32,), sqlx::Error> = sqlx::query_as(
@@ -197,7 +227,14 @@ pub async fn callback(State(state): State<AppState>, auth: AuthUser, headers: He
     .fetch_one(state.db())
     .await;
     match inserted {
-        Ok((id,)) => redirect(&format!("{redirect_base}?oauth_success=1&account_id={id}")),
+        Ok((id,)) => {
+            // PR-453: a state is good for one completed authorization. The account exists already,
+            // so a failure here is logged and does not fail the callback.
+            if let Err(e) = pl_authz::session::consume_oauth_state(&state, &headers, given).await {
+                tracing::error!(target: "paperless_mail", error = ?e.status(), "could not invalidate the used OAuth state");
+            }
+            redirect(&format!("{redirect_base}?oauth_success=1&account_id={id}"))
+        }
         Err(e) => ApiError::from(e).into_response(),
     }
 }
@@ -226,6 +263,26 @@ mod tests {
         assert_eq!(provider_for_scope(None), Some(Provider::Outlook));
         assert_eq!(provider_for_scope(Some("")), None);
         assert_eq!(provider_for_scope(Some("openid")), None);
+    }
+
+    /// PR-453: several authorizations started in one browser session can each be completed.
+    #[test]
+    fn several_states_per_session() {
+        let now = 1_800_000_000;
+        let session = |v: Value| v.as_object().cloned().unwrap_or_default();
+        // upstream shape: one value
+        assert_eq!(accepted_states(&session(serde_json::json!({"oauth_state": "a"})), now), vec!["a".to_string()]);
+        // list with creation times: fresh ones count, expired and future-dated ones do not
+        let s = session(serde_json::json!({
+            "oauth_state": "c",
+            "oauth_states": {"a": now - 30, "b": now - 599, "old": now - 601, "future": now + 5, "bad": "x"}
+        }));
+        let mut got = accepted_states(&s, now);
+        got.sort();
+        assert_eq!(got, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        assert_eq!(accepted_states(&session(serde_json::json!({"oauth_states": ["a", "", 5, "b"]})), now), vec!["a".to_string(), "b".to_string()]);
+        assert!(accepted_states(&session(serde_json::json!({"oauth_state": ""})), now).is_empty());
+        assert!(accepted_states(&session(serde_json::json!({})), now).is_empty());
     }
 
     #[test]

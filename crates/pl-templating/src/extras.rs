@@ -416,6 +416,11 @@ sociis sociosqu sodales sollicitudin suscipit suspendisse taciti tellus tempor t
 turpis ullamcorper ultrices ultricies urna ut varius vehicula vel velit venenatis vestibulum vitae vivamus viverra volutpat \
 vulputate";
 
+/// Most paragraphs one `lipsum()` call may produce (Jinja2 default: 5).
+const LIPSUM_MAX_PARAGRAPHS: i64 = 10_000;
+/// Upper bound for words per paragraph and for the total work `n × (max + 1)` of one call.
+const LIPSUM_MAX_WORK: i64 = 1_000_000;
+
 /// `random.randrange(a, b)`; empty range → ValueError like Python.
 fn randrange(rng: &mut impl Rng, a: i64, b: i64) -> Result<i64, Error> {
     if a >= b {
@@ -432,10 +437,19 @@ pub fn fn_lipsum(rest: Rest<Value>) -> Result<Value, Error> {
     let html = args.get(1, "html").is_none_or(|v| v.is_true());
     let min = int_arg(args.get(2, "min"), 20, "min")?;
     let max = int_arg(args.get(3, "max"), 100, "max")?;
-    // Sandbox: limit the total size (n × max words)
-    if n.saturating_mul(max.max(0)) > 1_000_000 {
-        return Err(invalid(format!("{}lipsum output too large", crate::pyvalue::SECURITY_PREFIX)));
+    // Sandbox (PR-195): paragraph count, word range and total work are bounded independently
+    // before anything is generated. Every paragraph costs at least one step, also with an empty
+    // or negative word range, so the work is n × (max words + 1). minijinja's fuel does not run
+    // inside this native loop.
+    let too_large = || invalid(format!("{}lipsum output too large", crate::pyvalue::SECURITY_PREFIX));
+    if n > LIPSUM_MAX_PARAGRAPHS || max > LIPSUM_MAX_WORK || min > LIPSUM_MAX_WORK {
+        return Err(too_large());
     }
+    if n.max(0).saturating_mul(max.max(0) + 1) > LIPSUM_MAX_WORK {
+        return Err(too_large());
+    }
+    // bytes produced so far, checked while generating (not only after the join)
+    let mut produced = 0usize;
     let words: Vec<&str> = LOREM_IPSUM_WORDS.split_whitespace().collect();
     let mut rng = rand::thread_rng();
     let mut result = Vec::new();
@@ -474,8 +488,12 @@ pub fn fn_lipsum(rest: Rest<Value>) -> Result<Value, Error> {
                 word.push('.');
                 next_capitalized = true;
             }
+            produced += word.len() + 1;
             p.push(word);
         }
+        // paragraph separator / markup; the final escape + join is checked again below
+        produced += 8;
+        check_len(produced)?;
         let mut p_str = p.join(" ");
         if p_str.ends_with(',') {
             p_str.pop();

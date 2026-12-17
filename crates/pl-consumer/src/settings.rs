@@ -147,6 +147,11 @@ pub struct ConsumerSettings {
     pub secret_key: String,
 
     pub consumer_delete_duplicates: bool,
+    /// PaperRust (PR-279, PR-392), `PAPERRUST_CONSUMER_UNOWNED_PUBLIC_ONLY` (default off = upstream):
+    /// a document that arrives without owner only gets inbox tags, matching candidates
+    /// (correspondent, type, tags, storage path) and barcode/sub-folder tags that have no owner
+    /// either, instead of those of every user.
+    pub consumer_unowned_public_only: bool,
     pub consumer_recursive: bool,
     pub consumer_subdirs_as_tags: bool,
     pub consumer_polling_interval: f64,
@@ -181,6 +186,11 @@ fn env(key: &str) -> Option<String> {
 
 fn env_bool(key: &str, default: &str) -> Result<bool, SettingsError> {
     str_to_bool(&env(key).unwrap_or_else(|| default.into()))
+}
+
+/// `PAPERRUST_CONSUMER_UNOWNED_PUBLIC_ONLY` (see [`ConsumerSettings::consumer_unowned_public_only`]).
+pub fn unowned_public_only_from_env() -> Result<bool, SettingsError> {
+    env_bool("PAPERRUST_CONSUMER_UNOWNED_PUBLIC_ONLY", "NO")
 }
 
 fn env_float(key: &str, default: f64) -> Result<f64, SettingsError> {
@@ -239,6 +249,7 @@ impl ConsumerSettings {
             time_zone: chrono_tz::UTC,
             secret_key: String::new(),
             consumer_delete_duplicates: false,
+            consumer_unowned_public_only: false,
             consumer_recursive: false,
             consumer_subdirs_as_tags: false,
             consumer_polling_interval: 0.0,
@@ -280,6 +291,7 @@ impl ConsumerSettings {
         s.time_zone = tz_name.parse::<Tz>().map_err(|_| SettingsError(format!("No time zone found with key {tz_name}")))?;
         s.secret_key = env("PAPERLESS_SECRET_KEY").unwrap_or_default();
         s.consumer_delete_duplicates = env_bool("PAPERLESS_CONSUMER_DELETE_DUPLICATES", "NO")?;
+        s.consumer_unowned_public_only = unowned_public_only_from_env()?;
         s.consumer_recursive = env_bool("PAPERLESS_CONSUMER_RECURSIVE", "NO")?;
         s.consumer_subdirs_as_tags = env_bool("PAPERLESS_CONSUMER_SUBDIRS_AS_TAGS", "NO")?;
         s.consumer_polling_interval = env_float("PAPERLESS_CONSUMER_POLLING_INTERVAL", 0.0)?;

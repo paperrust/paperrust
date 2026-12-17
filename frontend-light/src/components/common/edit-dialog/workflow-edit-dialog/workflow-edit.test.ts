@@ -10,7 +10,9 @@ import {
   newAction,
   newTrigger,
   nextFilterType,
+  hasMaskedSecret,
   parsePasswords,
+  SECRET_MASK,
   triggerForm,
   workflowFormValues,
   WorkflowActionType,
@@ -36,6 +38,23 @@ describe('WorkflowEditDialogComponent', () => {
     expect(v.actions[0].email).toBeNull()
     expect(v.actions[1].passwords).toEqual(['a', 'b', 'c'])
     expect(parsePasswords(['x '])).toEqual(['x'])
+  })
+  // Audit PR-175: stored secrets arrive as a mask; unchanged they go back as the mask (server keeps the value)
+  it('masked passwords and webhook header values are sent back as they came', () => {
+    const pw = actionForm({ ...newAction(), type: WorkflowActionType.PasswordRemoval, passwords: [SECRET_MASK, SECRET_MASK] })
+    expect(pw.passwords).toBe(`${SECRET_MASK}\n${SECRET_MASK}`)
+    expect(hasMaskedSecret(pw)).toBe(true)
+    const hook = actionForm({ ...newAction(), type: WorkflowActionType.Webhook, webhook: { id: 4, url: 'http://127.0.0.1/h', headers: { Authorization: SECRET_MASK, 'X-Plain': SECRET_MASK } } })
+    expect(hasMaskedSecret(hook)).toBe(true)
+    // the user replaces the second password and one header value, the rest stays masked
+    pw.passwords = `${SECRET_MASK}\nneu`
+    hook.webhook.headers = { Authorization: SECRET_MASK, 'X-Plain': 'v2' }
+    const v = workflowFormValues({ name: 'W', order: 1, enabled: true, triggers: [triggerForm(newTrigger())], actions: [pw, hook] })
+    expect(v.actions[0].passwords).toEqual([SECRET_MASK, 'neu'])
+    expect(v.actions[1].webhook.headers).toEqual({ Authorization: SECRET_MASK, 'X-Plain': 'v2' })
+    expect(hasMaskedSecret({ passwords: 'offen', webhook: { headers: { A: 'b' } } })).toBe(false)
+    expect(hasMaskedSecret({ passwords: [], webhook: null })).toBe(false)
+    expect(hasMaskedSecret(null)).toBe(false)
   })
   it('erlaubte Aktionen: E-Mail nur mit E-Mail-Versand, Remote-OCR nur bei Einlese-Auslöser, KI nicht bei reinem Einlesen', () => {
     const form = { triggers: [{ type: 1 }], actions: [] as any[] }

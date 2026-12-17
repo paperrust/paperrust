@@ -20,7 +20,8 @@ What a document can carry:
 | --- | --- |
 | **Document** | a consumed file plus everything PaperRust knows about it |
 | **Correspondent** | who sent the document or who receives it – a person, company or authority |
-| **Tag** | a label. A document can carry any number of tags. That is why there are no folders: a document is never stuck in just one drawer. |
+| **Tag** | a label. A document can carry any number of tags – unlike in a folder, it is never stuck in just one drawer. |
+| **Folder** (optional) | filing as a tree: a document sits in at most one folder, otherwise under "Unsorted". Folders are off at first and only appear once you switch on "Show folder view" under *Settings → Display → Folder view* (PaperRust design only). Tags stay available alongside. See [Folders](folders.md). |
 | **Document type** | what kind of document it is, e.g. invoice, contract, bank statement |
 | **Storage path** | where and under which name the file is kept on disk, see [Storage paths](storage-paths.md#storage-paths) |
 | **Added** | when PaperRust consumed the document. This date stays fixed. |
@@ -37,7 +38,7 @@ Open PaperRust in your browser at `/rs/app/` (the root address `/` redirects the
 Unless you have chosen otherwise, the **PaperRust design** opens (address `/rs/app/m/`):
 
 - **Navigation on the left:** **Dashboard**, **Inbox** (new documents nobody has worked on yet),
-  **All documents**, your saved views, **Automation** (workflows, mail fetching, AI suggestions –
+  **All documents**, **Folders** (only with the [folder view](folders.md) switched on), your saved views, **Automation** (workflows, mail fetching, AI suggestions –
   see [Automation](automatik.md)), **Manage** (tags, correspondents, document types, storage paths,
   custom fields, users and groups, configuration, tasks, logs, trash, scan, protection, share links
   and so on) and **Settings**. Things you are not allowed to use are not shown.
@@ -51,8 +52,10 @@ New to PaperRust? The **tour** shows you the most important places in twelve ste
 the user menu (**Start tour**) or under *Settings*.
 
 The **classic interface** looks like paperless-ngx. Choose it under *Settings → Display → Interface
-design* (applies to your account) or once via "Switch to classic interface" in the user menu. Both
-work on the same data. Where handling differs, this page names both ways.
+design* or via "Switch to classic interface" in the user menu. **Both ways save the choice for your
+account:** after your next login, and on other devices, the classic interface opens until you switch
+back. (Only if you are not allowed to save your settings does the switch last just for the moment.)
+Both interfaces work on the same data. Where handling differs, this page names both ways.
 
 <a id="sprache"></a><a id="language"></a>
 
@@ -61,7 +64,9 @@ work on the same data. Where handling differs, this page names both ways.
 The interface speaks **10 languages**: English, German, French, Italian, Spanish, Dutch, Portuguese
 (Brazil), Polish, Czech and Swedish. PaperRust wrote all of these texts itself.
 
-Choose under *Settings → General → Language*. Without a choice, PaperRust uses the browser language.
+Choose under *Settings → Display → Language* in the PaperRust design, and under *Settings → General
+→ Language* in the classic interface. The page reloads after the change. Without a choice, PaperRust
+uses the browser language.
 If that is not one of the ten (say Japanese or Danish), the texts appear in English, while dates and
 numbers still use your language's format. Swiss German (`de-CH`) gets the German texts.
 
@@ -72,10 +77,20 @@ the ten, you see English after switching until you choose again.
 
 ### Dashboard
 
-The **dashboard** (called "Startseite" in the German interface) appears after login. At first it is
-nearly empty. You fill it with [saved views](#saved-views) that you show as a tile on the dashboard –
-for example "In the inbox" or "To do". You can upload files here, or simply drop them anywhere in
-the interface.
+The **dashboard** (called "Startseite" in the German interface) appears after login.
+
+In the **PaperRust design** it is made of widgets. A new account already has four of them switched
+on: **Inbox** (newest documents in the inbox), **Deadlines and dates**, **Recently added** and
+**Saved views**. PaperRust provides this content itself – you have not saved a view for it. The
+"Saved views" widget only shows [saved views](#saved-views) that you marked for the dashboard, and
+stays empty until then. With AI switched on, "Ask the archive" and the AI suggestions are added.
+More widgets (year timeline, statistics, upload), their order and hiding them are set under
+*Settings → Display → Customize home page*.
+
+In the **classic interface** you fill the dashboard with saved views that you show as a tile – for
+example "In the inbox" or "To do".
+
+In both interfaces you can simply drop files anywhere.
 
 <a id="document-list"></a>
 
@@ -83,8 +98,10 @@ the interface.
 
 Under **Documents** you see every document you have access to – as a table or as cards. Above the
 list you filter by tags, correspondents, document types, storage paths, dates, custom fields and
-more. The text box in the filter bar searches title and content, by ASN, or with the
-[advanced search](#document-searches).
+more. In the **PaperRust design** the text box in the filter bar searches title and content; it has
+no switch for other kinds of search there. In the **classic interface** you choose at the text box
+what is searched: title, title and content, ASN, or the [advanced search](#document-searches). So to
+search for an ASN directly or with the advanced search syntax, use the classic interface.
 
 Tick documents to change many at once: assign tags or a correspondent, change the type, storage path,
 custom fields or "Visible to" (permissions), delete, run workflows and more. In the PaperRust design
@@ -96,9 +113,17 @@ or archive files.
 
 ### Document details
 
-Clicking a document opens the detail view with preview and details. Tabs show the recognised
-content, file metadata, notes, permissions and history. The PaperRust design saves changes by
-itself.
+Clicking a document opens the detail view with preview and details.
+
+The **PaperRust design** has the tabs **Details**, **Notes**, **History** and **Content** (the
+recognised text); on narrow screens **Preview** is added as a tab. Notes and history only appear if
+they are switched on and you may see them. There are no separate tabs for metadata and permissions
+here: the file details (added, modified, original file name, page count, file type) are at the bottom
+of the **Details** tab, and you set the permissions there as well, in the **Visible to** field. The
+PaperRust design saves changes by itself.
+
+In the **classic interface**, content, metadata, notes, permissions and history each have their own
+tab.
 
 **Create right in the field:** If a tag, correspondent, document type or storage path is missing,
 type its name into the selection field and choose **"Create …"**. PaperRust creates the entry and

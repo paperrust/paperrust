@@ -24,6 +24,8 @@ export interface Msg {
   streaming?: boolean
   /** AI off / no LLM: only weighted hits (contract: answer null, notes) */
   sourcesOnly?: boolean
+  /** stored answer whose text the server withheld (a source is no longer visible, PR-197) */
+  withheld?: boolean
 }
 
 /**
@@ -174,7 +176,9 @@ export class AssistantStore {
       actions: m.actions,
       notes: m.notes,
       error: m.answerError,
-      sourcesOnly: m.role === 'assistant' && !m.content && !m.answerError,
+      withheld: !!m.withheld,
+      // a withheld answer is not "no written answer": it gets its own notice
+      sourcesOnly: m.role === 'assistant' && !m.content && !m.answerError && !m.withheld,
     }))
   }
 

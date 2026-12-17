@@ -7,6 +7,7 @@
 //! `metadata.json`, `--split-manifest` → `*-manifest.json`), document_importer.py (search for
 //! `**/*-manifest.json`).
 
+use crate::assist::{Located, Root};
 use crate::zipread::{ZipIndex, looks_like_zip, normalize};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -15,12 +16,17 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub enum ExportSource {
-    Dir(PathBuf),
+    /// Export folder; files are only read below it (audit PR-023)
+    Dir(Root),
     Zip(ZipIndex),
 }
+
+/// Upper limit for `metadata.json` (audit PR-025): the file holds a version string; anything
+/// larger is not read into memory, neither from a folder nor unpacked from a ZIP.
+pub const MAX_METADATA_BYTES: u64 = 1 << 20;
 
 /// A document from source or target (everything the verification report and sample need).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -62,7 +68,7 @@ impl ExportSource {
             if !path.join("manifest.json").is_file() {
                 bail!("{} enthält keine manifest.json – kein paperless-ngx-Export", path.display());
             }
-            return Ok(ExportSource::Dir(path.to_path_buf()));
+            return Ok(ExportSource::Dir(Root::new(path)));
         }
         if path.is_file() && looks_like_zip(path) {
             let z = ZipIndex::open(path)?;
@@ -76,18 +82,30 @@ impl ExportSource {
 
     pub fn exists(&self, rel: &str) -> bool {
         match self {
-            ExportSource::Dir(d) => d.join(normalize(rel)).is_file(),
+            ExportSource::Dir(d) => matches!(d.locate(&normalize(rel)), Located::File(_)),
             ExportSource::Zip(z) => z.get(rel).is_some(),
+        }
+    }
+
+    /// Does `rel` point outside the export folder (absolute path, `..`, link leading out)? Such a
+    /// file is never read. A ZIP only knows its own entries.
+    pub fn outside(&self, rel: &str) -> bool {
+        match self {
+            ExportSource::Dir(d) => d.locate(&normalize(rel)) == Located::Outside,
+            ExportSource::Zip(_) => false,
         }
     }
 
     pub fn open_file(&self, rel: &str) -> Result<Box<dyn Read>> {
         match self {
-            ExportSource::Dir(d) => {
-                let p = d.join(normalize(rel));
-                let f = std::fs::File::open(&p).with_context(|| format!("{} fehlt", p.display()))?;
-                Ok(Box::new(BufReader::with_capacity(1 << 16, f)))
-            }
+            ExportSource::Dir(d) => match d.locate(&normalize(rel)) {
+                Located::File(p) => {
+                    let f = std::fs::File::open(&p).with_context(|| format!("{} lässt sich nicht öffnen", p.display()))?;
+                    Ok(Box::new(BufReader::with_capacity(1 << 16, f)))
+                }
+                Located::Missing => bail!("{} fehlt", d.dir.join(normalize(rel)).display()),
+                Located::Outside => bail!("{rel} verweist auf eine Datei außerhalb des Export-Ordners {} – nicht gelesen", d.dir.display()),
+            },
             ExportSource::Zip(z) => z.open_entry(rel),
         }
     }
@@ -131,7 +149,8 @@ impl ExportSource {
     pub fn manifest_names(&self) -> Vec<String> {
         let mut v = vec!["manifest.json".to_string()];
         match self {
-            ExportSource::Dir(d) => {
+            ExportSource::Dir(root) => {
+                let d = &root.dir;
                 let mut stack = vec![d.clone()];
                 while let Some(dir) = stack.pop() {
                     let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -161,12 +180,37 @@ impl ExportSource {
         v
     }
 
-    /// `metadata.json` → `version` (missing in very old exports).
+    /// `metadata.json` → `version` (missing in very old exports). Unreadable or oversized
+    /// metadata counts as "no version"; [`Self::metadata_version`] reports those cases.
     pub fn version(&self) -> Option<String> {
-        let mut s = String::new();
-        self.open_file("metadata.json").ok()?.read_to_string(&mut s).ok()?;
-        let v: Value = serde_json::from_str(&s).ok()?;
-        v.get("version").and_then(Value::as_str).map(str::to_string)
+        self.metadata_version().ok().flatten()
+    }
+
+    /// `metadata.json` → `version`, `Ok(None)` if the file is missing or holds no version. At most
+    /// [`MAX_METADATA_BYTES`] are read (and unpacked); a larger file or one outside the export
+    /// folder is an error with a clear text instead of an out-of-memory abort (audit PR-025).
+    pub fn metadata_version(&self) -> Result<Option<String>> {
+        const NAME: &str = "metadata.json";
+        if !self.exists(NAME) {
+            if self.outside(NAME) {
+                bail!("{NAME} verweist auf eine Datei außerhalb des Exports – nicht gelesen");
+            }
+            return Ok(None);
+        }
+        let mut buf = Vec::new();
+        let Ok(r) = self.open_file(NAME) else { return Ok(None) };
+        if r.take(MAX_METADATA_BYTES + 1).read_to_end(&mut buf).is_err() {
+            return Ok(None);
+        }
+        if buf.len() as u64 > MAX_METADATA_BYTES {
+            bail!(
+                "{NAME} ist größer als {} KiB – das ist keine Versionsangabe eines paperless-ngx-Exports; der Export wird \
+                 nicht übernommen",
+                MAX_METADATA_BYTES >> 10
+            );
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&buf) else { return Ok(None) };
+        Ok(v.get("version").and_then(Value::as_str).map(str::to_string))
     }
 
     /// Read all manifests in a streaming fashion.
@@ -309,6 +353,51 @@ mod tests {
         )
         .unwrap();
         assert!(ExportSource::open(d.path()).unwrap().is_v1_export());
+    }
+
+    /// Audit PR-025: oversized metadata is refused with a regular error, from a folder and from a
+    /// ZIP (where it unpacks from a few bytes), without loading it.
+    #[test]
+    fn oversized_metadata_is_refused() {
+        let big = vec![b' '; (MAX_METADATA_BYTES + 10) as usize];
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("manifest.json"), MANIFEST).unwrap();
+        std::fs::write(d.path().join("metadata.json"), &big).unwrap();
+        let e = ExportSource::open(d.path()).unwrap();
+        assert!(e.metadata_version().unwrap_err().to_string().contains("größer als"));
+        assert_eq!(e.version(), None);
+        let p = d.path().join("export.zip");
+        std::fs::write(&p, crate::zipread::testzip::build(&[("manifest.json", MANIFEST.as_bytes(), true), ("metadata.json", &big, true)]))
+            .unwrap();
+        assert!(std::fs::metadata(&p).unwrap().len() < 64 << 10, "packed small");
+        let e = ExportSource::open(&p).unwrap();
+        assert!(e.metadata_version().unwrap_err().to_string().contains("größer als"));
+        // exactly at the limit is fine
+        let mut ok = br#"{"version":"3.4.2"}"#.to_vec();
+        ok.resize(MAX_METADATA_BYTES as usize, b' ');
+        std::fs::write(d.path().join("metadata.json"), &ok).unwrap();
+        assert_eq!(ExportSource::open(d.path()).unwrap().metadata_version().unwrap().as_deref(), Some("3.4.2"));
+    }
+
+    /// Audit PR-023: manifest paths that leave the export folder are neither confirmed nor read.
+    #[test]
+    fn export_paths_stay_inside_the_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let exp = d.path().join("export");
+        std::fs::create_dir_all(exp.join("originals")).unwrap();
+        std::fs::write(exp.join("manifest.json"), "[]").unwrap();
+        std::fs::write(exp.join("originals/1.pdf"), b"in").unwrap();
+        std::fs::write(d.path().join("secret.txt"), b"out").unwrap();
+        let e = ExportSource::open(&exp).unwrap();
+        assert!(e.exists("originals/1.pdf") && !e.outside("originals/1.pdf"));
+        let abs = d.path().join("secret.txt");
+        for rel in ["../secret.txt", "originals/../../secret.txt", abs.to_str().unwrap()] {
+            assert!(!e.exists(rel), "{rel}");
+            assert!(e.outside(rel), "{rel}");
+            let msg = e.open_file(rel).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(msg.contains("außerhalb"), "{rel}: {msg}");
+        }
+        assert!(!e.outside("originals/none.pdf") && !e.exists("originals/none.pdf"));
     }
 
     #[test]

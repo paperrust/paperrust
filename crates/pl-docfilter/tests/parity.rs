@@ -233,7 +233,7 @@ async fn rust(pool: &sqlx::PgPool, user: &pl_authz::User, q: &str) -> Outcome {
         &FilterOpts { include_granted: true, perm_codename: None, parent_field: None },
     ));
     let (sql, values) = sel.build_sqlx(PostgresQueryBuilder);
-    match sqlx::query_with(&sql, values).fetch_all(pool).await {
+    match sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(pool).await {
         Ok(rows) => Outcome::Ids(rows.iter().map(|r| r.get::<i32, _>(0) as i64).collect()),
         Err(e) => Outcome::Error(500, Value::String(format!("{e}: {sql}"))),
     }

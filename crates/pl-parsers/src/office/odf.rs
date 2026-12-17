@@ -21,12 +21,13 @@ pub fn extract(data: &[u8], mime_type: &str, limits: &Limits, deadline: Deadline
     let content = zip.read("content.xml")?;
     let mut out = TextSink::new(limits.max_text_chars);
     let spreadsheet = mime_type == "application/vnd.oasis.opendocument.spreadsheet";
-    content_text(&content, spreadsheet, limits, deadline, &mut out)?;
+    let r = content_text(&content, spreadsheet, limits, deadline, &mut out);
+    let truncated = out.truncation(r)?;
     let (metadata, created) = match zip.read_opt("meta.xml")? {
         Some(m) => meta(&m, mime_type, limits)?,
         None => (vec![("Content-Type".to_owned(), mime_type.to_owned())], None),
     };
-    Ok(OfficeContent { text: out.buf, metadata, created })
+    Ok(OfficeContent { text: out.buf, metadata, created, truncated })
 }
 
 struct Cell {
@@ -63,7 +64,11 @@ fn content_text(xml: &[u8], spreadsheet: bool, limits: &Limits, deadline: Deadli
                     (Some(NS_TEXT), "s") => {
                         let n: usize = attr(attrs, Some(NS_TEXT), "c").and_then(|c| c.parse().ok()).unwrap_or(1);
                         if let Some(p) = paras.last_mut() {
-                            p.extend(std::iter::repeat_n(' ', n.min(1000)));
+                            let n = n.min(1000);
+                            if p.len() + n > limits.max_text_chars {
+                                return Err(ParseError::LimitExceeded("paragraph too long".into()));
+                            }
+                            p.extend(std::iter::repeat_n(' ', n));
                         }
                     }
                     (Some(NS_TEXT), "tab") => {
@@ -113,8 +118,14 @@ fn content_text(xml: &[u8], spreadsheet: bool, limits: &Limits, deadline: Deadli
                     (Some(NS_TEXT), "p") | (Some(NS_TEXT), "h") => {
                         let line = paras.pop().unwrap_or_default();
                         if let Some(parent) = paras.last_mut() {
+                            if parent.len() + line.len() > limits.max_text_chars {
+                                return Err(ParseError::LimitExceeded("paragraph too long".into()));
+                            }
                             parent.push_str(&line);
                         } else if let Some(c) = cells.last_mut() {
+                            if c.text.len() + line.len() + 1 > limits.max_text_chars {
+                                return Err(ParseError::LimitExceeded("table cell too long".into()));
+                            }
                             if !c.text.is_empty() {
                                 c.text.push(' ');
                             }
@@ -138,24 +149,51 @@ fn content_text(xml: &[u8], spreadsheet: bool, limits: &Limits, deadline: Deadli
                         if rc.is_empty() {
                             continue;
                         }
-                        let mut parts: Vec<&str> = Vec::new();
-                        for c in &rc {
-                            for _ in 0..c.repeat.clamp(1, MAX_REPEAT) {
-                                parts.push(&c.text);
+                        // PR-090: the repeated row is never materialised outside a budget. A top-level
+                        // row is written cell by cell into the bounded sink (which truncates); a row
+                        // of a nested table is sized first and refused if the enclosing cell would
+                        // grow beyond `max_text_chars` (repeat counts multiply across nesting levels).
+                        let rep = rep.clamp(1, MAX_REPEAT);
+                        if let Some(parent) = cells.last_mut() {
+                            let line_len = rc.iter().fold(0usize, |n, c| {
+                                n.saturating_add(c.text.len().saturating_add(1).saturating_mul(c.repeat.clamp(1, MAX_REPEAT)))
+                            });
+                            let grow = line_len.saturating_add(1).saturating_mul(rep);
+                            if parent.text.len().saturating_add(grow) > limits.max_text_chars {
+                                return Err(ParseError::LimitExceeded("table cell too long".into()));
                             }
-                        }
-                        let line = parts.join("\t");
-                        for _ in 0..rep.clamp(1, MAX_REPEAT) {
-                            if let Some(c) = cells.last_mut() {
-                                if !c.text.is_empty() {
-                                    c.text.push(' ');
+                            parent.text.reserve(grow);
+                            for _ in 0..rep {
+                                if !parent.text.is_empty() {
+                                    parent.text.push(' ');
                                 }
-                                c.text.push_str(&line);
-                            } else {
+                                let mut first = true;
+                                for c in &rc {
+                                    for _ in 0..c.repeat.clamp(1, MAX_REPEAT) {
+                                        if !first {
+                                            parent.text.push('\t');
+                                        }
+                                        first = false;
+                                        parent.text.push_str(&c.text);
+                                    }
+                                }
+                            }
+                        } else {
+                            for _ in 0..rep {
                                 if spreadsheet {
                                     out.push('\t')?;
                                 }
-                                push_line(out, &line)?;
+                                let mut first = true;
+                                for c in &rc {
+                                    for _ in 0..c.repeat.clamp(1, MAX_REPEAT) {
+                                        if !first {
+                                            out.push('\t')?;
+                                        }
+                                        first = false;
+                                        out.push_str(&c.text)?;
+                                    }
+                                }
+                                out.push('\n')?;
                             }
                         }
                     }
@@ -357,4 +395,67 @@ pub(crate) fn odp_slides(data: &[u8], limits: &Limits, deadline: Deadline) -> Re
         }
     }
     Ok(slides)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(inner: &str) -> String {
+        format!(
+            "<office:document-content xmlns:office=\"{NS_OFFICE}\" xmlns:text=\"{NS_TEXT}\" xmlns:table=\"{NS_TABLE}\">\
+             <office:body><office:text>{inner}</office:text></office:body></office:document-content>"
+        )
+    }
+
+    fn run(xml: &str, max: usize) -> (Result<()>, TextSink) {
+        let limits = Limits { max_text_chars: max, ..Limits::default() };
+        let mut out = TextSink::new(max);
+        let r = content_text(xml.as_bytes(), false, &limits, Deadline::from_limits(&limits), &mut out);
+        (r, out)
+    }
+
+    /// Unchanged output for ordinary tables: repeated cells and rows, nested table in a cell.
+    #[test]
+    fn table_rows_and_repeats_keep_their_text() {
+        let xml = body(
+            "<table:table><table:table-row table:number-rows-repeated=\"2\">\
+             <table:table-cell table:number-columns-repeated=\"2\"><text:p>a</text:p></table:table-cell>\
+             <table:table-cell><text:p>b</text:p><text:p>c</text:p></table:table-cell>\
+             <table:table-cell/></table:table-row>\
+             <table:table-row><table:table-cell><text:p>x</text:p>\
+             <table:table><table:table-row table:number-rows-repeated=\"2\"><table:table-cell table:number-columns-repeated=\"2\">\
+             <text:p>n</text:p></table:table-cell></table:table-row></table:table>\
+             </table:table-cell></table:table-row></table:table>",
+        );
+        let (r, out) = run(&xml, 1 << 20);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(out.buf, "a\ta\tb c\na\ta\tb c\nx n\tn n\tn\n");
+    }
+
+    /// PR-090: repeat attributes multiplied across nesting levels stay inside the text budget.
+    #[test]
+    fn nested_repeats_are_budgeted() {
+        // 4 levels, each 100 x 100: 10^8 copies per level without a budget
+        let mut inner = "<text:p>0123456789</text:p>".to_string();
+        for _ in 0..4 {
+            inner = format!(
+                "<table:table><table:table-row table:number-rows-repeated=\"100\">\
+                 <table:table-cell table:number-columns-repeated=\"100\">{inner}</table:table-cell>\
+                 </table:table-row></table:table>"
+            );
+        }
+        let (r, out) = run(&body(&inner), 4096);
+        assert!(matches!(r, Err(ParseError::LimitExceeded(_))), "{r:?}");
+        assert!(out.buf.len() <= 4096);
+        // one level at top level: truncated output through the sink
+        let xml = body(
+            "<table:table><table:table-row table:number-rows-repeated=\"100\">\
+             <table:table-cell table:number-columns-repeated=\"100\"><text:p>0123456789</text:p></table:table-cell>\
+             </table:table-row></table:table>",
+        );
+        let (r, out) = run(&xml, 4096);
+        assert_eq!(out.buf.len(), 4096);
+        assert_eq!(out.truncation(r).unwrap(), Some(crate::limits::Truncation::Text { limit: 4096 }));
+    }
 }

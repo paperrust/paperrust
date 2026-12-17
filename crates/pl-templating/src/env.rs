@@ -334,31 +334,52 @@ pub(crate) fn rewrite_operators(src: &str) -> Option<String> {
             let l = operand_left(&toks, k, level)?;
             let r = operand_right(&toks, k, level)?;
             let (a, b) = (toks[l].start, toks[r].end);
-            if busy.iter().any(|(s, e)| a < *e && *s < b) {
+            // PR-196: `busy` holds disjoint ranges, each around its own operator token, and the
+            // operators are visited left to right, so it is sorted by start and by end. The first
+            // range ending after `a` is the only one that has to be looked at (binary search
+            // instead of a scan over all ranges).
+            let first = busy.partition_point(|(_, e)| *e <= a);
+            if busy.get(first).is_some_and(|(s, _)| *s < b) {
                 continue;
             }
+            // disjoint from every earlier range and its operator is further right: goes last
             busy.push((a, b));
             picks.push((l, k, r, op));
         }
         if picks.is_empty() {
             return Some(cur);
         }
-        for (l, k, r, op) in picks.into_iter().rev() {
+        // PR-196: all replacements of this pass in one left-to-right copy (the picks are disjoint
+        // and sorted), instead of rebuilding the whole source once per replacement.
+        let mut next = String::with_capacity(cur.len() + picks.len() * 24);
+        let mut pos = 0usize;
+        for (l, k, r, op) in picks {
             let a = toks[l].start;
             let b = toks[r].end;
+            if a < pos {
+                return None;
+            }
             let left = &cur[a..toks[k].start];
             let right = &cur[toks[k].end..b];
-            let call = match op {
-                Op::Eq => format!("(__pl_eq(({left}),({right})))"),
-                Op::Ne => format!("(not __pl_eq(({left}),({right})))"),
-                Op::Add => format!("(__pl_add(({left}),({right})))"),
-                Op::Concat => format!("(__pl_concat(({left}),({right})))"),
-                Op::Mul => format!("(__pl_mul(({left}),({right})))"),
-                Op::Mod => format!("(__pl_mod(({left}),({right})))"),
-                Op::Pow => format!("(__pl_pow(({left}),({right})))"),
+            let (head, tail) = match op {
+                Op::Eq => ("(__pl_eq((", ")))"),
+                Op::Ne => ("(not __pl_eq((", ")))"),
+                Op::Add => ("(__pl_add((", ")))"),
+                Op::Concat => ("(__pl_concat((", ")))"),
+                Op::Mul => ("(__pl_mul((", ")))"),
+                Op::Mod => ("(__pl_mod((", ")))"),
+                Op::Pow => ("(__pl_pow((", ")))"),
             };
-            cur = format!("{}{}{}", &cur[..a], call, &cur[b..]);
+            next.push_str(&cur[pos..a]);
+            next.push_str(head);
+            next.push_str(left);
+            next.push_str("),(");
+            next.push_str(right);
+            next.push_str(tail);
+            pos = b;
         }
+        next.push_str(&cur[pos..]);
+        cur = next;
     }
     None
 }
@@ -526,6 +547,23 @@ mod tests {
         let src2 = "{{666666666+6-666666666666666666666+66666/66--2<222222222222266666666666660 }}";
         let _ = render(src2, Value::from(()));
         let _ = undeclared_variables(src2);
+    }
+
+    /// PR-196: many independent expressions are rewritten in one pass, with the same result as
+    /// rewriting each expression on its own.
+    #[test]
+    fn rewrite_many_independent_expressions() {
+        let one = "{{ a == b }}{{ c + d * e }}{% if x != 'y' %}z{% endif %}";
+        let single = rewrite_operators(one).unwrap();
+        let n = 2000;
+        let many = rewrite_operators(&one.repeat(n)).unwrap();
+        assert_eq!(many, single.repeat(n));
+        // an operand spanning earlier picks is still deferred to a later pass
+        let r = rewrite_operators("{{ a * b + c * d == e * f }}").unwrap();
+        assert!(!r.contains("==") && !r.contains('*') && !r.contains(" + "), "{r}");
+        assert_eq!(r.matches("__pl_mul").count(), 3);
+        assert_eq!(r.matches("__pl_add").count(), 1);
+        assert_eq!(r.matches("__pl_eq").count(), 1);
     }
 
     #[test]

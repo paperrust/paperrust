@@ -1,9 +1,10 @@
 // ASN label generator: API v2 /rs/api/v2/asn/… (crates/pl-api-v2/src/asn.rs, pl-labels) and
 // pure helpers (grid, occupied slots, job) – tested in asn.test.ts.
+import { withPrefix } from '../../../lib/script-prefix'
 import { api } from '../../../api/client'
 import { ApiError, getCookie } from '../../../api/v1'
 
-export const BASE = '/rs/api/v2/asn'
+export const BASE = withPrefix('/rs/api/v2/asn')
 
 export type CodeType = 'qr' | 'data_matrix' | 'code128'
 
@@ -100,6 +101,8 @@ export interface Collisions {
   documents: number[]
   documents_total: number
   printed: PrintedRange[]
+  /** numbers of the range are taken by documents the caller may not see (which ones is not told) */
+  documents_hidden?: boolean
 }
 
 export interface Preview {

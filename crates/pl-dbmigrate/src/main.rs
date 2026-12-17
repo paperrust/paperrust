@@ -187,6 +187,16 @@ async fn main() {
     }
     rep.finished = chrono::Utc::now().to_rfc3339();
     rep.duration_s = t0.elapsed().as_secs_f64();
+    if !rep.ok() {
+        // say what is actually known about the target, not a blanket "rolled back" (audit PR-376)
+        rep.target_state = Some(match (&opts.target, opts.mode) {
+            (Some(t), Mode::Migrate) => {
+                let start = if rep.target_empty_at_start == Some(true) { migrate::WriteStart::Started } else { migrate::WriteStart::NotStarted };
+                migrate::target_state_after_failure(t, start).await.text()
+            }
+            _ => "Ziel nicht verändert (nur gelesen).".into(),
+        });
+    }
 
     let text = rep.to_text();
     print!("{text}");

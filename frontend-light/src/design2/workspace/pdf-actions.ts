@@ -22,8 +22,8 @@ async function open(load: () => Promise<{ default: any }>, props: Record<string,
   return modals.open(C, props, opts)
 }
 
-/** Rotate, delete, reorder, split pages (PdfEditor) */
-export async function openPdfEditor(d: Document, done: (deletedOriginal: boolean) => void) {
+/** Rotate, delete, reorder, split pages (PdfEditor); `password` = the one entered in the preview of a protected PDF */
+export async function openPdfEditor(d: Document, done: (deletedOriginal: boolean) => void, password?: string) {
   const ref = await open(
     () => import('../../components/common/pdf-editor/PdfEditor.svelte'),
     {
@@ -31,6 +31,7 @@ export async function openPdfEditor(d: Document, done: (deletedOriginal: boolean
       btnCaption: t('common.proceed'),
       documentID: d.id,
       versionID: d.id,
+      password,
       onconfirm: async (setEnabled: SetEnabled, r: { operations: { page: number; rotate: number; doc: number }[]; deleteOriginal: boolean; updateDocument: boolean; includeMetadata: boolean }) => {
         setEnabled(false)
         try {

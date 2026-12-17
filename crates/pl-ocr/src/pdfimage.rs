@@ -9,8 +9,12 @@ use std::io::Write as _;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
-/// Upper limit for decoded image data (protection against decompression bombs).
-pub const MAX_DECODED: usize = 512 * 1024 * 1024;
+/// Upper limit for decoded image data per filter layer (protection against decompression bombs).
+/// AUD-1c: 256 MiB (was 512 MiB). The largest images real scans produce stay below it: A4 at
+/// 600 dpi RGB is 104 MB, A3 at 600 dpi RGB 209 MB, A4 at 1200 dpi gray 139 MB; 128 MiB would cut
+/// off the A3/600 dpi colour scan. An image above the limit is left unchanged by the callers
+/// (colour conversion, optimisation, PDF/A cleanup), nothing is lost.
+pub const MAX_DECODED: usize = 256 * 1024 * 1024;
 
 /// Color space of an image (simplified).
 #[derive(Debug, Clone, PartialEq)]

@@ -267,6 +267,14 @@ Aufbewahrung (z. B. 7 täglich/4 wöchentlich), Ziel auf externem Laufwerk, Wied
 | SQLite / MariaDB / MySQL / PostgreSQL von **v3.0.0 bis v3.4.2** | Erst-Start „Bestehende Datenbank übernehmen“: Quell-URL (+ optional alter `MEDIA_ROOT`) | **umgesetzt (D2)**: `paperrust-migrate-db` (liegt im Paket) **vor** `migrate` in die leere DB, als Anwendungsrolle, URLs nur über `PAPERRUST_MIGRATE_SOURCE/TARGET` (nicht in der Prozessliste), Ausgabe `logs/migrate-db.log` + Bericht `logs/migrate-db-report.json`; Medienordner wird ohne Überschreiben kopiert; Index wird neu aufgebaut |
 | PostgreSQL älterer Version (Fall des Nutzers: 3.1.3, PG 17.4, Docker) | wie oben (postgres://…) – kein Zwischenschritt über 3.4.2 | **umgesetzt (2026-11-10)**: fehlende Migrationen ab 3.0.0 werden beim Kopieren nachgeholt (`pl-dbmigrate/src/catchup.rs`, docs/MIGRATION.md#bestand); 2.x weiter nur über Export |
 
+**Schutz der lokalen Datenbank bei „Bestehende Datenbank übernehmen“** (`apps/desktop/src/supervisor.rs`):
+Die Übernahme ersetzt die lokale Datenbank. Sie wird abgelehnt, sobald die lokale Datenbank schon Inhalt
+hat – auch ohne Benutzer und Dokumente, z. B. Tags, Workflows oder Mail-Konten aus einem abgebrochenen
+Import; schlägt die Prüfung selbst fehl, gilt das als „Inhalt vorhanden“. Dann wird nichts verändert
+(Meldung „Datenbank-Umzug abgelehnt …“). Vor dem Ersetzen schreibt der Supervisor immer eine Sicherung
+nach `backups/<Zeitstempel>-vor-datenbank-umzug/paperrust.pgdump`; ohne diese Sicherung wird nichts
+gelöscht. Der Datenbankweg selbst ist nicht gegen eine echte Datenbank getestet (nur die SQL-Bausteine).
+
 Erst-Start-Wahl (Tauri-Formular, Konsole: Menü 1/2/3, ohne Dialog: `PAPERRUST_DESKTOP_IMPORT=<Ordner|ZIP>`
 bzw. `PAPERRUST_DESKTOP_IMPORT_DB=<URL>` + `PAPERRUST_DESKTOP_IMPORT_MEDIA`) erscheint nur, solange
 die Datenbank weder Benutzer (außer `AnonymousUser`) noch Dokumente hat – ein fehlgeschlagener
@@ -641,6 +649,7 @@ die Bundle-Typ-Kennung ergänzt).
 | WebView2 | Bootstrapper wird bei Bedarf still geladen (Windows 11: vorhanden) |
 | Sprache | Deutsch + Englisch, Lizenzseite = GPL-3.0 |
 | Stilles Installieren/Deinstallieren | `setup.exe /S /D=<Ordner>`, `uninstall.exe /S` (geprüft: 34 s, 8 390 Dateien, 498,8 MB; Deinstallation entfernt Programmordner + Registry-Eintrag, **Daten bleiben**) |
+| Schutz fremder Ordner | Der Installer (NSIS, `apps/desktop/pack/installer-hooks.nsh`) schreibt nach der Installation die Kennzeichen-Datei `.paperrust-install` in den Programmordner. Die sechs Programm-Unterordner `light`, `static`, `pgsql`, `tesseract`, `pdfium`, `fonts` räumt er bei Update und Deinstallation nur weg, wenn der Ordner nachweislich PaperRust gehört (Kennzeichen-Datei, oder Hauptprogramm + `uninstall.exe`, oder der Registry-Eintrag des Installers nennt diesen Ordner). Ohne Nachweis wird nichts entfernt; enthält der gewählte Zielordner dann schon einen dieser sechs Unterordner, bricht die Installation mit einer Meldung ab und ändert nichts (anderen Ordner wählen). Nicht mit einem gebauten Installer nachgeprüft |
 | Signatur | **keine** – SmartScreen warnt beim ersten Start („Weitere Informationen → Trotzdem ausführen“) |
 | MSI | seit 0.1.1 zusätzlich (`pack.ps1 -Msi`, Tauri-Bundler mit WiX, Sprache en-US): `PaperRust-<ver>-windows-x64.msi`, pro Rechner nach `%ProgramFiles%\PaperRust Desktop\` (UAC), gleicher Datenordner. Grund: der ArtCraft Launcher installiert nur MSI (Linux: deb/rpm/Flatpak/AppImage) und prüft gegen `SHA256SUMS.txt` des Releases |
 | Linux deb/rpm | seit 0.1.1 (`apps/desktop/pack/linux-pkg.sh` nach `pack.sh`): portabler Baum unverändert unter `/opt/paperrust/`, `/usr/bin/paperrust` → `PaperRust.sh`, Startmenü-Eintrag + Symbol; Fenster-Bibliotheken (WebKitGTK 4.1) nur empfohlen, ohne sie öffnet der Browser; rpm ohne automatische Abhängigkeiten (mitgelieferte PostgreSQL/Tesseract-Bibliotheken). Geprüft im Ubuntu-24.04-Container (Installieren, Start über `paperrust`, Dateiliste rpm) |

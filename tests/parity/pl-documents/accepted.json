@@ -13,6 +13,30 @@
    "a": 1195,
    "b": 1201,
    "target": "b"
+  },
+  {
+   "name": "selection-data-foreign-ids-400",
+   "reason": "Audit PR-101 (2026-11-29), bewusst: POST /api/documents/selection_data/ mit ids, die es gibt, die der Aufrufer aber nicht sehen darf. upstream antwortet 403 \"Insufficient permissions\" (und verrät damit, dass die id existiert); PaperRust prüft Existenz und Sichtbarkeit in einer Zählung und antwortet wie bei fehlenden ids: 400 {\"documents\":[\"Some documents in documents don't exist or were specified twice.\"]}. Nur bei genau diesem Statuspaar; fehlt das Modellrecht (noperm), bleibt es auf beiden Seiten 403. Blind eingetragen (kein Paritätslauf seit der Änderung).",
+   "ref": "docs/contract/pl-documents.md#known-differences (15. Audit 2026-11-29, selection_data does not tell missing from foreign ids, PR-101)",
+   "case": "documents.selection_data@user1/*",
+   "kind": [
+    "status",
+    "header",
+    "body-kind",
+    "body",
+    "missing",
+    "extra",
+    "value",
+    "type",
+    "length",
+    "key-order"
+   ],
+   "path": "\\$status|header:.*|\\$body|\\$(\\..*)?",
+   "status": {
+    "a": 403,
+    "b": 400
+   },
+   "target": "b"
   }
  ]
 }

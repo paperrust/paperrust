@@ -1,6 +1,7 @@
 // Port of services/websocket-status.service.ts + services/upload-documents.service.ts:
 // upload via POST /api/documents/post_document/ (progress via XHR upload event like Angular
 // HttpEventType.UploadProgress), processing status via the websocket /ws/status/.
+import { withPrefix } from '../lib/script-prefix'
 import { api } from '../api/client'
 import { msg, t } from '../lib/i18n'
 import { session } from './settings.svelte'
@@ -181,7 +182,7 @@ export class ConsumerStatusState {
       return
     }
     const proto = location.protocol == 'https:' ? 'wss:' : 'ws:'
-    this.open(`${proto}//${location.host}/ws/status/`)
+    this.open(`${proto}//${location.host}${withPrefix('/ws/status/')}`)
   }
 
   private scheduleRetry() {

@@ -1,10 +1,11 @@
 // Folder view (PaperRust only): client of /rs/api/v2/folders (crates/pl-api-v2/src/folders.rs, contract
 // docs/contract/pl-api-v2.md "Ordner") and pure tree helpers. A document lies in at most one folder; no folder =
 // "Unsorted". The document list itself stays the v1 list with the filters folder__id / folder__isnull.
+import { withPrefix } from '../../lib/script-prefix'
 import { getCookie } from '../../api/v1'
 import { errorText } from './roles'
 
-const BASE = '/rs/api/v2/folders'
+const BASE = withPrefix('/rs/api/v2/folders')
 
 export interface Folder {
   id: number

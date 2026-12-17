@@ -24,7 +24,7 @@ use sqlx::{PgConnection, Row};
 
 async fn ids(conn: &mut PgConnection, q: &SelectStatement) -> Vec<i64> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values)
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values)
         .fetch_all(&mut *conn)
         .await
         .unwrap_or_else(|e| panic!("{e}: {sql}"))
@@ -35,7 +35,7 @@ async fn ids(conn: &mut PgConnection, q: &SelectStatement) -> Vec<i64> {
 
 async fn count(conn: &mut PgConnection, q: &SelectStatement) -> i64 {
     let (sql, values) = pl_core::pagination::count_statement(q).build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).fetch_one(&mut *conn).await.map(|r| r.get::<i64, _>(0)).expect("count")
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *conn).await.map(|r| r.get::<i64, _>(0)).expect("count")
 }
 
 fn leaf(col: TextCol, lookup: TextLookup, v: &str) -> Pred {
@@ -129,7 +129,7 @@ async fn insert_copy(conn: &mut PgConnection, from: i64, content: &str, root: Op
          SELECT {list}, $2, md5(random()::text), $3 FROM documents_document WHERE id = $1 RETURNING id"
     );
     let id: i32 =
-        sqlx::query_scalar(&sql).bind(from as i32).bind(content).bind(root.map(|r| r as i32)).fetch_one(&mut *conn).await.expect("insert");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(from as i32).bind(content).bind(root.map(|r| r as i32)).fetch_one(&mut *conn).await.expect("insert");
     i64::from(id)
 }
 

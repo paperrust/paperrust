@@ -31,7 +31,15 @@ const STOP_PREFIXES: &[&str] =
     &["scan", "img", "image", "doc", "document", "dokument", "file", "datei", "untitled", "pdf", "page", "seite", "export"];
 
 type CacheKey = (i64, i64, u32);
-static CACHE: Mutex<Option<HashMap<CacheKey, (Instant, Value)>>> = Mutex::new(None);
+
+/// A cached answer and the visibility it was computed for ([`visibility_fingerprint`]).
+struct Cached {
+    at: Instant,
+    visibility: String,
+    body: Value,
+}
+
+static CACHE: Mutex<Option<HashMap<CacheKey, Cached>>> = Mutex::new(None);
 
 #[derive(serde::Deserialize, Default)]
 pub struct SuggestQuery {
@@ -104,10 +112,12 @@ pub async fn list(State(st): State<AppState>, who: Who, Query(q): Query<SuggestQ
     let limit: usize = parse_param(q.limit.as_deref(), "limit", 30, |n| (1..=100).contains(n))?;
     let refresh = matches!(q.refresh.as_deref(), Some("true" | "1" | "yes"));
     let key: CacheKey = (user.id, min_docs, (min_share * 1000.0).round() as u32);
-    if !refresh && let Some(v) = cache_get(&key) {
+    let mut conn = st.db().acquire().await?;
+    // PR-010: a cached answer is only good for the documents and objects the user may see *now*.
+    let visibility = visibility_fingerprint(&mut conn, user).await?;
+    if !refresh && let Some(v) = cache_get(&key, &visibility) {
         return Ok(json_resp(StatusCode::OK, &with_limit(v, limit, true)));
     }
-    let mut conn = st.db().acquire().await?;
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     sqlx::query("SET LOCAL statement_timeout = '20s'").execute(&mut *tx).await?;
     let patterns = find_patterns(&mut tx, user, min_docs, min_share).await?;
@@ -149,7 +159,7 @@ pub async fn list(State(st): State<AppState>, who: Who, Query(q): Query<SuggestQ
         "min_documents": min_docs,
         "min_share": min_share,
     });
-    cache_put(key, body.clone());
+    cache_put(key, visibility, body.clone());
     Ok(json_resp(StatusCode::OK, &with_limit(body, limit, false)))
 }
 
@@ -161,20 +171,48 @@ fn with_limit(mut v: Value, limit: usize, cached: bool) -> Value {
     v
 }
 
-fn cache_get(k: &CacheKey) -> Option<Value> {
-    let g = CACHE.lock().ok()?;
-    let (at, v) = g.as_ref()?.get(k)?;
-    (at.elapsed() < TTL).then(|| v.clone())
+/// What `user` may see right now, as a short text: per set (documents, tags, correspondents,
+/// document types, storage paths) the number of visible rows and two sums over their ids. Any
+/// withdrawn or added share, owner change, group change or new/deleted row changes it, and a
+/// cached answer computed for another value is not served (PR-010). One query, far cheaper than
+/// the pattern search itself.
+pub async fn visibility_fingerprint(conn: &mut PgConnection, user: &User) -> AResult<String> {
+    let none = Default::default();
+    let sets = [
+        pl_authz::objects::permitted_document_ids(Some(user), "view_document", false),
+        pl_authz::objects::permitted_object_ids(Some(user), &pl_authz::models::TAG, "view_tag", &none),
+        pl_authz::objects::permitted_object_ids(Some(user), &pl_authz::models::CORRESPONDENT, "view_correspondent", &none),
+        pl_authz::objects::permitted_object_ids(Some(user), &pl_authz::models::DOCUMENT_TYPE, "view_documenttype", &none),
+        pl_authz::objects::permitted_object_ids(Some(user), &pl_authz::models::STORAGE_PATH, "view_storagepath", &none),
+    ];
+    let parts: Vec<String> = sets
+        .iter()
+        .map(|q| {
+            format!(
+                "(SELECT count(*)::text || ':' || coalesce(sum(s.id::bigint), 0)::text || ':' || \
+                 coalesce(sum(hashint4(s.id::int4)::bigint), 0)::text FROM ({}) s)",
+                q.to_string(PostgresQueryBuilder)
+            )
+        })
+        .collect();
+    let sql = format!("SELECT concat_ws('|', {})", parts.join(", "));
+    Ok(sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(&*sql)).fetch_one(&mut *conn).await?)
 }
 
-fn cache_put(k: CacheKey, v: Value) {
+fn cache_get(k: &CacheKey, visibility: &str) -> Option<Value> {
+    let g = CACHE.lock().ok()?;
+    let c = g.as_ref()?.get(k)?;
+    (c.at.elapsed() < TTL && c.visibility == visibility).then(|| c.body.clone())
+}
+
+fn cache_put(k: CacheKey, visibility: String, body: Value) {
     if let Ok(mut g) = CACHE.lock() {
         let m = g.get_or_insert_with(HashMap::new);
-        m.retain(|_, (at, _)| at.elapsed() < TTL);
+        m.retain(|_, c| c.at.elapsed() < TTL);
         if m.len() >= MAX_CACHE {
             m.clear();
         }
-        m.insert(k, (Instant::now(), v));
+        m.insert(k, Cached { at: Instant::now(), visibility, body });
     }
 }
 
@@ -223,7 +261,7 @@ pub async fn find_patterns(conn: &mut PgConnection, user: &User, min_docs: i64, 
     ];
     for (kind, sql, tags) in specs {
         let sql = if tags { format!("{sql} AND {inbox_free}") } else { sql };
-        for r in sqlx::query(&sql).bind(min_docs).bind(min_share).fetch_all(&mut *conn).await? {
+        for r in sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(min_docs).bind(min_share).fetch_all(&mut *conn).await? {
             out.push(Pattern {
                 kind,
                 from_id: Some(i64::from(r.try_get::<i32, _>(0)?)),
@@ -241,7 +279,7 @@ pub async fn find_patterns(conn: &mut PgConnection, user: &User, min_docs: i64, 
          SELECT x.p, x.to_id, x.k, tot.n FROM x JOIN tot USING (p) WHERE x.k::float8 / tot.n >= $2 AND NOT (x.p = ANY($3))"
     );
     let stop: Vec<String> = STOP_PREFIXES.iter().map(|s| s.to_string()).collect();
-    for r in sqlx::query(&fsql).bind(min_docs).bind(min_share).bind(&stop).fetch_all(&mut *conn).await? {
+    for r in sqlx::query(sqlx::AssertSqlSafe(&*fsql)).bind(min_docs).bind(min_share).bind(&stop).fetch_all(&mut *conn).await? {
         let p: String = r.try_get(0)?;
         if p.chars().count() > 64 {
             continue;
@@ -440,5 +478,26 @@ mod tests {
         ];
         sort_patterns(&mut v);
         assert_eq!(v.iter().map(|p| p.from_id.unwrap()).collect::<Vec<_>>(), vec![3, 2, 1]);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    /// PR-010: an answer cached for one visibility is not served once the visibility changed
+    /// (share withdrawn, owner changed, ...), and is served again only for the same one.
+    #[test]
+    fn cache_hit_needs_the_same_visibility() {
+        let key: CacheKey = (-4711, 5, 900);
+        cache_put(key, "3:6:10|1:1:1".into(), json!({"items": [{"key": "correspondent_tag:1:2"}]}));
+        assert!(cache_get(&key, "3:6:10|1:1:1").is_some());
+        assert!(cache_get(&key, "2:3:7|1:1:1").is_none(), "one document less visible");
+        assert!(cache_get(&key, "3:6:10|0:0:0").is_none(), "the tag is no longer visible");
+        assert!(cache_get(&(-4712, 5, 900), "3:6:10|1:1:1").is_none(), "other user");
+        // the recomputed answer replaces the old one
+        cache_put(key, "2:3:7|1:1:1".into(), json!({"items": []}));
+        assert_eq!(cache_get(&key, "2:3:7|1:1:1"), Some(json!({"items": []})));
+        assert!(cache_get(&key, "3:6:10|1:1:1").is_none());
     }
 }

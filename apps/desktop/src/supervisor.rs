@@ -333,6 +333,15 @@ impl SwitchCheck {
         let verdict = j["verdict"].as_str().filter(|v| matches!(*v, "OK" | "WARN" | "FAIL")).unwrap_or(by_exit).to_string();
         let mut summary: Vec<String> =
             j["summary"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        // Audit PR-026: `verify --api-temp-token` no longer borrows an existing API token. After
+        // taking over a paperless-ngx whose administrators all have a token it therefore cannot
+        // run the API sample and reports exactly one WARN for that. Counts, files and checksums
+        // were still compared; the first start accepts this result instead of showing a warning
+        // the user cannot act on.
+        if verdict == "WARN" && only_sample_skipped(&j) {
+            summary.push(SAMPLE_SKIPPED_NOTE.into());
+            return Self { verdict: "OK".into(), summary, report };
+        }
         // the first findings (WARN/FAIL) in addition, at most three
         if let Some(f) = j["findings"].as_array() {
             for x in f.iter().filter(|x| matches!(x["level"].as_str(), Some("WARN" | "FAIL"))).take(3) {
@@ -343,6 +352,37 @@ impl SwitchCheck {
         }
         Self { verdict, summary, report }
     }
+}
+
+/// Note shown instead of the WARN line when only the API sample could not run (PR-026).
+const SAMPLE_SKIPPED_NOTE: &str = "Hinweis: Die zusätzliche Stichprobe über die Programmschnittstelle wurde ausgelassen, weil alle      Administratoren bereits einen eigenen API-Token haben und dieser dafür nicht verwendet wird. Anzahlen, Dateien und      Prüfsummen wurden verglichen.";
+
+/// Reason code by which `paperrust-migrate-db` (crates/pl-dbmigrate/src/api.rs
+/// `REASON_NO_TEMP_TOKEN`, report field `spot_check.reason`) says that it created no temporary
+/// token because every active superuser already has one. A stable code of the report format; the
+/// message text beside it may be reworded.
+const SAMPLE_REFUSED_REASON: &str = "no_temp_token";
+
+/// Is the refused API sample (PR-026) the only reason for the WARN verdict? True only if the
+/// sample ended with exactly that refusal and no step, count or other finding is WARN or FAIL.
+fn only_sample_skipped(j: &serde_json::Value) -> bool {
+    let bad = |v: &serde_json::Value| matches!(v["level"].as_str(), Some("WARN" | "FAIL"));
+    let list = |key: &str| j[key].as_array().cloned().unwrap_or_default();
+    let spot = &j["spot_check"];
+    if spot["status"].as_str() != Some("error") || spot["reason"].as_str() != Some(SAMPLE_REFUSED_REASON) {
+        return false;
+    }
+    if j["interrupted"].as_bool() == Some(true) || list("steps").iter().any(bad) || list("counts").iter().any(bad) {
+        return false;
+    }
+    // the detail list is bounded; the totals are complete
+    let total = |level: &str| j["findings_total"][level].as_u64();
+    if total("FAIL").is_some_and(|n| n > 0) || total("WARN").is_some_and(|n| n > 1) {
+        return false;
+    }
+    let findings = list("findings");
+    let flagged: Vec<&serde_json::Value> = findings.iter().filter(|f| bad(f)).collect();
+    flagged.len() == 1 && flagged[0]["level"].as_str() == Some("WARN") && flagged[0]["area"].as_str() == Some("API")
 }
 
 pub struct Supervisor {
@@ -379,6 +419,65 @@ const BACKUP_SHUTDOWN_WAIT: Duration = Duration::from_secs(300);
 /// Do not repeat invalid first-start inputs (e.g. from the environment) endlessly.
 const MAX_SETUP_ATTEMPTS: u32 = 5;
 
+/// Tables that only ever hold content created by a user, an import or the running server – never
+/// rows seeded by `manage migrate` or written by the supervisor itself during the first start
+/// (that is why `paperrust_setting`, the role/grant seed tables and the Django bookkeeping tables
+/// are not listed). A row in any of them means the database is in use, even without users and
+/// documents (audit PR-078). Only fixed identifiers: the names go into SQL text.
+const USER_CONTENT_TABLES: &[&str] = &[
+    "documents_tag",
+    "documents_correspondent",
+    "documents_documenttype",
+    "documents_storagepath",
+    "documents_customfield",
+    "documents_customfieldinstance",
+    "documents_note",
+    "documents_savedview",
+    "documents_sharelink",
+    "documents_sharelinkbundle",
+    "documents_workflow",
+    "documents_workflowtrigger",
+    "documents_workflowaction",
+    "documents_uisettings",
+    "paperless_mail_mailaccount",
+    "paperless_mail_mailrule",
+    "paperless_mail_processedmail",
+    "auth_group",
+    "authtoken_token",
+    "account_emailaddress",
+    "socialaccount_socialaccount",
+    "socialaccount_socialapp",
+    "mfa_authenticator",
+    "paperrust_folder",
+    "paperrust_role_assignment",
+    "paperrust_device_token",
+    "paperrust_scanner",
+    "paperrust_scan_device",
+];
+
+/// Which of [`USER_CONTENT_TABLES`] exist in schema `public` (comma-separated, may be empty).
+fn content_tables_sql() -> String {
+    let names: Vec<String> = USER_CONTENT_TABLES.iter().map(|t| format!("'{t}'")).collect();
+    format!(
+        "SELECT coalesce(string_agg(tablename, ','), '') FROM pg_catalog.pg_tables \
+         WHERE schemaname = 'public' AND tablename IN ({})",
+        names.join(", ")
+    )
+}
+
+/// Answer of [`content_tables_sql`] → the known tables among it (anything else is dropped, so
+/// only fixed identifiers reach [`content_probe_sql`]).
+fn existing_content_tables(listed: &str) -> Vec<&'static str> {
+    let got: Vec<&str> = listed.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    USER_CONTENT_TABLES.iter().copied().filter(|t| got.contains(t)).collect()
+}
+
+/// Number of the given tables with at least one row (`LIMIT 1` per table: no full count).
+fn content_probe_sql(tables: &[&'static str]) -> String {
+    let parts: Vec<String> = tables.iter().map(|t| format!("(SELECT count(*) FROM (SELECT 1 FROM public.\"{t}\" LIMIT 1) s)")).collect();
+    format!("SELECT {}", parts.join(" + "))
+}
+
 /// Everything a backup needs – independent of the `Supervisor`, so it can run as its own task
 /// alongside the running server.
 #[derive(Clone)]
@@ -408,23 +507,114 @@ impl BackupJob {
     }
 }
 
-/// Copy a folder recursively; existing target files are kept (no overwriting). Symlinks
-/// are skipped. Returns: number of copied files.
-pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
-    let mut n = 0;
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let ty = e.file_type()?;
-        let dst = to.join(e.file_name());
-        if ty.is_dir() {
-            n += copy_tree(&e.path(), &dst)?;
-        } else if ty.is_file() && !dst.exists() {
-            std::fs::copy(e.path(), &dst)?;
-            n += 1;
+/// Absolute, normalized form of `p` that also works for paths that do not exist yet: the
+/// nearest existing ancestor is canonicalized, the rest is appended with `.`/`..` resolved.
+/// Same as `pl_dbmigrate::assist::resolve_path` (the desktop crate does not depend on it).
+fn resolve_path(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut norm = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::CurDir => {}
+            other => norm.push(other.as_os_str()),
         }
     }
-    Ok(n)
+    let mut base = norm.as_path();
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(mut c) = std::fs::canonicalize(base) {
+            for name in rest.iter().rev() {
+                c.push(name);
+            }
+            return c;
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                base = parent;
+            }
+            _ => return norm,
+        }
+    }
+}
+
+/// `to` is `from` itself or lies below it: the copy would descend into its own target without
+/// end. Compared after resolving symlinks and `..`; `to` may not exist yet.
+fn target_inside_source(from: &Path, to: &Path) -> bool {
+    resolve_path(to).starts_with(resolve_path(from))
+}
+
+/// Copy one file via a temporary file in the target folder and rename it afterwards, so an
+/// interruption never leaves a partial file under the final name.
+fn copy_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dst.with_file_name(format!(".{name}.paperrust-part"));
+    if let Err(e) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // flush to disk before the rename makes the file visible under its final name
+    if let Err(e) = std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, dst).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Copy a folder recursively; symlinks are skipped. An existing target file with the same size
+/// is kept (no overwriting); one with a different size is the remainder of an interrupted run
+/// and gets replaced. Every file is written to a temporary name first and renamed afterwards
+/// (same rules as `pl_dbmigrate::assist::copy_tree_progress`). A target inside the source is
+/// refused before anything is created. Returns: number of copied (new or replaced) files.
+pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<u64> {
+    fn walk(from: &Path, to: &Path) -> std::io::Result<u64> {
+        let mut n = 0;
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            let ty = e.file_type()?;
+            let dst = to.join(e.file_name());
+            if ty.is_dir() {
+                n += walk(&e.path(), &dst)?;
+            } else if ty.is_file() {
+                match std::fs::symlink_metadata(&dst) {
+                    Ok(m) if m.is_file() && m.len() == e.metadata()?.len() => {}
+                    Ok(m) if m.is_file() => {
+                        copy_file_atomic(&e.path(), &dst)?;
+                        n += 1;
+                    }
+                    Ok(_) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!("{} ist im Ziel keine Datei", dst.display()),
+                        ));
+                    }
+                    Err(_) => {
+                        copy_file_atomic(&e.path(), &dst)?;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        Ok(n)
+    }
+    if target_inside_source(from, to) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Ziel-Medienordner {} liegt im Quell-Medienordner {} – bitte einen Ordner außerhalb wählen",
+                to.display(),
+                from.display()
+            ),
+        ));
+    }
+    walk(from, to)
 }
 
 impl Supervisor {
@@ -452,14 +642,16 @@ impl Supervisor {
             notices.push(w);
         }
         let mut dirty = false;
-        if !cfg.setup.home_protected {
-            match crate::perms::protect_home(&paths.home) {
-                Ok(()) => {
+        // Checked on every start, not only once: the stored flag travels with a copied or moved
+        // data directory, the access list does not (audit PR-079).
+        match crate::perms::ensure_private(&paths.home) {
+            Ok(_) => {
+                if !cfg.setup.home_protected {
                     cfg.setup.home_protected = true;
                     dirty = true;
                 }
-                Err(e) => notices.push(format!("Rechte für {} ließen sich nicht einschränken: {e}", paths.home.display())),
             }
+            Err(e) => notices.push(format!("Rechte für {} ließen sich nicht einschränken: {e}", paths.home.display())),
         }
         // D-N3: configuration from before the application role → generate the password now.
         if cfg.database.app_password.is_empty() {
@@ -673,6 +865,19 @@ impl Supervisor {
         Ok((tables, data))
     }
 
+    /// Number of [`USER_CONTENT_TABLES`] that exist and hold at least one row. Errors are passed
+    /// on (the caller must not replace anything then).
+    async fn other_user_content(&self, pg: &PgCluster) -> Result<i64> {
+        let db = &self.cfg.database.name;
+        let listed = pg.query_scalar(db, &content_tables_sql()).await?;
+        let existing = existing_content_tables(&listed);
+        if existing.is_empty() {
+            return Ok(0);
+        }
+        let n = pg.query_scalar(db, &content_probe_sql(&existing)).await?;
+        n.parse::<i64>().map_err(|_| DesktopError::Postgres("Inhaltsprüfung der Datenbank lieferte keine Zahl".into()))
+    }
+
     /// Step 3c: first-start choice, only for a database without users/documents.
     async fn first_start_choice(&mut self, pg: &PgCluster, prompt: &dyn AdminPrompt) -> Result<Option<SetupChoice>> {
         if self.cfg.setup.superuser_created {
@@ -702,8 +907,24 @@ impl Supervisor {
             // An earlier first start has already run `migrate` but created nothing
             // (checked: no users, no documents). paperrust-migrate-db requires an empty
             // target → recreate the schema (as cluster superuser, owner application role).
+            //
+            // "No users, no documents" is not "empty": tags, workflows, mail accounts … may exist
+            // (e.g. from an import that stopped halfway). Such a target is never replaced; any
+            // failure of the check counts as "content present".
+            let content = self.other_user_content(pg).await?;
+            if content > 0 {
+                return Err(DesktopError::Other(format!(
+                    "Datenbank-Umzug abgelehnt: die lokale Datenbank enthält bereits Daten ({content} Tabellen mit Inhalt, \
+                     z. B. Tags, Workflows oder Mail-Konten) und wird nicht ersetzt. Es wurde nichts verändert."
+                )));
+            }
+            // The complete target state is saved before the replacing step; without a dump
+            // nothing is dropped.
+            let keep = self.paths.backups.join(format!("{}-vor-datenbank-umzug", backup_stamp()));
+            crate::perms::create_private_dir(&keep).map_err(crate::io_err(format!("{} anlegen", keep.display())))?;
             let db = &self.cfg.database;
-            tracing::warn!(tables, "leeres, schon migriertes Schema wird für den Datenbank-Umzug neu angelegt");
+            pg.dump(&db.name, &keep.join("paperrust.pgdump")).await?;
+            tracing::warn!(tables, backup = %keep.display(), "leeres, schon migriertes Schema wird für den Datenbank-Umzug neu angelegt");
             pg.run_script(&db.name, &format!("DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION \"{}\";", db.app_user))
                 .await?;
         }
@@ -1306,6 +1527,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn content_check_uses_only_known_tables() {
+        // PR-078: tags or workflows without users/documents still count as content.
+        let sql = content_tables_sql();
+        assert!(sql.contains("'documents_tag'") && sql.contains("'documents_workflow'") && sql.contains("'paperless_mail_mailaccount'"));
+        // rows the first start writes itself must not block the choice
+        for seeded in ["paperrust_setting", "django_migrations", "auth_permission", "paperrust_role", "auth_user"] {
+            assert!(!USER_CONTENT_TABLES.contains(&seeded), "{seeded}");
+        }
+        // only fixed identifiers reach the probe, whatever the server answered
+        assert_eq!(existing_content_tables(""), Vec::<&str>::new());
+        assert_eq!(existing_content_tables("documents_tag, auth_group"), vec!["documents_tag", "auth_group"]);
+        assert_eq!(existing_content_tables("documents_tag,x\"; DROP TABLE y; --,nope"), vec!["documents_tag"]);
+        let probe = content_probe_sql(&existing_content_tables("documents_tag,auth_group"));
+        assert_eq!(
+            probe,
+            "SELECT (SELECT count(*) FROM (SELECT 1 FROM public.\"documents_tag\" LIMIT 1) s) + \
+             (SELECT count(*) FROM (SELECT 1 FROM public.\"auth_group\" LIMIT 1) s)"
+        );
+        for t in USER_CONTENT_TABLES {
+            assert!(t.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "{t}");
+        }
+    }
+
+    #[test]
     fn switch_check_reads_report() {
         let d = tempfile::tempdir().unwrap();
         // no report: verdict from the exit code of `verify`
@@ -1325,6 +1570,39 @@ mod tests {
         assert_eq!(c.summary, vec!["Dokumente: alle 204 übernommen", "Tags: alle 20 übernommen", "WARN: Vorschaubild fehlt"]);
         assert_eq!(c.report.as_deref(), Some(d.path().join("umstieg-bericht.html").as_path()));
         assert_eq!(SwitchCheck::running().verdict, "RUNNING");
+    }
+
+    /// Audit PR-026: the sample is refused because every superuser already has a token – the only
+    /// WARN of an otherwise clean report is accepted; any other warning keeps the verdict.
+    #[test]
+    fn switch_check_accepts_refused_api_sample() {
+        let refused = "Stichprobe über API v1 nicht möglich: jeder aktive Superuser im Ziel hat bereits einen API-Token; ein bestehender Token wird nicht verwendet";
+        let report = |extra_finding: &str, spot_reason: &str, step_level: &str| {
+            format!(
+                r#"{{"verdict":"WARN","summary":["Dokumente: alle 204 übernommen"],
+                   "steps":[{{"level":"{step_level}","step":"Dateien des Ziels","message":"x"}}],
+                   "counts":[{{"object":"documents","level":"OK"}}],
+                   "spot_check":{{"status":"error","message":"reworded text","reason":"{spot_reason}"}},
+                   "findings_total":{{"WARN":{n}}},
+                   "findings":[{{"level":"WARN","area":"API","message":"{refused}"}}{extra_finding}]}}"#,
+                n = if extra_finding.is_empty() { 1 } else { 2 }
+            )
+        };
+        let check = |text: String| {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("umstieg-bericht.json"), text).unwrap();
+            SwitchCheck::from_report(d.path(), Some(3))
+        };
+        let c = check(report("", "no_temp_token", "OK"));
+        assert_eq!(c.verdict, "OK");
+        assert_eq!(c.summary, vec!["Dokumente: alle 204 übernommen", SAMPLE_SKIPPED_NOTE]);
+        // a second warning, a warning step, or a sample that failed for another reason stay WARN
+        let other = r#",{"level":"WARN","area":"Dateien","message":"Vorschaubild fehlt"}"#;
+        assert_eq!(check(report(other, "no_temp_token", "OK")).verdict, "WARN");
+        assert_eq!(check(report("", "no_temp_token", "WARN")).verdict, "WARN");
+        let c = check(report("", "api_unreachable", "OK"));
+        assert_eq!(c.verdict, "WARN");
+        assert!(c.summary.iter().any(|l| l.starts_with("WARN: Stichprobe")), "{:?}", c.summary);
     }
 
     fn c(u: &str, e: &str, p: &str) -> AdminCredentials {
@@ -1463,6 +1741,51 @@ mod tests {
         assert_eq!(copy_tree(&a, &b).unwrap(), 1);
         assert_eq!(std::fs::read_to_string(b.join("x.txt")).unwrap(), "alt");
         assert_eq!(std::fs::read_to_string(b.join("documents/originals/0001.pdf")).unwrap(), "neu");
+        // no temporary files are left behind
+        assert!(!b.join("documents/originals/.0001.pdf.paperrust-part").exists());
+    }
+
+    #[test]
+    fn copy_tree_refuses_target_inside_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("media");
+        std::fs::create_dir_all(a.join("documents")).unwrap();
+        std::fs::write(a.join("documents/0001.pdf"), "x").unwrap();
+        for to in [a.clone(), a.join("copy"), a.join("documents/../copy"), a.join("new/deeper")] {
+            let err = copy_tree(&a, &to).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{}", to.display());
+        }
+        // nothing was created inside the source
+        assert!(!a.join("copy").exists() && !a.join("new").exists());
+        // a sibling folder is fine, also when written with `..`
+        assert_eq!(copy_tree(&a, &a.join("../media-copy")).unwrap(), 1);
+        assert!(dir.path().join("media-copy/documents/0001.pdf").exists());
+    }
+
+    #[test]
+    fn copy_tree_replaces_partial_file_from_interrupted_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("big.pdf"), "complete content").unwrap();
+        // remainder of an interrupted copy under the final name (old behaviour kept it forever)
+        std::fs::write(b.join("big.pdf"), "compl").unwrap();
+        assert_eq!(copy_tree(&a, &b).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(b.join("big.pdf")).unwrap(), "complete content");
+        // second run: same size, kept, nothing copied
+        assert_eq!(copy_tree(&a, &b).unwrap(), 0);
+        assert!(!b.join(".big.pdf.paperrust-part").exists());
+    }
+
+    #[test]
+    fn copy_tree_rejects_directory_in_place_of_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(b.join("x.pdf")).unwrap();
+        std::fs::write(a.join("x.pdf"), "x").unwrap();
+        assert_eq!(copy_tree(&a, &b).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
     }
 
     #[tokio::test]

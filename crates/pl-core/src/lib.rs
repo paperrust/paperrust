@@ -49,6 +49,7 @@ pub mod datetime;
 pub mod dbconn;
 pub mod error;
 pub mod filters;
+mod html_entities;
 pub mod json;
 /// Continuously updated configuration (settings from the UI, docs/SETTINGS.md).
 pub mod live;
@@ -57,6 +58,8 @@ pub mod locale;
 #[allow(dead_code)]
 mod locale_formats;
 pub mod markers;
+/// Bounded concurrency for expensive request work (503 when a limit stays full).
+pub mod overload;
 pub mod pagination;
 pub mod pyjson;
 pub mod pyrepr;

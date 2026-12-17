@@ -1021,3 +1021,48 @@ fn test_w9_jinja2_extras() {
     assert_eq!(r("{{ {'k': 'v', 'n': none} | xmlattr | trim }}"), "k=\"v\".pdf");
     assert!(r("{{ lipsum(1, false, 3, 5) }}").ends_with(".pdf"));
 }
+
+
+/// PR-195: lipsum bounds paragraph count, word range and total work before generating; an empty
+/// or negative word range with a huge paragraph count fails fast instead of looping.
+#[test]
+fn test_lipsum_limits() {
+    let d = doc(7, "a b");
+    let r = |f: &str| generate_filename(&d, GenerateOptions::default(), &opts(Some(f)));
+    let started = std::time::Instant::now();
+    for t in [
+        "{{ lipsum(1000000000000, false, -5, 0) }}",
+        "{{ lipsum(900000, false, -5, 0) }}",
+        "{{ lipsum(10000, false, 0, 1000) }}",
+        "{{ lipsum(1, false, 0, 9000000000000000000) }}",
+        "{{ lipsum(9223372036854775807, false, 1, 9223372036854775807) }}",
+    ] {
+        // a failing filename template falls back to the default name, it never hangs or aborts
+        let _ = r(t);
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(crate::env::render("{{ lipsum(1000000000000, false, -5, 0) }}", minijinja::Value::from(())).is_err());
+    assert!(crate::env::render("{{ lipsum(10000, false, 0, 1000) }}", minijinja::Value::from(())).is_err());
+    assert!(crate::env::render("{{ lipsum(3, false, 2, 6) }}", minijinja::Value::from(())).is_ok());
+    assert!(crate::env::render("{{ lipsum(2, false, -5, 0) }}", minijinja::Value::from(())).is_ok());
+}
+
+/// PR-454: padding widths that are not representable or over the byte budget are template
+/// errors before any allocation, also with multi-byte fill characters.
+#[test]
+fn test_padding_width_limits() {
+    let e = |t: &str| crate::env::render(t, minijinja::Value::from(()));
+    for t in [
+        "{{ 'a'.ljust(9223372036854775807, '\u{1F600}') }}",
+        "{{ 'a'.rjust(4611686018427387904, '\u{1F600}') }}",
+        "{{ 'a'.center(4611686018427387905, '\u{e4}') }}",
+        "{{ 'a'.ljust(6000000, '\u{1F600}') }}",
+        "{{ 'a'.zfill(9223372036854775807) }}",
+        "{{ 'a'|center(9223372036854775807) }}",
+        "{{ '{:\u{1F600}>9000000}'.format('a') }}",
+    ] {
+        assert!(matches!(e(t), Err(TemplateError::Security(_))), "{t}: {:?}", e(t).map(|s| s.len()));
+    }
+    assert_eq!(e("{{ 'a'.ljust(3, '\u{e4}') }}").unwrap(), "a\u{e4}\u{e4}");
+    assert_eq!(e("{{ 'a'.zfill(3) }}").unwrap(), "00a");
+}

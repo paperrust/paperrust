@@ -246,11 +246,29 @@ impl Crontab {
         None
     }
 
-    /// Next run after `last_run_at` as a UTC instant (local time in `tz`).
+    /// Next run after `last_run_at` as a UTC instant (local time in `tz`). Always strictly after
+    /// `last_run_at`.
+    ///
+    /// Lean finding Q-F1: in the repeated hour after a clock change (e.g. 02:00-03:00 on the last
+    /// Sunday of October in Europe) a local time has two instants and [`resolve_local`] gives the
+    /// first. With `last_run_at` in the second pass the next local minute resolved to an instant
+    /// **before** `last_run_at`, so the entry was due again right after every run (one enqueue per
+    /// tick, 10 ms apart, until the hour was over). Now: the earliest instant of the next matching
+    /// local minute that lies after `last_run_at`; if both are over, the search goes on from there.
     pub fn next_after(&self, last_run_at: DateTime<Utc>, tz: Tz) -> Option<DateTime<Utc>> {
-        let local = last_run_at.with_timezone(&tz).naive_local();
+        let mut local = last_run_at.with_timezone(&tz).naive_local();
+        // A repeated stretch of local time is a few hours at most; every round moves at least one
+        // minute forward.
+        for _ in 0..MAX_AMBIGUOUS_STEPS {
+            let next = self.next_local_after(local)?;
+            if let Some(t) = local_instants(tz, next).into_iter().find(|t| *t > last_run_at) {
+                return Some(t);
+            }
+            local = next;
+        }
+        // Not reachable with real time zone data; still never at or before `last_run_at`.
         let next = self.next_local_after(local)?;
-        Some(resolve_local(tz, next))
+        Some(resolve_local(tz, next).max(last_run_at + Duration::minutes(1)))
     }
 
     /// `crontab.is_due(last_run_at)` → `(due, seconds until the next run)`.
@@ -270,6 +288,21 @@ impl Crontab {
 
 fn secs(d: Duration) -> f64 {
     d.num_microseconds().map_or(d.num_seconds() as f64, |us| us as f64 / 1_000_000.0)
+}
+
+/// Upper bound of the search rounds in [`Crontab::next_after`] (minutes of repeated local time).
+const MAX_AMBIGUOUS_STEPS: usize = 4 * 24 * 60;
+
+/// All instants of a naive local time, ascending: one normally, two in a repeated hour (both
+/// passes), for a skipped time the one [`resolve_local`] gives.
+fn local_instants(tz: Tz, naive: NaiveDateTime) -> Vec<DateTime<Utc>> {
+    match tz.from_local_datetime(&naive) {
+        chrono::LocalResult::Ambiguous(a, b) => {
+            let (a, b) = (a.with_timezone(&Utc), b.with_timezone(&Utc));
+            vec![a.min(b), a.max(b)]
+        }
+        _ => vec![resolve_local(tz, naive)],
+    }
 }
 
 /// Naive local time → UTC like Python `datetime(..., tzinfo=ZoneInfo(tz))` with `fold=0`.
@@ -376,6 +409,37 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2024-01-01T13:15:00Z").unwrap().with_timezone(&Utc);
         // missed runs → due exactly once, next run from now
         assert_eq!(c.is_due(last, now, tz), (true, 2700.0));
+    }
+
+    /// Lean finding Q-F1: in the second pass of the repeated hour (2024-10-27 02:00-03:00 CET =
+    /// 01:00-02:00 UTC in Zurich) an entry that just ran must not be due again at the same instant;
+    /// its next run is the next matching minute of the same pass.
+    #[test]
+    fn repeated_hour_does_not_make_an_entry_due_again() {
+        let tz: Tz = "Europe/Zurich".parse().unwrap();
+        let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let c = Crontab::from_paperless("*/10 * * * *").unwrap();
+        let now = t("2024-10-27T01:30:00.250Z");
+        let next = c.next_after(now, tz).unwrap();
+        assert_eq!(next, t("2024-10-27T01:40:00Z"));
+        assert!(!c.is_due(now, now, tz).0, "just ran: not due again");
+        assert!(c.is_due(now, now, tz).1 > 0.0, "the wait until the next run is not zero");
+        // every instant of that day: the next run lies strictly after it
+        let mut u = t("2024-10-26T22:00:00Z");
+        while u < t("2024-10-27T04:00:00Z") {
+            for expr in ["*/10 * * * *", "5 */1 * * *", "30 2 * * *", "* * * * *"] {
+                let n = Crontab::from_paperless(expr).unwrap().next_after(u, tz).unwrap();
+                assert!(n > u, "{expr} after {u}: {n}");
+            }
+            u += Duration::seconds(97);
+        }
+        // first pass and normal days are unchanged (first instant of the local minute)
+        assert_eq!(c.next_after(t("2024-10-27T00:35:00Z"), tz).unwrap(), t("2024-10-27T00:40:00Z"));
+        assert_eq!(c.next_after(t("2024-10-26T23:55:00Z"), tz).unwrap(), t("2024-10-27T00:00:00Z"));
+        // a daily run inside the repeated hour happens once: after the first pass the next one is tomorrow
+        let daily = Crontab::from_paperless("30 2 * * *").unwrap();
+        assert_eq!(daily.next_after(t("2024-10-27T00:30:00.5Z"), tz).unwrap(), t("2024-10-28T01:30:00Z"));
+        assert_eq!(daily.next_after(t("2024-10-27T01:30:00.5Z"), tz).unwrap(), t("2024-10-28T01:30:00Z"));
     }
 
     #[test]

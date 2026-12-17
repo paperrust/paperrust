@@ -12,7 +12,9 @@ import { session, SETTINGS_KEYS } from './settings.svelte'
 import { router } from '../router.svelte'
 import { searchQueryFromRules, setSearchQuery } from './searchQuery'
 
-export const CURRENT_VIEW_CONFIG = 'document-list-service:currentViewConfig'
+import { CURRENT_VIEW_CONFIG, readListConfig } from './account-storage'
+
+export { CURRENT_VIEW_CONFIG }
 
 /** Fields of a saved view that applySavedViewConfig takes over */
 export interface SavedViewConfig {
@@ -70,25 +72,6 @@ export interface SelectionData {
   selected_custom_fields?: SelectionDataItem[]
 }
 
-function readStored(): Partial<{
-  currentPage: number
-  filterRules: FilterRule[]
-  sortField: string
-  sortReverse: boolean
-  displayMode: DisplayMode
-  displayFields: string[]
-}> {
-  try {
-    const s = JSON.parse(localStorage.getItem(CURRENT_VIEW_CONFIG) ?? 'null')
-    return s && typeof s === 'object' && !Array.isArray(s) ? s : {}
-  } catch {
-    try {
-      localStorage.removeItem(CURRENT_VIEW_CONFIG)
-    } catch {}
-    return {}
-  }
-}
-
 class ListViewState {
   documents = $state<Document[]>([])
   collectionSize = $state<number | null>(null)
@@ -111,7 +94,13 @@ class ListViewState {
   private rangeTo: number | null = null
 
   constructor() {
-    const s = readStored()
+    // lazily loaded after sign-in: the user is known; otherwise main.ts calls bind() before mounting
+    if (session.data) this.bind(session.data.user?.id)
+  }
+
+  /** Take over the stored default list state, but only the one written by this account (never another user's). */
+  bind(userId: number | null | undefined) {
+    const s = readListConfig(userId) as Partial<{ currentPage: number; filterRules: FilterRule[]; sortField: string; sortReverse: boolean; displayMode: DisplayMode; displayFields: string[] }>
     for (const k of ['currentPage', 'filterRules', 'sortField', 'sortReverse', 'displayMode', 'displayFields'] as const) {
       const v = s[k]
       if (v == null) continue
@@ -234,6 +223,7 @@ class ListViewState {
       localStorage.setItem(
         CURRENT_VIEW_CONFIG,
         JSON.stringify({
+          user: session.data?.user?.id ?? null,
           collectionSize: this.collectionSize,
           currentPage: this.currentPage,
           filterRules: this.filterRules,

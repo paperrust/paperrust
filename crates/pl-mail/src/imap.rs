@@ -183,7 +183,16 @@ struct Conn {
     read_only: bool,
     state: State,
     timeout: Duration,
+    /// Absolute deadline of the running command.
+    deadline: Option<tokio::time::Instant>,
+    /// Bytes the running command may still read (untagged responses included).
+    budget: usize,
 }
+
+/// Bytes one command of the connection test may read in total.
+const COMMAND_BUDGET: usize = 20 * 1024 * 1024;
+/// The whole connection test may take this many times the configured timeout.
+const TEST_DEADLINE_FACTOR: u32 = 3;
 
 /// Result of a command.
 struct Done {
@@ -253,6 +262,13 @@ fn fallback_item(line: &str) -> Item {
 }
 
 impl Conn {
+    /// Start the limits of one command: the per-read timeout alone restarts with every
+    /// untagged line, so a server that keeps talking would never let the command end.
+    fn begin_command(&mut self) {
+        self.deadline = Some(tokio::time::Instant::now() + self.timeout);
+        self.budget = COMMAND_BUDGET;
+    }
+
     /// Reads a complete response element.
     async fn read_item(&mut self) -> Result<Item, String> {
         loop {
@@ -293,9 +309,19 @@ impl Conn {
                 }
             }
             let mut chunk = [0u8; 8192];
+            let wait = match self.deadline {
+                Some(d) => {
+                    let left = d.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        return Err("socket timeout: command deadline exceeded".into());
+                    }
+                    left.min(self.timeout)
+                }
+                None => self.timeout,
+            };
             let n = {
                 let stream = &mut self.stream;
-                match tokio::time::timeout(self.timeout, stream.read(&mut chunk)).await {
+                match tokio::time::timeout(wait, stream.read(&mut chunk)).await {
                     Ok(Ok(n)) => n,
                     Ok(Err(e)) => return Err(format!("socket error: {e}")),
                     Err(_) => return Err("socket timeout".into()),
@@ -304,9 +330,10 @@ impl Conn {
             if n == 0 {
                 return Err("socket error: EOF".into());
             }
-            if self.buf.len() + n > 20 * 1024 * 1024 {
+            if self.buf.len() + n > 20 * 1024 * 1024 || n > self.budget {
                 return Err("got more than 20Mb bytes".into());
             }
+            self.budget -= n;
             self.buf.extend_from_slice(&chunk[..n]);
         }
     }
@@ -337,6 +364,7 @@ impl Conn {
         if self.bye {
             return Err("server closed connection".into());
         }
+        self.begin_command();
         let tag = self.next_tag();
         let mut line = format!("{tag} {cmd}").into_bytes();
         for a in args {
@@ -388,6 +416,7 @@ impl Conn {
 
     /// Read the greeting (`IMAP4._connect`).
     async fn greeting(&mut self) -> Result<(), String> {
+        self.begin_command();
         loop {
             match self.read_item().await? {
                 Item::Untagged { status: Some(Status::PreAuth), .. } => {
@@ -409,6 +438,7 @@ impl Conn {
         if self.bye {
             return true;
         }
+        self.begin_command();
         let tag = self.next_tag();
         if self.write_line(format!("{tag} LOGOUT").as_bytes()).await.is_err() {
             return self.bye;
@@ -536,6 +566,8 @@ async fn get_mailbox(acc: &TestAccount, opts: &ConnectOptions) -> Result<Conn, T
         read_only: false,
         state: State::NonAuth,
         timeout: opts.timeout,
+        deadline: None,
+        budget: COMMAND_BUDGET,
     };
     conn.greeting().await.map_err(TestError::Other)?;
     conn.load_capabilities().await.map_err(TestError::Other)?;
@@ -629,7 +661,22 @@ pub enum BeforeLogin {
 }
 
 /// Whole test: `with get_mailbox(...) as M: [refresh]; mailbox_login(M, account)`.
+///
+/// PaperRust: every command has an absolute deadline and a byte budget, and the whole test
+/// ends after [`TEST_DEADLINE_FACTOR`] × the configured timeout, so a server that never
+/// completes a command cannot hold the web request.
 pub async fn test_connection<F, Fut>(acc: TestAccount, opts: &ConnectOptions, before_login: F) -> Result<(), TestError>
+where
+    F: FnOnce(TestAccount) -> Fut,
+    Fut: std::future::Future<Output = BeforeLogin>,
+{
+    match tokio::time::timeout(opts.timeout * TEST_DEADLINE_FACTOR, test_connection_inner(acc, opts, before_login)).await {
+        Ok(r) => r,
+        Err(_) => Err(TestError::Other("connection test timed out".into())),
+    }
+}
+
+async fn test_connection_inner<F, Fut>(acc: TestAccount, opts: &ConnectOptions, before_login: F) -> Result<(), TestError>
 where
     F: FnOnce(TestAccount) -> Fut,
     Fut: std::future::Future<Output = BeforeLogin>,

@@ -75,6 +75,17 @@ for f in /usr/local/bin/paperrust /usr/local/bin/paperrust-pdftool /usr/local/bi
 	/usr/local/etc/rc.d/paperrust /usr/local/share/paperrust/static/base.css /usr/local/share/paperrust/light/index.html; do
 	[ -e "$f" ] || die "$f missing after pkg add"
 done
+# every license text the installed NOTICE points to is part of the installed package
+LIC=/usr/local/share/licenses/paperrust
+for f in LICENSE NOTICE crates/pl-pdftools/licenses/wordcraft/LICENSE-MIT \
+	crates/pl-pdftools/licenses/wordcraft/LICENSE-MIT-craft-libs \
+	crates/pl-pdftools/licenses/wordcraft/OFL-Inter.txt \
+	crates/pl-pdftools/licenses/wordcraft/OFL-JetBrainsMono.txt \
+	crates/pl-pdftools/licenses/wordcraft/OFL-SourceSans3.txt \
+	crates/pl-pdftools/licenses/wordcraft/OFL-SourceSerif4.txt \
+	crates/pl-pdftools/licenses/heic-rs/LICENSE-MIT crates/pl-pdftools/licenses/heic-rs/NOTICE; do
+	[ -s "$LIC/$f" ] || die "$LIC/$f missing after pkg add"
+done
 /usr/local/bin/paperrust --version
 tesseract --version | sed -n 1p
 tesseract --list-langs

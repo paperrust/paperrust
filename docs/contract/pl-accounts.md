@@ -44,6 +44,7 @@ Quelle: paperless-ngx v3.4.2 (`upstream/`), django-allauth **65.20.1** (`upstrea
 | `ALLAUTH_TRUSTED_PROXY_COUNT` / `…_CLIENT_IP_HEADER` | `PAPERLESS_ALLAUTH_TRUSTED_PROXY_COUNT` (Std. Anzahl `PAPERLESS_TRUSTED_PROXIES`), `PAPERLESS_ALLAUTH_TRUSTED_CLIENT_IP_HEADER` | Client-IP der Begrenzung |
 | `EMAIL_*` | `PAPERLESS_EMAIL_HOST/PORT/HOST_USER/HOST_PASSWORD/USE_TLS/USE_SSL/FROM`; `EMAIL_ENABLED = HOST != localhost or HOST_USER != ""` | SMTP |
 | `AUTO_LOGIN_USERNAME`, `PAPERLESS_ENABLE_HTTP_REMOTE_USER(_API)`, `PAPERLESS_HTTP_REMOTE_USER_HEADER_NAME` | | Middleware (siehe unten) |
+| `PAPERRUST_COOKIE_SECURE`, `PAPERRUST_SOCIALACCOUNT_ALLOW_INSECURE_HTTP` (PaperRust, beide Std. false) | `Settings::from_core` | `Secure`-Attribut aller Konto-Cookies; Klartext-HTTP zu Provider-Endpunkten außerhalb von Loopback (Known differences 23) |
 | `COOKIE_PREFIX` | `PAPERLESS_COOKIE_PREFIX` | `sessionid`, `csrftoken`, `django_language` mit Präfix; `messages` **ohne** Präfix |
 
 ## Gemeinsames Verhalten aller Seiten
@@ -62,10 +63,20 @@ Quelle: paperless-ngx v3.4.2 (`upstream/`), django-allauth **65.20.1** (`upstrea
 * **Sitzung schreiben** (`SessionMiddleware.process_response`, `cached_db`): nur wenn verändert
   und nicht leer; neue Schlüssel 32 Zeichen `[a-z0-9]`; Daten
   `signing.dumps(dict, salt="django.contrib.sessions.SessionStore", compress=True)` (JSON
-  kompakt, `ensure_ascii`); `expire_date = now + get_expiry_age()`; Cookie
+  kompakt, `ensure_ascii`); `expire_date = now + get_expiry_age()` (fehlendes/falsches
+  `_session_expiry`, also auch `set_expiry(0)` = „bis der Browser schließt“ → `SESSION_COOKIE_AGE`;
+  nur das Cookie wird dann ein Sitzungs-Cookie, die DB-Zeile bleibt normal gültig); Cookie
   `sessionid=<key>; expires=<http_date>; HttpOnly; Max-Age=<age>; Path=/; SameSite=Lax` bzw. ohne
   `expires`/`Max-Age` bei Browser-Ende; Cookie vorhanden + Sitzung leer → Lösch-Cookie
   (`=""; expires=Thu, 01 Jan 1970 …; Max-Age=0; Path=/; SameSite=Lax`). Antworten ≥ 500 speichern nicht.
+  Vorhandene Sitzung = `save(must_create=False)`: **nur `UPDATE`** (`pl_auth_api::session::save_row`);
+  ist die Zeile weg (paralleler Logout/`flush`), wird nichts geschrieben: `UpdateError` →
+  `SessionInterrupted` → Djangos 400-Seite ohne die Cookies der View (`SessionError::Interrupted`
+  in `web.rs::Ctx::finish`). Neue Schlüssel nur über `create` (keine gültige Sitzung) bzw.
+  `cycle_key`/`flush`. Bis 2026-11-27 speicherte Rust per `INSERT … ON CONFLICT DO UPDATE` und legte
+  einen per Logout gelöschten Schlüssel mit den alten Anmeldedaten wieder an; außerdem schrieb es bei
+  `set_expiry(0)` `expire_date = now` (Sitzung beim nächsten Request schon abgelaufen). Beides
+  behoben, Test `tests/session_races.rs` (`#[ignore]`, DB) und `session::tests::browser_close_keeps_server_side_age`.
 * **`login(request, user, backend)`**: Sitzung mit anderem Nutzer/Hash → `flush`, sonst
   `cycle_key` (Daten bleiben, z. B. `account_authentication_methods`), dann `_auth_user_id`
   (String), `_auth_user_backend`, `_auth_user_hash`; CSRF rotieren; `user_logged_in` →
@@ -478,13 +489,150 @@ urlencode(kwargs)`).
 21. **Geräte-Token nach Passwort-Reset widerrufen** (PaperRust-Erweiterung, Sicherheitsprüfung
     2026-11-19 F13): `set_password_form` (`/accounts/password/reset/key/…`) widerruft nach dem
     Speichern des neuen Passworts alle Geräte-Token (`prt_…`, `paperrust_device_token`) des
-    Nutzers (`pl_authz::device::revoke_all_for_user`). Der DRF-Token (`authtoken_token`) bleibt wie
+    Nutzers – seit 2026-11-27 in derselben Transaktion wie das Passwort-`UPDATE`
+    (`pl_auth_api::db::set_password_and_revoke`; vorher zwei getrennte Zugriffe, ein Fehler im zweiten
+    ließ die Token trotz neuem Passwort gültig). Der DRF-Token (`authtoken_token`) bleibt wie
     upstream bestehen.
 22. **Fehlertexte von OAuth2-Abrufen ohne URL** (Sicherheitsprüfung 2026-11-19 F14): `oauth2.rs`
     `get` entfernt die URL aus reqwest-Fehlern (`without_url`), weil der GitLab-Profilabruf das
     Zugangstoken wie allauth als `?access_token=` mitschickt und der Fehlertext über `auth_error` ins
     Log geht. Der Abruf selbst bleibt wie upstream (Query-Parameter). Test:
     `oauth2::tests::request_error_text_has_no_access_token`.
+23. **Audit 2026-11-29 (PR-033 … PR-407), bewusste Abweichungen von allauth/paperless-ngx:**
+    - **MFA-Zwischenstand an das Passwort gebunden** (PR-033): `perform_login` legt in
+      `Login.state["paperrust_password_binding"]` den Sitzungs-Hash (`_auth_user_hash`-Form) des beim
+      ersten Faktor geprüften Passworts ab. `/accounts/2fa/authenticate/` vergleicht ihn mit dem
+      aktuellen Stand; nach einem Passwortwechsel wird der geparkte Login verworfen (302 zur
+      Anmeldeseite). Geparkte Logins ohne den Eintrag (vor dem Update begonnen, höchstens 15 min alt)
+      laufen weiter. allauth kennt die Bindung nicht.
+    - **Passwort-Reset genau einmal** (PR-034): das neue Passwort wird mit
+      `UPDATE … WHERE id = $2 AND password = <Stand des geprüften Schlüssels>` geschrieben, zusammen
+      mit dem Widerruf der Geräte-Token. Trifft das keine Zeile (überholter Schlüssel, zweites
+      Formular), erscheint die „ungültiger Link“-Seite. upstream: letzter Schreiber gewinnt.
+    - **Größengrenze für Provider-Antworten** (PR-035): Discovery, Token, UserInfo und Profile höchstens
+      1 MiB (`oidc::MAX_PROVIDER_RESPONSE`), geprüft beim Lesen; darüber Login-Fehlerseite.
+    - **Remote-User nur mit API-Schalter unter `/api/`** (PR-036): wie upstream
+      `HttpRemoteUserMiddleware.__call__` – enthält der Pfad `/api/` und ist nur
+      `PAPERLESS_ENABLE_HTTP_REMOTE_USER` (nicht `…_API`) gesetzt, wird der Header nicht ausgewertet
+      (`Settings::remote_user_applies`). Vorher wirkte der Frontend-Schalter auch auf `/api/auth/*`
+      (Fehler im Nachbau). Mit nur dem API-Schalter wirkt die Middleware wie upstream auf allen Pfaden.
+    - **Mail-Links an `PAPERLESS_URL` gebunden** (PR-037): Bestätigungslink, Reset-Link der
+      „Konto existiert bereits“-Mail und Signup-Link der „Unknown Account“-Mail nutzen bei gesetzter
+      `PAPERLESS_URL` diesen Ursprung (`emailaddr::mail_link`), wie schon der Reset-Link. upstream
+      nimmt für diese drei den Host der Anfrage. Ohne `PAPERLESS_URL` unverändert. Der OAuth-Callback
+      bleibt beim Host der Anfrage.
+    - **UserInfo nur mit gleichem `sub` wie das ID-Token** (PR-170, OIDC Core 5.3.2): liegen beide
+      vor, muss `userinfo.sub` vorhanden, nicht leer und gleich `id_token.sub` sein; sonst
+      Login-Fehlerseite vor Kontoauswahl und Gruppenabgleich. allauth vergleicht nicht.
+    - **HTTPS für Provider-Endpunkte** (PR-171): Discovery, Token-Austausch, UserInfo und die
+      Profilabrufe der OAuth2-Anbieter nur über `https://`; `http://` nur zu Loopback (`localhost`,
+      `127.0.0.0/8`, `::1`) oder mit `PAPERRUST_SOCIALACCOUNT_ALLOW_INSECURE_HTTP=true`. Weiterleitungen
+      auf unverschlüsselte Ziele werden nicht verfolgt. Die Prüfung erfolgt vor dem Senden von Code,
+      PKCE-Verifier und Client-Secret. **Wer einen IdP im LAN über `http://` betreibt, muss den
+      Schalter setzen.** Der Autorisierungs-Endpunkt (Browser-Weiterleitung) wird nicht geprüft.
+    - **`exp` im ID-Token Pflicht** (PR-173): fehlend, `null`, nicht numerisch oder abgelaufen →
+      „Invalid id_token“. PyJWT prüft `exp` nur, wenn vorhanden.
+    - **Mailadressen ohne Steuerzeichen** (PR-361): alle Formulare und Provider-Daten prüfen zusätzlich
+      `mail::address_is_safe` (keine Steuerzeichen/Zeilenumbrüche, keine `<`/`>`, Domain nur aus
+      Buchstaben, Ziffern, `-`, `.`, vollständiger zitierter Lokalteil). `mail::send` lehnt solche
+      Empfänger ab, Kopfzeilen werden einzeilig geschrieben. Djangos `EmailValidator` lässt im
+      zitierten Lokalteil Steuerzeichen zu.
+    - **Recovery-Codes schließen bei defektem Datensatz** (PR-362): ohne `migrated_codes` muss `seed`
+      aus mindestens 40 Hex-Zeichen bestehen und `used_mask` eine Zahl mit höchstens 10 Bits sein,
+      sonst wird kein Code akzeptiert (Warnung im Log). allauth rechnet mit dem, was da steht.
+    - **`Secure`-Cookies schaltbar** (PR-363): `PAPERRUST_COOKIE_SECURE=true` hängt `; Secure` an
+      `sessionid`, `csrftoken` und `messages` (alle Schreib- und Löschpfade der Kontoseiten).
+      Standard aus (wie upstream, das kein `SESSION_COOKIE_SECURE` setzt). Die v1-Sitzungspfade in
+      pl-auth-api und HSTS gehören nicht zu diesem Crate.
+    - **SMTP-Antworten begrenzt** (PR-364): Zeile ≤ 2048 Byte, Antwort ≤ 256 Zeilen und ≤ 64 KiB;
+      darüber bricht der Versand mit Fehler ab (nur Log, wie jeder Mailfehler).
+    - **Zurückgezogene Adressen ohne Reset-Link** (PR-365): eine `account_emailaddress`-Zeile zählt
+      beim Passwort-Reset nur, wenn sie der Profiladresse (`auth_user.email`) entspricht oder die
+      Primärzeile des Nutzers noch der Profiladresse entspricht (allauth-Normalzustand). Wurde die
+      Profiladresse ersetzt oder geleert, bekommen die alten Zeilen keinen Link mehr
+      (`reset::recovery_address_valid`). allauth wertet jede Zeile.
+    - **Rate-Limit ohne Sperrschlüssel** (PR-366): statt `cache.add("<key>:lock")` + ungeprüftem
+      Löschen wird jede Änderung eines Zählers als Vergleichen-und-Setzen gegen den gelesenen Wert
+      geschrieben (`ratelimit::update_history`); ein verzögerter Schreiber verliert und liest neu.
+      Kommt binnen 1 s kein Schreibvorgang durch, gilt der Versuch als begrenzt.
+    - **Adressvergleich ohne Groß-/Kleinschreibung in SQL** (PR-375): Suchen in
+      `account_emailaddress.email` und `auth_user.email` nutzen `lower(email) = <kleingeschrieben>`
+      (Reset, Eindeutigkeit, Bestätigung, Login per Provider-Adresse), auch für bereits gespeicherte
+      gemischt geschriebene Werte.
+    - **SSO-Gruppenabgleich atomar unter Zeilensperre** (PR-382/PR-383): `sync_social_groups` sperrt
+      die Nutzerzeile (`SELECT … FOR UPDATE`, derselbe Vertrag wie `lock_user_row` in pl-auth-api),
+      liest `is_active`/Flags unter der Sperre und schreibt Gruppen und Flags in einer Transaktion;
+      jedes Flag einzeln und nur, wenn die Zuordnung es ändert. upstream speichert ohne Sperre.
+    - **Gruppen-Claim als Objekt** (PR-407): ein Schlüssel zählt nur bei Wert `true`/`"true"` oder
+      nicht leerem Objekt/Liste (Rollen-Maps wie bei Zitadel); `false`, `null`, Zahlen, anderer Text
+      und leere Container verleihen nichts. In Listen zählen nur Text- und Zahleinträge. upstream
+      nimmt jeden Schlüssel unabhängig vom Wert.
+    - **`jti`-Sperre im geschützten Cache-Bereich** (PR-384): Schlüssel
+      `paperrust:once:oidc-jti:<sha256(iss, jti)>` (`pl_core::cache::GUARDED_ONCE_PREFIX`; bis
+      2026-11-29 unter `allauth:rl:`) statt `jwt:iss=…,jti=…` – dadurch immer in
+      `paperrust_cache` (alle Instanzen) und nicht verdrängbar bis zum Ablauf des Tokens. Ein Token,
+      das unmittelbar vor dem Update eingelöst wurde, ist unter dem alten Schlüssel vermerkt.
+    - **Hash-Upgrade nur auf dem geprüften Hash** (PR-019): auch der Formularweg (`auth.rs`
+      `check_password_with_setter`) schreibt über `user::update_password_if_unchanged`; wurde das
+      Passwort inzwischen geändert, bleibt der neuere Hash stehen. Django schreibt ohne Vergleich.
+    - **Betreff-Präfix einstellbar** (PR-367): `PAPERRUST_EMAIL_SUBJECT_PREFIX` (Umgebung oder in der
+      Oberfläche gespeichert, beim Senden gelesen) ersetzt das `[<Seitenname>] ` vor dem Betreff der
+      Konto-Mails; endet der Wert nicht mit Leerraum, wird ein Leerzeichen angehängt; leerer Wert =
+      kein Präfix; nicht gesetzt = wie bisher `[<Seitenname>] `. `mail::prefixed_subject`, Test
+      `mail::tests::subject_prefix_setting`.
+    - **`expires_in` außerhalb des Wertebereichs** (PR-072): ein Anbieter-Wert, der kein Datum mehr
+      ergibt, führt zur 500-Seite (wie Pythons `OverflowError`) statt zu einem Absturz des Handlers.
+      Test `socialaccount::tests::token_expiry_out_of_range`.
+    - **SSO-Übernahme per Adresse widerruft Geräte-Token** (PR-404): wird dabei das lokale Passwort
+      unbrauchbar gemacht (lokale Adresse unbestätigt), werden in derselben Transaktion die
+      Geräte-Token (`prt_…`) des Kontos widerrufen. upstream kennt keine Geräte-Token.
+    - **Erstregistrierung unter der Sperre erneut geprüft** (PR-405): ist nach
+      `first_install_locked` die Erstinstallation vorbei und `ACCOUNT_ALLOW_SIGNUPS` aus, wird nichts
+      angelegt und die „Registrierung geschlossen“-Seite gezeigt. upstream legt das Konto an.
+    - **Social-Signup in einer Transaktion** (PR-406): Nutzer, `socialaccount_socialaccount`,
+      `account_emailaddress`, Standardgruppen und Gruppenabgleich werden gemeinsam bestätigt; bei
+      einem Fehler bleibt nichts zurück. upstream/allauth: mehrere Schritte nach dem Speichern des
+      Nutzers.
+24. **Audit 2026-12 (Befunde B, C), bewusste Abweichungen von allauth:**
+    - **Ein MFA-Budget für alle Zugänge** (Befund B): der Zähler `mfa-auth-user-<uid>` der
+      Anmeldeseite (`clean_code`, `login_failed` `5/300s/key`) ist derselbe Cache-Eintrag, den
+      `/api/token/` und `POST /rs/api/v2/auth/devices` vor jedem Codevergleich verbrauchen
+      (`pl_auth_api::mfa_budget`). Fünf Fehlversuche in 300 s, egal wo, sperren den zweiten Faktor
+      überall bis zum Ablauf; ein richtiger Code leert den Zähler. allauth zählt nur die eigene Seite.
+      Tests `ratelimit::tests::mfa_budget_is_shared_with_the_token_api`,
+      `ratelimit::tests::mfa_budget_counts_across_entry_points`.
+    - **Passwort-Reset: Ratenschlüssel normalisiert** (Befund C): der `key`-Teil von
+      `reset_password` (`5/m/key`) nutzt `reset::reset_rate_key` (getrimmt, klein, lokaler Teil bis
+      zum ersten `+`), sodass `opfer+1@host`, `opfer+2@host`, … einen Zähler teilen. Die Mail geht
+      weiter an die eingegebene Adresse. allauth nutzt die Adresse selbst. Test
+      `reset::tests::reset_rate_key_is_normalised`.
+    - **Passwort-Reset: Obergrenze je Instanz** (Befund C): höchstens 100 ausgehende Reset-Mails
+      (inkl. „unbekanntes Konto“-Mails) je Stunde für die ganze Instanz
+      (`reset::RESET_MAIL_GLOBAL_RATE` = `100/h/key`, fester Schlüssel, gleicher Rate-Limit-Mechanismus,
+      Aktion `reset_password_mail_global`). Ist sie erreicht, antwortet die Seite genau wie bei Erfolg
+      (Weiterleitung auf „Mail gesendet“), schickt aber nichts und schreibt eine Warnung ins Log (ohne
+      Adresse). Fest eingebaut, keine Einstellung. Test `reset::tests::global_reset_mail_cap`.
+      Hinweis: `PAPERLESS_ACCOUNT_EMAIL_UNKNOWN_ACCOUNTS` bleibt wie upstream standardmäßig an (Mail
+      auch an unbekannte Adressen); ob das so bleibt, entscheidet der Eigentümer.
+
+25. **DoS audit 2026-12, deliberate differences from upstream:**
+    - **One hash run per login attempt** (`auth::authenticate`): the allauth step reuses the
+      ModelBackend result for the same account row (incl. the inactive-user stash) instead of checking
+      the password a second time; an unknown name costs one dummy hash instead of two. Known and
+      unknown names keep the same response time. All hashes (login, reset, signup) go through the
+      bounded hashing slots of pl-authz; when they stay full the page answers **503** ("Service
+      Unavailable (503)", `Retry-After: 2`, `web::BUSY`) instead of a wrong-password message. Test
+      `auth::hash_run_tests::allauth_step_reuses_same_row_result`.
+    - **Social login rate limit**: the login start (`POST /accounts/<provider>/login/`) and every
+      callback (`/accounts/.../login/callback/`, also GET) use allauth's `login` rate (`30/m/ip`,
+      `views::limit_any_method_or_429`) – one social login costs two of the 30. upstream has no limit
+      there. Over the limit: 429 page as the login form.
+    - **OIDC discovery cache**: the discovery document is reused per URL for 10 minutes
+      (`oidc::DISCOVERY_TTL`, at most 64 URLs, expired entries first, then the oldest evicted; failures
+      are not cached; `openid_configuration_overrides` applied on every call). upstream fetches it on
+      every login start and callback. A changed provider configuration is seen after at most 10 minutes
+      (or a restart). The provider HTTP client is built once per `ALLOW_INSECURE_HTTP` value and reused.
+      Tests `oidc::discovery_cache_tests::*`.
 
 ## Eigene Konto-Seiten (seit 2026-11-14)
 

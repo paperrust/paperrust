@@ -233,7 +233,7 @@ async fn exists(conn: &mut PgConnection, table: &str, id: i64) -> Result<bool, s
         return Ok(false);
     }
     let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = $1)");
-    sqlx::query_scalar(&sql).bind(id as i32).fetch_one(&mut *conn).await
+    sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(id as i32).fetch_one(&mut *conn).await
 }
 
 /// `PrimaryKeyRelatedField(allow_null=…)` incl. `'' → None`.
@@ -430,7 +430,7 @@ async fn validate_set_permissions_conn(
             };
             let valid: Vec<i32> = ids.iter().flatten().filter_map(|i| i32::try_from(*i).ok()).collect();
             let sql = format!("SELECT id FROM {table} WHERE id = ANY($1) ORDER BY id");
-            let found: Vec<i32> = sqlx::query_scalar(&sql).bind(&valid).fetch_all(&mut *conn).await?;
+            let found: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(&valid).fetch_all(&mut *conn).await?;
             if found.len() != ids.len() {
                 return Ok(Err(msg(message)));
             }
@@ -678,6 +678,13 @@ pub async fn validate_cfi(
                 if !permitted_change_all(conn, user, &p32).await? {
                     return Err(denied());
                 }
+                // Audit PR-400 (contract "Known differences"): store and link what was checked.
+                // The check above accepts every value Django's `id__in` accepts ("7", 7.0, true);
+                // upstream then stores the raw list, and the back-link code only understands JSON
+                // integers – a link given as "7" was saved one-sided, and changing 7 to "7"
+                // removed the existing back-link. From here on the value is the list of integer
+                // ids, for the source field and for both directions of the link.
+                value = Some(doclink_value(&parsed));
             }
             "date" => match drf_date(&v) {
                 Ok(d) => value = Some(Value::String(d.format("%Y-%m-%d").to_string())),
@@ -687,6 +694,18 @@ pub async fn validate_cfi(
         }
     }
     Ok(Ok(CfItem { field, value }))
+}
+
+/// A `documentlink` value as stored: JSON list of integer document ids (audit PR-400).
+pub(crate) fn doclink_value(ids: &[i64]) -> Value {
+    Value::Array(ids.iter().map(|i| Value::from(*i)).collect())
+}
+
+/// The document ids of a stored `documentlink` value. Rows written before PR-400 (or by
+/// paperless-ngx) may hold ids in another JSON form Django accepted; they are read the same way
+/// the validator reads them, so such a link is still found and removed on the other side.
+pub(crate) fn doclink_ids(value: &Value) -> Vec<i64> {
+    value.as_array().map(|a| a.iter().filter_map(|v| drf::django_int_lookup(v).ok().flatten()).collect()).unwrap_or_default()
 }
 
 /// Python `==` between option id and value (number == number, string == string).
@@ -715,7 +734,7 @@ async fn permitted_change_all(conn: &mut PgConnection, user: &CurrentUser, ids: 
         .limit(1)
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_optional(&mut *conn).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *conn).await?;
     Ok(row.is_none())
 }
 
@@ -811,6 +830,25 @@ pub fn uri_validator(value: &str) -> Result<(), String> {
         return Err(format!("Unable to parse URI {value}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod doclink_tests {
+    use super::*;
+
+    /// Audit PR-400: what the validator accepts is turned into integer ids once; the same list
+    /// is stored and linked back.
+    #[test]
+    fn document_ids_are_normalised_to_integers() {
+        let accepted = json!(["7", 8, true]);
+        let ids = doclink_ids(&accepted);
+        assert_eq!(ids, vec![7, 8, 1]);
+        assert_eq!(doclink_value(&ids), json!([7, 8, 1]));
+        // number → string change of the same id is no change of the link set
+        assert_eq!(doclink_ids(&json!([7])), doclink_ids(&json!(["7"])));
+        assert!(doclink_ids(&Value::Null).is_empty());
+        assert!(doclink_ids(&json!("7")).is_empty());
+    }
 }
 
 #[cfg(test)]

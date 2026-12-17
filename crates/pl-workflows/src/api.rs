@@ -30,6 +30,15 @@ async fn conn(state: &AppState) -> Result<sqlx::pool::PoolConnection<sqlx::Postg
     state.db().acquire().await.map_err(db_err)
 }
 
+/// One transaction per write request (PR-177): the workflow, its triggers/actions, the links and
+/// the pruning change together or not at all. Upstream has no enclosing transaction (Known
+/// difference). The lock serializes writers, see [`write::lock_writes`].
+async fn begin_write(state: &AppState) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Response> {
+    let mut tx = state.db().begin().await.map_err(db_err)?;
+    write::lock_writes(&mut tx).await.map_err(verr)?;
+    Ok(tx)
+}
+
 pub const M_TRIGGER: ObjectModel = pl_authz::models::WORKFLOW_TRIGGER;
 pub const M_ACTION: ObjectModel = pl_authz::models::WORKFLOW_ACTION;
 pub const M_WORKFLOW: ObjectModel = pl_authz::models::WORKFLOW;
@@ -174,8 +183,8 @@ pub async fn create(kind: Kind, state: AppState, auth: AuthUser, headers: Header
     auth.require_model_perms(kind.model()).map_err(e)?;
     let data = parse_body(&headers, &body)?;
     reject_null(&data)?;
-    let mut conn = conn(&state).await?;
-    let db = &mut *conn;
+    let mut tx = begin_write(&state).await?;
+    let db = &mut *tx;
     let ctx = Ctx { partial: false };
     let id = match kind {
         Kind::Trigger => {
@@ -192,10 +201,23 @@ pub async fn create(kind: Kind, state: AppState, auth: AuthUser, headers: Header
         }
     };
     let v = render_one(db, kind, id, false).await?;
+    tx.commit().await.map_err(db_err)?;
     Ok(Drf::created(v).into_response())
 }
 
 // ------------------------------------------------------------------ update
+
+/// `id` of a PUT body must name the row of the URL (PR-178). Upstream only checks PATCH and lets a
+/// PUT write to (or create) the row its body names – Known difference. Non-object bodies are
+/// left to the serializer ("Invalid data. Expected a dictionary").
+fn check_put_body_id(data: &Value, pk: &str) -> Result<(), Response> {
+    match data {
+        Value::Object(o) if o.get("id").is_some_and(|v| pyfmt::py_str(v) != pk) => {
+            Err(e(ApiError::django_text(StatusCode::BAD_REQUEST, "ID in body does not match URL")))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// `partial_update` override of trigger/action viewset:
 /// `"id" in request.data and str(request.data["id"]) != str(kwargs["pk"])`.
@@ -227,11 +249,15 @@ fn check_body_id(data: &Value, pk: &str) -> Result<(), Response> {
 pub async fn update(kind: Kind, partial: bool, state: AppState, auth: AuthUser, pk: String, headers: HeaderMap, body: Bytes) -> HR {
     auth.require_model_perms(kind.model()).map_err(e)?;
     let data = parse_body(&headers, &body)?;
-    if partial && kind != Kind::Workflow {
-        check_body_id(&data, &pk)?;
+    if kind != Kind::Workflow {
+        if partial {
+            check_body_id(&data, &pk)?;
+        } else {
+            check_put_body_id(&data, &pk)?;
+        }
     }
-    let mut conn = conn(&state).await?;
-    let db = &mut *conn;
+    let mut tx = begin_write(&state).await?;
+    let db = &mut *tx;
     let (id, row) = get_object(db, kind, &pk).await?;
     reject_null(&data)?;
     let ctx = Ctx { partial };
@@ -251,6 +277,7 @@ pub async fn update(kind: Kind, partial: bool, state: AppState, auth: AuthUser, 
         }
     };
     let v = render_one(db, kind, saved, false).await?;
+    tx.commit().await.map_err(db_err)?;
     Ok(Drf::ok(v).into_response())
 }
 
@@ -258,8 +285,8 @@ pub async fn update(kind: Kind, partial: bool, state: AppState, auth: AuthUser, 
 
 pub async fn destroy(kind: Kind, state: AppState, auth: AuthUser, pk: String) -> HR {
     auth.require_model_perms(kind.model()).map_err(e)?;
-    let mut conn = conn(&state).await?;
-    let db = &mut *conn;
+    let mut tx = begin_write(&state).await?;
+    let db = &mut *tx;
     let (id, _) = get_object(db, kind, &pk).await?;
     match kind {
         Kind::Trigger => write::delete_triggers(db, &[id]).await,
@@ -267,6 +294,7 @@ pub async fn destroy(kind: Kind, state: AppState, auth: AuthUser, pk: String) ->
         Kind::Workflow => write::delete_workflow(db, id).await,
     }
     .map_err(verr)?;
+    tx.commit().await.map_err(db_err)?;
     Ok(pl_core::json::drf_no_content())
 }
 
@@ -280,3 +308,24 @@ pub fn flatten(r: HR) -> Response {
 
 pub type PathPk = Path<String>;
 pub type St = State<AppState>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-178: PUT and PATCH refuse a body `id` that differs from the URL before any write.
+    #[test]
+    fn body_id_must_match_url() {
+        for check in [check_put_body_id as fn(&Value, &str) -> Result<(), Response>, check_body_id] {
+            assert!(check(&json!({"id": 7, "type": 1}), "7").is_ok());
+            assert!(check(&json!({"id": "7"}), "7").is_ok());
+            assert!(check(&json!({"type": 1}), "7").is_ok());
+            let resp = check(&json!({"id": 8, "type": 1}), "7").unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let resp = check(&json!({"id": null}), "7").unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+        // PUT leaves non-objects to the serializer
+        assert!(check_put_body_id(&json!([1]), "7").is_ok());
+    }
+}

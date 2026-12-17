@@ -126,7 +126,8 @@ Transaktion) und löscht ihre Zeilen in `paperrust_migrations`. Rundreise-Test:
 
 - `createsuperuser --no-input`: Benutzername aus `--username` oder `DJANGO_SUPERUSER_USERNAME`
   (sonst „You must use --username with --noinput.“), E-Mail aus `--email`/`DJANGO_SUPERUSER_EMAIL`,
-  Passwort aus `DJANGO_SUPERUSER_PASSWORD` (fehlt → unbrauchbares Passwort, wie Django), **ohne**
+  Passwort aus `DJANGO_SUPERUSER_PASSWORD` (fehlt, leer oder nur Leerzeichen → unbrauchbares Passwort;
+  Django nähme ein leeres Passwort, das HTTP-Basic-Auth dann annimmt – Befund CLI-1, `Cli.lean`), **ohne**
   Validatoren (wie Django). Vergeben → „Error: That username is already taken.“
 - interaktiv: Prompts wie Django (`Username (leave blank to use '…'):`, `Email address:`,
   `Password:`, `Password (again):`), Validatoren mit „Bypass password validation and create user
@@ -167,13 +168,16 @@ wie `value_monetary_amount` als Decimal-Text), `DjangoJSONEncoder` (datetime →
 Millisekunden, `Z`; date ISO; UUID/Decimal/inet als Text). JSON wie `json.dumps(indent=2,
 ensure_ascii=False)`, Manifest-Rahmen wie `StreamingManifestWriter` (`[`, `,\n`, `\n]`).
 Dateinamen wie `generate_base_name` (`get_public_filename(max_bytes=240)` bzw. `generate_filename`
-mit Zähler, eindeutig ohne Endung), `-thumbnail.webp`, `-archive.pdf`, `-manifest.json`, Ordnerpräfixe
+mit Zähler, eindeutig ohne Endung; PaperRust zusätzlich: kein Archivname eines Dokuments – Original,
+Vorschau, Archivversion – darf schon vergeben sein, sonst nächster Zähler. Upstream konnte ohne
+Ordnerpräfix das Original von „x-archive.pdf“ und die Archivversion von „x.pdf“ auf denselben Namen legen
+und eine Datei überschreiben – Befund CLI-2, `Cli.lean`), `-thumbnail.webp`, `-archive.pdf`, `-manifest.json`, Ordnerpräfixe
 `originals/ thumbnails/ archive/ json/`, Share-Link-Bündel unter `share_link_bundles/`.
 Ordner-Senke: Snapshot, Kopie nur bei anderer Größe/mtime (bzw. SHA-256 mit `-c`), mtime/atime
 übernommen, `manifest.json.tmp` → umbenennen, `-cj` byte-gleich → nicht schreiben, `-d` löscht
-übrige Dateien und leere Ordner. ZIP-Senke: `<name>.zip.tmp` → `<name>.zip`, Verzeichniseinträge
+übrige Dateien und leere Ordner. ZIP-Senke: `<name>.zip.<uuid>.tmp` → `<name>.zip` (KD 14a), Verzeichniseinträge
 wie `ZipFile.mkdir`, Dateien wie `ZipFile.write` (DOS-Zeit in `PAPERLESS_TIME_ZONE`), Manifest zuletzt,
-`metadata.json` davor, ZIP64 bei Bedarf; `-d` leert das Ziel bis auf das ZIP. `metadata.json`:
+`metadata.json` davor, ZIP64 bei Bedarf; `-d` leert das Ziel bis auf das ZIP (erst nach dem Umbenennen). `metadata.json`:
 `{"version": "3.4.2"}` + `__crypto__` (`__key_algo__` pbkdf2_sha256, `__key_iters__` 1000000,
 `__key_size__` 32, `__salt_hex__`). Passphrase: Fernet (AES-128-CBC + HMAC-SHA256, Token als Hex)
 auf `paperless_mail.mailaccount.password/refresh_token` und `socialaccount.socialtoken.token/token_secret`
@@ -350,10 +354,16 @@ Swagger-UI-Dateien: drf-spectacular-sidecar 2026.10.1 (Swagger UI, Apache-2.0, L
 5. **OpenAPI nur englisch**: `?lang=`/`Accept-Language` ≠ en liefern die englische Fassung (upstream
    übersetzt Beschreibungen); `FORCE_SCRIPT_NAME` verändert die eingebetteten Pfade nicht
    (upstream: `SCHEMA_PATH_PREFIX_INSERT`). OPTIONS-Metadaten der Schema-Views nicht nachgebildet.
-6. **Passwort-Eingabe** wird nicht verdeckt (kein getpass-Ersatz ohne neue Abhängigkeit).
-7. **`empty_trash`**: Audit-„delete“-Einträge der mitgelöschten Notizen/Custom-Field-Werte (auditlog
-   post_delete) werden nicht geschrieben; LLM-Index-Aufräumen (W8) nicht ausgelöst. Sobald
-   `pl_documents_write::softdelete::empty_trash` öffentlich ist, sollte der Befehl es nutzen.
+6. **Passwort-Eingabe** (`createsuperuser`, `changepassword`) ist verdeckt wie `getpass` (PR-310,
+   `noecho.rs`): Terminal-Echo aus (Unix termios, Windows Konsolenmodus), vorheriger Zustand kommt bei
+   Rückkehr, Fehler und Strg-C zurück (Exit 130). Ohne Terminal (Pipe) wird wie bisher gelesen.
+   Abweichung: Strg-C beendet den Befehl direkt (upstream: „Operation cancelled.“ über
+   KeyboardInterrupt).
+7. **`empty_trash`**: schreibt seit PR-311 dieselben Audit-„delete“-Einträge wie die Dokument-API
+   (`pl_documents_write::softdelete::empty_trash`): Notizen, Custom-Field-Werte und Dokumente der
+   Auswahl, in der Löschtransaktion; danach werden wie upstream die LogEntries der ausgewählten
+   Dokumente entfernt. Der Befehl ruft `softdelete::empty_trash` weiterhin nicht auf, weil er die
+   Dateien erst **nach** dem Commit löscht (siehe 20). LLM-Index-Aufräumen (W8) nicht ausgelöst.
 8. **Renamer/Retagger**: `clear_document_caches`/Suggestions-Cache (Djangos `default`-Cache) wird nicht
    geleert; Klassifikator ist das PaperRust-Modell (pl-classifier), nicht das Pickle.
 9. **`prune_audit_logs`**: Einträge zu nicht mehr installierten Modellen werden übersprungen (upstream
@@ -397,6 +407,17 @@ Swagger-UI-Dateien: drf-spectacular-sidecar 2026.10.1 (Swagger UI, Apache-2.0, L
     Pfade relativ zum Ziel); `--delete` mit `--zip` schreibt eine Warnung auf stderr (Verhalten wie
     upstream). Beim Export werden Archivnamen mit `..`/`\`/Laufwerk abgelehnt statt außerhalb des
     Zielordners geschrieben.
+14a. **ZIP-Export robuster** (2026-11-27, Review-Befunde 1/2): Die Temp-Datei heißt
+    `<name>.zip.<uuid>.tmp` (je Lauf eindeutig, `create_new`) statt `<name>.zip.tmp`, und sie wird erst
+    **nach** dem `MEDIA_LOCK` angelegt (wie upstream `with FileLock(...), sink:`); zwei gleichzeitige
+    Exporte in dasselbe Ziel können sich das Archiv nicht mehr gegenseitig abschneiden. Mit `-d` wird
+    zuerst umbenannt und erst danach der Rest des Ziels gelöscht (upstream `_finalize` löscht vorher:
+    scheitert das Umbenennen, wären ältere Exporte schon weg). Tests
+    `exporter::tests::concurrent_zip_sinks_use_separate_temp_files`,
+    `zip_delete_keeps_old_exports_when_final_rename_fails`.
+14b. **`showmigrations`** (2026-11-27, Review-Befund 8): Scheitert die Abfrage der offenen
+    `paperrust_*`-Migrationen, endet der Befehl mit dem Fehler (vorher: leere Liste, alles `[X]`,
+    Exit 0). Test `migrate::tests::showmigrations_propagates_pending_query_error`.
 - `manage migrate` auf älteren Datenbanken (Echttest 2026-11-16, echte 3.1.3-DB): Die Schlussprüfung
   der Spalten vergleicht ohne Reihenfolge (nachgeholte Spalten stehen hinten; vorher Rollback des
   ganzen Nachholens). Vor ausstehenden `paperrust_*`-Migrationen bekommen Sequenzen der ngx-Tabellen
@@ -434,6 +455,78 @@ Swagger-UI-Dateien: drf-spectacular-sidecar 2026.10.1 (Swagger UI, Apache-2.0, L
     unter Windows auch Laufwerk/Strom/Gerätename), gilt als fehlende Datei („Original of document does
     not exist.“, Renamer verschiebt nicht, Vorschaubild: Fehler „original file name is unsafe“), mit
     Warnung im Log. upstream liest/verschiebt solche Pfade ohne Prüfung.
+20. **Prüfbefunde 2026-11-29 (PR-…; PaperRust strenger bzw. robuster als upstream)**:
+    * **`empty_trash`** (`trash.rs`). PR-003: Die ausgewählten Zeilen (und ihre Versionen) werden mit
+      `lock_document_rows` gesperrt und danach erneut auf „im Papierkorb“ geprüft; ein inzwischen
+      wiederhergestelltes Dokument bleibt samt Dateien, eine spätere Wiederherstellung wartet und
+      findet keine Zeile mehr (upstream: Auswahl und Löschen ohne Sperre). PR-006: Vor dem Commit
+      werden die zu löschenden Dateien in `DATA_DIR/paperrust_trash_cleanup.json` vermerkt; was sich
+      nach dem Commit nicht löschen lässt, bleibt dort stehen, der Befehl endet mit `CommandError`
+      (Exit 1) und der nächste Lauf holt es nach. Ein Eintrag, dessen Dokument noch existiert (Commit
+      nicht erfolgt), wird ohne Dateizugriff verworfen; ein Pfad, den inzwischen ein anderes Dokument
+      nutzt, wird nicht angefasst.
+    * **Umbenennen** (`filemove.rs`, PR-206): Der Kopier-Rückfall von `move_file` (anderes
+      Dateisystem) schreibt in eine temporäre Nachbardatei, leert sie auf den Datenträger und benennt
+      erst dann um; ein Fehler entfernt das Bruchstück, die Quelle bleibt. Zurückgenommen werden nur
+      Verschiebungen, die dieser Lauf vollständig ausgeführt hat (upstream: `shutil.move` direkt ans
+      Ziel, Rückweg nach `is_file()` des Ziels).
+    * **Klassifikator** (`classifier.rs`, PR-005): Schlägt das Nachladen der Dokumenttexte fehl,
+      bricht das Training mit `CommandError` ab; Modell und Datei bleiben unverändert (vorher: leerer
+      Text, Modell gespeichert).
+    * **Verzeichnisexport** (`export/exporter.rs`). PR-312: Bestehende Dateien werden nie an Ort und
+      Stelle überschrieben. Geänderte Mediendateien und **alle** JSON-Dateien (`manifest.json`,
+      `metadata.json`, `paperrust-extras.json`, Teilmanifeste) entstehen als `<name>.paperrust-staged`
+      und werden erst am Ende gemeinsam eingesetzt: Protokoll `.paperrust-export-journal.json`
+      schreiben (fsync), umbenennen, Protokoll löschen, dann erst `--delete`. Bricht der Lauf vorher
+      ab, ist die vorige Generation unverändert (Reste räumt der nächste Lauf weg); bricht er während
+      des Einsetzens ab, schließen der nächste Export **oder der Import** das Einsetzen ab – nie eine
+      Mischung aus altem Manifest und neuem Salz. Neue Dateien, die es im Ziel noch nicht gibt,
+      werden direkt geschrieben (`create_new`). PR-322: Vorhandene Links (Symlink, Junction) im
+      Zielordner – als Ordner auf dem Weg oder als Zieldatei – führen zu `Refusing to export through
+      the link …`; neue Dateien werden exklusiv angelegt. Restrisiko: ein Ordner, der zwischen Prüfung
+      und Anlegen gegen einen Link getauscht wird (kein `openat` in std). PR-323: `--delete` (Ordner
+      und ZIP) wird vor jedem Schreibzugriff abgelehnt, wenn das aufgelöste Ziel ORIGINALS_DIR,
+      ARCHIVE_DIR, THUMBNAIL_DIR, SHARE_LINK_BUNDLE_DIR, CONSUMPTION_DIR, INDEX_DIR oder
+      EMPTY_TRASH_DIR ist, enthält oder darin liegt, oder MEDIA_ROOT/DATA_DIR ist oder enthält
+      (`Refusing to export with --delete to …`). PR-428: `--compare-json` vergleicht das
+      Hauptmanifest stückweise (64 KiB) statt beide Fassungen zu laden. PR-417: `metadata.json` eines
+      `-sm`-Exports enthält zusätzlich `__paperrust_split_manifests__` (Liste der Teilmanifeste;
+      paperless-ngx ignoriert den Schlüssel) – diese Datei ist damit bei `-sm` nicht mehr byte-gleich
+      zu upstream. PR-425: Spool-Dateien des ZIP-Exports in SCRATCH_DIR werden mit `0600` angelegt.
+    * **Import** (`export/importer.rs`). PR-416: Enthält das Manifest keine ContentTypes oder keine
+      Permissions, wird es vor jeder Änderung abgelehnt (`The manifest is incomplete …`; upstream
+      löscht beide Tabellen samt Kaskade und lädt nichts nach). Verringert der Import vorhandene
+      Auditeinträge, Objekt-, Benutzer- oder Gruppenrechte, nennt er die Zahlen vorher/nachher; er
+      lehnt das **nicht** ab (Wiederherstellen ersetzt wie upstream). PR-417: Benennt `metadata.json`
+      die Teilmanifeste, werden genau diese gelesen und ein fehlendes ist ein Fehler; sonst Suche
+      wie upstream, aber unlesbare Ordner/Einträge sind ein Fehler statt „keine Teile“. PR-415:
+      Original und Archiv werden beim Kopieren mit `checksum`/`archive_checksum` des Manifests
+      verglichen (SHA-256; 32-stellige Werte alter Exporte als MD5, danach wird der SHA-256 der
+      Datei gespeichert); Abweichung → `CommandError`, nichts bleibt importiert. Fehlt die Prüfsumme
+      im Manifest, wird nicht verglichen. PR-004: Vorhandene Archive, Vorschaubilder und
+      Freigabepakete werden vor dem Ersetzen beiseitegelegt (`<name>.paperrust-import-bak-<uuid>`)
+      und bei einem Fehler byte-gleich zurückgelegt. PR-207: Meldet der Commit einen Fehler, fragt
+      der Import die Datenbank auf einer neuen Verbindung nach dem Ausgang der Transaktion
+      (`txid_status`): gespeichert → Import gilt, abgebrochen → Dateien zurück; nicht feststellbar →
+      Dateien bleiben, Vermerk `DATA_DIR/paperrust_import_pending.json` (mit Datenbankkennung), der
+      nächste `document_importer`-Lauf entscheidet zuerst darüber und verweigert sich, wenn die
+      Datenbank es nicht mehr sagen kann. PR-425: Ein ZIP wird in einen Ordner mit `0700` entpackt,
+      Dateien `0600`. PR-427: Mit `--data-only` werden aus einem ZIP nur `manifest.json`,
+      `*-manifest.json`, `metadata.json`, `version.json` und `paperrust-extras.json` entpackt.
+    * **Extras** (`export/extras.rs`). PR-324: Die Datei entsteht in derselben
+      REPEATABLE-READ-Transaktion wie das Hauptmanifest. PR-444: Schreiben (Cursor) und Lesen
+      (Stream) in Blöcken von 500 Zeilen (`BATCH_ROWS`) – gleichzeitig im Speicher: beim Export ein
+      Block, beim Import höchstens drei. Format unverändert lesbar, Zeilen stehen je auf einer
+      Zeile. PR-443: Vor dem Leeren der Zieltabellen wird die ganze Datei geprüft (Version, `tables`,
+      jeder Tabellenwert ein Array von Objekten, gleiche Spalten in allen Zeilen einer Tabelle,
+      keine Tabelle doppelt, mindestens eine im Ziel vorhandene Spalte); sonst
+      `paperrust-extras.json is damaged, nothing was changed: …`.
+    * **`settings`** (`settings.rs`). PR-438: `export --format env` zusammen mit einer Passphrase wird
+      vor jeder Ausgabe abgelehnt (env ist nicht verschlüsselbar); Klartext-Geheimnisse lösen immer
+      die Warnung aus. PR-440: Geheimnisse ohne Prozessargument – `--passphrase-file F`,
+      `--old-secret-key-file F`, `set KEY --value-file F` (`-` = Standardeingabe) oder
+      `PAPERRUST_SETTINGS_PASSPHRASE`/`PAPERRUST_OLD_SECRET_KEY`; `--passphrase P` und
+      `--old-secret-key OLD` gehen weiter, mit Warnung auf stderr.
 20. **Schema-Titel `PaperRust REST API`** (Branding): `info.title` des Schemas und damit der
     Dateiname in `Content-Disposition` heißen `PaperRust REST API (<version>).json|yaml` statt
     `Paperless-ngx REST API …` (`openapi.rs` `TITLE`). Inhalt der Pfade/Schemas unverändert.
@@ -446,6 +539,26 @@ Swagger-UI-Dateien: drf-spectacular-sidecar 2026.10.1 (Swagger UI, Apache-2.0, L
     model default). Exports with Markdown notes need paperless-ngx ≥ 3.5; the exporter then prints
     „N note(s) use Markdown … paperless-ngx before 3.5 cannot import this export“. `metadata.json`
     stays `{"version": "3.4.2"}`.
+22. **Importer copies files before the commit** (2026-11-27, `export::importer::import`): upstream
+    (`document_importer.py`, `handle` → `load_data_to_database` in `transaction.atomic()`, then
+    `_import_files_from_manifest`) commits the database first and copies the files afterwards, so a
+    failed copy (disk full, unreadable export file, existing target) leaves documents without files.
+    PaperRust copies the files into their final place while the import transaction is still open
+    (documents read via the same transaction, `ApplicationConfiguration` for the TIFF extension read
+    on it too) and commits only afterwards. On a copy error the transaction is rolled back and every
+    file this run created is removed again ("Copying the files failed; the database import was rolled
+    back", then "Copied files were removed again" or a list of paths that could not be removed); on a
+    commit error likewise ("Database commit failed"). Files that existed before (e.g. an overwritten
+    thumbnail) are never removed. Residual risk: a process crash between copying and commit leaves
+    orphan files without rows (found by `document_sanity_checker`), never rows without files. The
+    transaction stays open during copying (long for big exports). Test:
+    `importer::tests::failed_import_removes_only_own_copies`.
+23. **`check` write probe without truncation** (2026-11-27, `check.rs` `write_probe`): upstream
+    `paths_check` (`paperless/checks.py`) opens `__paperless_write_test_<pid>__` with mode `"w"`
+    (truncates an existing file of that name) and deletes it. PaperRust creates the probe with
+    `create_new`; if the name exists it tries `…_<pid>_<n>__` (up to 16 names) and deletes only the
+    file it created; an existing file is never touched. Messages unchanged. Test:
+    `check::tests::path_check_keeps_existing_probe_name`.
 
 ## CORE-REQUEST
 
@@ -510,9 +623,23 @@ Share-Link-Bündeln (keine in den Referenzdaten), sehr große Bestände (Laufzei
   verarbeitete Mails erneut). `document_importer` spielt die Datei nach den upstream-Modellen in
   derselben Transaktion ein (Zeilen der enthaltenen Tabellen werden ersetzt, Sequenzen nachgestellt).
   paperless-ngx ignoriert die Datei beim Rückweg. Vorher gingen diese Daten bei Sicherung/Wiederherstellung
-  verloren. **Nicht enthalten:** verschlüsselte Einstellungen (Schlüssel hängt am Zielsystem – nach der
-  Wiederherstellung neu eingeben), Geräte-/MCP-Token, API-Token (`authtoken_token`, wie upstream),
-  abgeleitete Zustände (Zähler, Freigabe-Index, Sync, Warteschlange, Sicherung, Schutz).
+  verloren. Seit PR-230 (2026-11-29) zusätzlich: erledigte/zurückgestellte Termine je Benutzer
+  (`paperrust_timeline_state`), Nachweis geschwärzter Versionen (`paperrust_redaction`), ursprüngliche
+  OCR-/KI-Abschriften (`paperrust_ai_transcript`) und die Einstellungshistorie
+  (`paperrust_setting_history`, Geheimnisse stehen dort als `***`).
+  **Bewusst nicht enthalten (einzeln):**
+  `paperrust_setting`-Zeilen mit `secret_ct` (verschlüsselte Einstellungen; Schlüssel hängt am
+  Zielsystem – nach der Wiederherstellung neu eingeben); `paperrust_device_token`,
+  `paperrust_ai_mcp_scope` (Geräte-/MCP-Zugänge neu ausstellen); `authtoken_token` (API-Token, wie
+  upstream); `paperrust_doc_date_state` (Erkennungsstand, wird neu aufgebaut); `paperrust_ai_job`
+  (laufende KI-Aufträge); `paperrust_label_count`, `paperrust_label_count_delta` (Zähler);
+  `paperrust_grant*`, `paperrust_object_grant` (Freigabe-Index bzw. über die guardian-Modelle im
+  Hauptmanifest); `paperrust_sync_*` (Sync-Identitäten entstehen neu); `paperrust_task_queue`,
+  `paperrust_task_group`, `paperrust_beat_state` (Warteschlange); `paperrust_backup_*`,
+  `paperrust_guard_*`, `paperrust_integrity_state` (Sicherungs-, Schutz- und Prüfzustände);
+  `paperrust_search_dirty` (Suchindex wird nach dem Import neu aufgebaut); `paperrust_document*`,
+  `paperrust_field_value` (eigenes Datenmodell – Inhalt steht über die upstream-Modelle im
+  Hauptmanifest); `paperrust_migrations`.
 - **C6-3 `manage migrate` legte `pl_ai.0003` nicht an** (`paperrust_ai_prompt/_option/_job` entstanden erst
   beim Serverstart): jetzt in `paperrust_migrations()`; sonst verlor ein Import deren Inhalt.
 - Wie upstream (keine Abweichung, nur dokumentiert): Zeitstempel im Manifest auf Millisekunden gekürzt
@@ -524,3 +651,39 @@ Share-Link-Bündeln (keine in den Referenzdaten), sehr große Bestände (Laufzei
 - **C2 `document_archiver` mit Exit-Code ≠ 0 bei Fehlschlägen** (bewusste Abweichung): scheitert ein
   Dokument (z. B. Datenbank kurz weg), endet der Befehl nach dem Lauf mit
   „N document(s) failed (see above); run the command again to retry them“ (upstream: immer 0).
+  Seit 2026-11-29 (Audit PR-330) zählen auch „kein Parser“ und ein Fehler beim Parsen/Speichern
+  (`ReprocessOutcome::NoParser`/`Failed`) als Fehlschlag („Failed document N: …“).
+
+### Follow-up round (2026-11-29, cross requests) – deliberate differences
+
+- **`manage_superuser`, empty password** (PR-042/PR-045): an empty or whitespace-only
+  `PAPERRUST_ADMIN_PASSWORD` counts as not set ("Please check if PAPERRUST_ADMIN_PASSWORD has been set
+  in the environment", no user is created). upstream creates the superuser with an empty password.
+- **Minimum password length** (PR-320): `createsuperuser` (interactive) and `changepassword` use
+  `PAPERRUST_PASSWORD_MIN_LENGTH` (integer ≥ 1, default 8; environment first, then the value saved
+  in the web UI, loaded once via `pl_settings::reload::startup_overlay`). The message names the
+  configured length ("… at least N characters.", singular for 1). `--no-input` and `manage_superuser`
+  do not validate, as upstream.
+- **Importer, share slugs** (PR-141): a `documents.sharelink` / `documents.sharelinkbundle` record
+  whose `fields.slug` is not `[A-Za-z0-9_]{1,50}` (or is a Windows device name) is refused before
+  anything is changed, also with `--data-only` ("… with an unsafe slug; nothing was imported.").
+  upstream imports any slug.
+- **Importer, MD5** (PR-415): the MD5 of old exports is computed with the workspace crate `md-5`
+  (the local implementation `export/md5.rs` is gone). Behaviour unchanged.
+- **Extras export** (PR-254): rows of `paperrust_ai_option` whose key starts with `_claim.` (short-lived
+  claims of a running process) are not exported.
+- **`document_create_classifier`** (PR-437): when the document query succeeds but there is nothing
+  to train on (`ClassifierError::NoTrainingData`), a model file of an earlier training is removed
+  (`pl_classifier::remove_model`); the command still ends with the error as before.
+- **Links below the media root** (PR-123): `document_exporter` refuses to export an original, archive
+  or thumbnail that leaves its media directory through a symlink/junction below it ("Refusing to
+  export … it leaves the media directory … through a link."); `document_thumbnails` treats such an
+  original as missing. A media root linked as a whole keeps working.
+- **`manage migrate`**: additionally registers `pl_api_v2.0003_paperrust_role_audit`; the migrations
+  `pl_documents_write.0002_paperrust_file_cleanup`, `pl_guard.0002_paperrust_backup_filecache_verify`,
+  `pl_scan.0002_scanner_tls_fingerprint`, `pl_timeline.0002_paperrust_doc_date_source` come in through
+  the crates' `migrations::ALL` (test `migrate::tests::new_crate_migrations_are_registered`).
+
+- **ZIP-Import, Anzahl Einträge** (Audit AUD-1e): ein Archiv mit mehr als `MAX_ENTRIES` (1 000 000)
+  Einträgen im zentralen Verzeichnis wird mit „ZIP archive has more than 1000000 entries“ abgelehnt,
+  bevor etwas entpackt wird (upstream: keine Grenze).

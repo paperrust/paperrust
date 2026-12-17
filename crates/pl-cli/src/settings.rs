@@ -12,8 +12,89 @@ use pl_settings::store::{self, Action, Actor, ApplyOptions, Input};
 use crate::ctx::Ctx;
 use crate::{CliError, CliResult};
 
-const USAGE: &str = "settings list [--all] [--category C] | get KEY | set KEY VALUE [--if-unset] [--force] | reset KEY [--force] \
-| export [--format json|env] [--include-secrets [--passphrase P]] | import FILE [--dry-run] [--passphrase P] | rekey --old-secret-key OLD | origin | adopt (--all | KEY...) | slim-env [FILE] | check-file FILE";
+const USAGE: &str = "settings list [--all] [--category C] | get KEY | set KEY (VALUE | --value-file F) [--if-unset] [--force] | reset KEY [--force] \
+| export [--format json|env] [--include-secrets [--passphrase-file F]] | import FILE [--dry-run] [--passphrase-file F] \
+| rekey --old-secret-key-file F | origin | adopt (--all | KEY...) | slim-env [FILE] | check-file FILE \
+(secret input: FILE or - for stdin, or PAPERRUST_SETTINGS_PASSPHRASE / PAPERRUST_OLD_SECRET_KEY; --passphrase P and --old-secret-key OLD still work but are visible in the process list)";
+
+/// Options that take a value (their value is not a positional argument).
+const VALUE_OPTS: &[&str] =
+    &["--format", "--category", "--old-secret-key", "--passphrase", "--old-secret-key-file", "--passphrase-file", "--value-file"];
+
+/// Reads a secret from a file, `-` = standard input (PR-440). One trailing line break is dropped.
+fn read_secret_file(path: &str) -> CliResult<String> {
+    let mut text = if path == "-" {
+        let mut t = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut t).map_err(|e| CliError::Command(format!("stdin: {e}")))?;
+        t
+    } else {
+        std::fs::read_to_string(path).map_err(|e| CliError::Command(format!("{path}: {e}")))?
+    };
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    Ok(text)
+}
+
+/// A secret input without putting it on the command line (PR-440): `file_flag FILE|-`, then the
+/// environment variable `env_name`, last the old `arg_flag VALUE` (visible to other local users
+/// in the process list, hence a warning). An empty secret counts as missing.
+fn secret_input(
+    rest: &[String],
+    file_flag: &str,
+    env_name: &str,
+    arg_flag: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> CliResult<Option<String>> {
+    let opt = |f: &str| rest.iter().position(|a| a == f).map(|i| rest.get(i + 1).cloned());
+    let found = if let Some(v) = opt(file_flag) {
+        let path = v.ok_or_else(|| CliError::Usage(format!("{file_flag} needs a file name (or - for standard input)")))?;
+        Some(read_secret_file(&path)?)
+    } else if let Some(v) = env(env_name) {
+        Some(v)
+    } else if let Some(v) = opt(arg_flag) {
+        eprintln!("warning: {arg_flag} on the command line is visible to other local users; use {file_flag} or {env_name}");
+        Some(v.ok_or_else(|| CliError::Usage(format!("{arg_flag} needs a value")))?)
+    } else {
+        None
+    };
+    Ok(found.filter(|s| !s.is_empty()))
+}
+
+const PASSPHRASE_ENV: &str = "PAPERRUST_SETTINGS_PASSPHRASE";
+const OLD_KEY_ENV: &str = "PAPERRUST_OLD_SECRET_KEY";
+
+fn passphrase(rest: &[String]) -> CliResult<Option<String>> {
+    secret_input(rest, "--passphrase-file", PASSPHRASE_ENV, "--passphrase", &pl_core::config::var)
+}
+
+/// What `settings export` does with its options, decided before anything is read or printed
+/// (PR-438): only JSON can be encrypted, so a passphrase together with `--format env` is refused
+/// instead of printing the secrets in plain text without a warning.
+#[derive(Debug, PartialEq, Eq)]
+struct ExportPlan {
+    env_format: bool,
+    encrypt: bool,
+    warn_plain_secrets: bool,
+}
+
+fn export_plan(format: &str, include_secrets: bool, has_passphrase: bool) -> CliResult<ExportPlan> {
+    let env_format = match format {
+        "json" => false,
+        "env" => true,
+        f => return Err(CliError::Usage(format!("unknown format {f} (json|env)"))),
+    };
+    if env_format && has_passphrase {
+        return Err(CliError::Usage(
+            "a passphrase only works with --format json: the env format cannot be encrypted (nothing was exported)".into(),
+        ));
+    }
+    let encrypt = include_secrets && has_passphrase;
+    Ok(ExportPlan { env_format, encrypt, warn_plain_secrets: include_secrets && !encrypt })
+}
 
 fn actor() -> Actor {
     Actor {
@@ -64,7 +145,7 @@ pub async fn command(args: Vec<String>) -> CliResult {
                 skip = false;
                 continue;
             }
-            if matches!(a.as_str(), "--format" | "--category" | "--old-secret-key" | "--passphrase") {
+            if VALUE_OPTS.contains(&a.as_str()) {
                 skip = true;
                 continue;
             }
@@ -142,7 +223,13 @@ pub async fn command(args: Vec<String>) -> CliResult {
         "set" | "reset" => {
             let key = positional.first().ok_or_else(|| CliError::Usage(USAGE.into()))?.to_string();
             let input = if sub == "set" {
-                Input::Raw(positional.get(1).ok_or_else(|| CliError::Usage("set KEY VALUE".into()))?.to_string())
+                // PR-440: `--value-file F` (`-` = stdin) keeps a secret value off the command line
+                match opt("--value-file") {
+                    Some(f) => Input::Raw(read_secret_file(&f)?),
+                    None => Input::Raw(
+                        positional.get(1).ok_or_else(|| CliError::Usage("set KEY VALUE | set KEY --value-file FILE".into()))?.to_string(),
+                    ),
+                }
             } else {
                 Input::Reset
             };
@@ -153,24 +240,28 @@ pub async fn command(args: Vec<String>) -> CliResult {
         }
         "export" => {
             let inc = flag("--include-secrets");
-            match opt("--format").as_deref().unwrap_or("json") {
-                "json" => {
-                    let mut conn = c.pool.acquire().await.map_err(|e| CliError::Command(e.to_string()))?;
-                    let v = store::export(&mut conn, &sb, inc).await.map_err(|e| CliError::Command(e.to_string()))?;
-                    let v = match (inc, opt("--passphrase")) {
-                        (true, Some(pass)) => pl_settings::transfer::encrypt(&v, &pass).map_err(CliError::Usage)?,
-                        _ => v,
-                    };
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                }
-                "env" => {
-                    let s = store::load_settings(&c.pool, env, &sb, None).await.map_err(|e| CliError::Command(e.to_string()))?;
-                    print!("{}", store::export_env(&s, inc));
-                }
-                f => return Err(CliError::Usage(format!("unknown format {f} (json|env)"))),
+            let format = opt("--format").unwrap_or_else(|| "json".into());
+            // decided before the passphrase is read and before any output (PR-438)
+            let has_pass = ["--passphrase", "--passphrase-file"].iter().any(|f| flag(f)) || pl_core::config::var(PASSPHRASE_ENV).is_some();
+            let plan = export_plan(&format, inc, has_pass)?;
+            let pass = if plan.encrypt { passphrase(rest)? } else { None };
+            if plan.encrypt && pass.is_none() {
+                return Err(CliError::Usage("the passphrase is empty (nothing was exported)".into()));
             }
-            if inc && opt("--passphrase").is_none() {
-                eprintln!("warning: the export contains secrets in plain text (use --passphrase)");
+            if plan.env_format {
+                let s = store::load_settings(&c.pool, env, &sb, None).await.map_err(|e| CliError::Command(e.to_string()))?;
+                print!("{}", store::export_env(&s, inc));
+            } else {
+                let mut conn = c.pool.acquire().await.map_err(|e| CliError::Command(e.to_string()))?;
+                let v = store::export(&mut conn, &sb, inc).await.map_err(|e| CliError::Command(e.to_string()))?;
+                let v = match &pass {
+                    Some(pass) => pl_settings::transfer::encrypt(&v, pass).map_err(CliError::Usage)?,
+                    None => v,
+                };
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            }
+            if plan.warn_plain_secrets {
+                eprintln!("warning: the export contains secrets in plain text (use --format json with --passphrase-file)");
             }
             Ok(())
         }
@@ -179,7 +270,8 @@ pub async fn command(args: Vec<String>) -> CliResult {
             let text = std::fs::read_to_string(file.as_str()).map_err(|e| CliError::Command(format!("{file}: {e}")))?;
             let doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| CliError::Command(format!("{file}: {e}")))?;
             let doc = if pl_settings::transfer::is_encrypted(&doc) {
-                let pass = opt("--passphrase").ok_or_else(|| CliError::Usage("the file is encrypted: --passphrase P".into()))?;
+                let pass = passphrase(rest)?
+                    .ok_or_else(|| CliError::Usage(format!("the file is encrypted: --passphrase-file FILE (or {PASSPHRASE_ENV})")))?;
                 pl_settings::transfer::decrypt(&doc, &pass).map_err(CliError::Command)?
             } else {
                 doc
@@ -205,7 +297,8 @@ pub async fn command(args: Vec<String>) -> CliResult {
             Ok(())
         }
         "rekey" => {
-            let old = opt("--old-secret-key").ok_or_else(|| CliError::Usage("rekey --old-secret-key OLD".into()))?;
+            let old = secret_input(rest, "--old-secret-key-file", OLD_KEY_ENV, "--old-secret-key", &pl_core::config::var)?
+                .ok_or_else(|| CliError::Usage(format!("rekey --old-secret-key-file FILE (or {OLD_KEY_ENV})")))?;
             let n = store::rekey(&c.pool, &SecretBox::from_secret_key(&old), &sb, &actor()).await.map_err(store_err)?;
             println!("re-encrypted {n} secret(s)");
             Ok(())
@@ -246,5 +339,54 @@ pub async fn command(args: Vec<String>) -> CliResult {
             Ok(())
         }
         other => Err(CliError::Usage(format!("unknown subcommand '{other}'. {USAGE}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// PR-438: a passphrase with the env format is refused before any output; plain secrets always warn.
+    #[test]
+    fn env_export_never_pretends_to_encrypt() {
+        let e = export_plan("env", true, true).unwrap_err();
+        assert!(matches!(e, CliError::Usage(_)), "{e}");
+        assert!(export_plan("env", false, true).is_err());
+        assert_eq!(export_plan("env", true, false).unwrap(), ExportPlan { env_format: true, encrypt: false, warn_plain_secrets: true });
+        assert_eq!(export_plan("json", true, true).unwrap(), ExportPlan { env_format: false, encrypt: true, warn_plain_secrets: false });
+        assert_eq!(export_plan("json", true, false).unwrap(), ExportPlan { env_format: false, encrypt: false, warn_plain_secrets: true });
+        assert_eq!(export_plan("json", false, false).unwrap(), ExportPlan { env_format: false, encrypt: false, warn_plain_secrets: false });
+        assert!(export_plan("yaml", false, false).is_err());
+    }
+
+    /// PR-440: secrets come from a file or the environment; the command line stays the last resort.
+    #[test]
+    fn secrets_without_process_arguments() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("pass.txt");
+        std::fs::write(&f, "from file\r\n").unwrap();
+        let fs = f.to_string_lossy().into_owned();
+        let none = |_: &str| None;
+        let env = |k: &str| (k == "PAPERRUST_SETTINGS_PASSPHRASE").then(|| "from env".to_string());
+        let get = |rest: &[&str], env: &dyn Fn(&str) -> Option<String>| {
+            secret_input(&args(rest), "--passphrase-file", "PAPERRUST_SETTINGS_PASSPHRASE", "--passphrase", env)
+        };
+        assert_eq!(get(&["x.json", "--passphrase-file", &fs], &none).unwrap().as_deref(), Some("from file"));
+        assert_eq!(get(&["x.json"], &env).unwrap().as_deref(), Some("from env"));
+        // file before environment before argument
+        assert_eq!(get(&["--passphrase", "argv", "--passphrase-file", &fs], &env).unwrap().as_deref(), Some("from file"));
+        assert_eq!(get(&["--passphrase", "argv"], &env).unwrap().as_deref(), Some("from env"));
+        assert_eq!(get(&["--passphrase", "argv"], &none).unwrap().as_deref(), Some("argv"));
+        assert_eq!(get(&["x.json"], &none).unwrap(), None);
+        assert!(get(&["--passphrase-file"], &none).is_err());
+        assert!(get(&["--passphrase-file", "/does/not/exist"], &none).is_err());
+        // the value of a secret option is never taken for a positional argument
+        for o in ["--passphrase-file", "--old-secret-key-file", "--value-file"] {
+            assert!(VALUE_OPTS.contains(&o));
+        }
     }
 }

@@ -41,7 +41,7 @@ fn err_key(e: FilterError) -> String {
 
 async fn run(pool: &sqlx::PgPool, q: &SelectStatement) -> Result<Vec<i64>, String> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values)
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values)
         .fetch_all(pool)
         .await
         .map(|rows| rows.iter().map(|r| r.get::<i32, _>(0) as i64).collect())
@@ -50,7 +50,7 @@ async fn run(pool: &sqlx::PgPool, q: &SelectStatement) -> Result<Vec<i64>, Strin
 
 async fn count(pool: &sqlx::PgPool, q: &SelectStatement) -> i64 {
     let (sql, values) = pl_core::pagination::count_statement(q).build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).fetch_one(pool).await.map(|r| r.get::<i64, _>(0)).unwrap_or(-1)
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(pool).await.map(|r| r.get::<i64, _>(0)).unwrap_or(-1)
 }
 
 /// `pl_documents::listing::filtered_documents_legacy` (previous path).

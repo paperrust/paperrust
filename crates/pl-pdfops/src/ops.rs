@@ -59,7 +59,7 @@ pub fn rotate_pdf(src: &Path, dst: &Path, degrees: i64) -> Result<()> {
     for p in pdf::page_ids(&doc) {
         pdf::rotate_page(&mut doc, p, degrees, true)?;
     }
-    pdf::remove_unreferenced_resources(&mut doc);
+    pdf::remove_unreferenced_resources(&mut doc)?;
     pdf::save(&mut doc, dst)
 }
 
@@ -78,8 +78,15 @@ pub fn remove_pages(src: &Path, dst: &Path, pages: &[i64]) -> Result<()> {
             return Err(PdfOpsError::Index("Accessing nonexistent PDF page number".into()));
         };
         pdf::remove_page_from_tree(&mut doc, *id)?;
+        // PaperRust (audit PR-096): qpdf keeps the page object while a bookmark or a link of
+        // another page still refers to it, and with it the content of the removed page. The
+        // object becomes `null` (references to it then lead nowhere), unless the same object
+        // is still shown elsewhere in the page tree.
+        if !pdf::page_ids(&doc).contains(id) {
+            doc.objects.insert(*id, lopdf::Object::Null);
+        }
     }
-    pdf::remove_unreferenced_resources(&mut doc);
+    pdf::remove_unreferenced_resources(&mut doc)?;
     pdf::save(&mut doc, dst)
 }
 
@@ -112,7 +119,7 @@ pub fn build_pdfs(src: &Path, outputs: &[Vec<PageSpec>], mut make_dst: impl FnMu
             }
         }
         let mut dst = c.finish();
-        pdf::remove_unreferenced_resources(&mut dst);
+        pdf::remove_unreferenced_resources(&mut dst)?;
         let path = make_dst(idx)?;
         pdf::save(&mut dst, &path)?;
         written.push(path);
@@ -162,7 +169,7 @@ pub fn needs_decrypt(src: &Path) -> Result<bool> {
 /// `decrypt_pdf`: write an unencrypted copy. `make_dst` only after the password was accepted.
 pub fn decrypt_pdf(src: &Path, make_dst: impl FnOnce() -> Result<PathBuf>, password: &str) -> Result<PathBuf> {
     let mut doc = pdf::load(src, Some(password))?;
-    pdf::remove_unreferenced_resources(&mut doc);
+    pdf::remove_unreferenced_resources(&mut doc)?;
     let dst = make_dst()?;
     pdf::save(&mut doc, &dst)?;
     Ok(dst)
@@ -215,7 +222,7 @@ impl PdfMerger {
     pub fn save(self, dst: &Path) -> Result<()> {
         let mut doc = self.copier.finish();
         doc.version = self.version;
-        pdf::remove_unreferenced_resources(&mut doc);
+        pdf::remove_unreferenced_resources(&mut doc)?;
         pdf::save(&mut doc, dst)
     }
 }
@@ -246,6 +253,41 @@ mod tests {
         assert_eq!(testpdf::texts(&d), ["B", "D"]);
         assert_eq!(remove_pages(&s, &d, &[0]).unwrap_err().to_string(), "Page numbers start at 1, got 0");
         assert_eq!(remove_pages(&s, &d, &[-1, 2]).unwrap_err().to_string(), "Page numbers start at 1, got -1");
+    }
+
+    /// Audit PR-096: a removed page that a bookmark still points to must not stay in the file
+    /// with its content.
+    #[test]
+    fn remove_pages_drops_content_of_referenced_pages() {
+        use lopdf::{Object, dictionary};
+        let t = tempfile::tempdir().unwrap();
+        let (s, d) = (t.path().join("s.pdf"), t.path().join("d.pdf"));
+        let mut src = testpdf::make(&["Alpha", "SecretBeta"]);
+        let ps = pdf::page_ids(&src);
+        let item = src.new_object_id();
+        let outlines = src.add_object(dictionary! {"Type" => "Outlines", "First" => item, "Last" => item, "Count" => 1});
+        src.objects.insert(
+            item,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("to B"), "Parent" => outlines,
+                "Dest" => vec![Object::Reference(ps[1]), Object::Name(b"Fit".to_vec())],
+            }),
+        );
+        let root = src.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        src.get_dictionary_mut(root).unwrap().set("Outlines", outlines);
+        src.save(&s).unwrap();
+
+        remove_pages(&s, &d, &[2]).unwrap();
+        assert_eq!(testpdf::texts(&d), ["Alpha"]);
+        let out = Document::load(&d).unwrap();
+        // the bookmark is kept (document-wide data stays), the removed page's content is gone
+        assert!(out.catalog().unwrap().get(b"Outlines").is_ok());
+        for o in out.objects.values() {
+            if let Object::Stream(st) = o {
+                let c = st.decompressed_content().unwrap_or_else(|_| st.content.clone());
+                assert!(!c.windows(10).any(|w| w == b"SecretBeta"), "content of the removed page is still in the file");
+            }
+        }
     }
 
     #[test]

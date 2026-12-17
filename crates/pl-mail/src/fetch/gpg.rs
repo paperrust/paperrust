@@ -18,10 +18,32 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 /// Maximum duration of a `gpg` call.
 const GPG_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Largest decrypted message that is accepted (same limit as a fetched mail). A small
+/// encrypted mail can carry compressed data that unpacks to far more than the mail itself.
+pub const MAX_PLAINTEXT_BYTES: usize = super::client::MAX_MAIL_BYTES as usize;
+/// Largest amount of `gpg` diagnostics (stderr with the status lines) that is kept.
+pub const MAX_DIAGNOSTICS_BYTES: usize = 1024 * 1024;
+
+/// Read `r` to its end, at most `limit` bytes; more is an error (`what` names the stream).
+async fn read_capped<R: AsyncRead + Unpin>(mut r: R, limit: usize, what: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = r.read(&mut chunk).await.map_err(|e| format!("Decryption failed: {e}"))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len() + n > limit {
+            return Err(format!("Decryption failed: gpg {what} is larger than the limit of {limit} bytes"));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+}
 
 /// `EMAIL_ENABLE_GPG_DECRYPTOR` + `EMAIL_GNUPG_HOME`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -185,17 +207,41 @@ pub async fn gpg_decrypt(cfg: &GpgConfig, raw: &[u8]) -> Result<Vec<u8>, String>
         let _ = stdin.write_all(&input).await;
         let _ = stdin.shutdown().await;
     });
-    let out = match tokio::time::timeout(GPG_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(format!("Decryption failed: {e}")),
-        Err(_) => return Err("Decryption failed: gpg timed out".into()),
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err("Decryption failed: no output pipes".into());
+    };
+    // Plain text and diagnostics are read with a byte limit each; `wait_with_output` would
+    // buffer whatever gpg writes. On a limit, an error or the timeout the child is killed.
+    let run = async {
+        let (plain, diag) = tokio::try_join!(
+            read_capped(stdout, MAX_PLAINTEXT_BYTES, "output"),
+            read_capped(stderr, MAX_DIAGNOSTICS_BYTES, "diagnostics")
+        )?;
+        let status = child.wait().await.map_err(|e| format!("Decryption failed: {e}"))?;
+        Ok::<_, String>((plain, diag, status))
+    };
+    let finished = tokio::time::timeout(GPG_TIMEOUT, run).await;
+    let (plain, diag, exit) = match finished {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            writer.abort();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(e);
+        }
+        Err(_) => {
+            writer.abort();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err("Decryption failed: gpg timed out".into());
+        }
     };
     let _ = writer.await;
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = String::from_utf8_lossy(&diag);
     // python-gnupg: `ok` only with [GNUPG:] DECRYPTION_OKAY; `status` = last status description
     let decryption_ok = stderr.lines().any(|l| l.starts_with("[GNUPG:] DECRYPTION_OKAY"));
-    if out.status.success() && decryption_ok {
-        return Ok(out.stdout);
+    if exit.success() && decryption_ok {
+        return Ok(plain);
     }
     let status = stderr
         .lines()
@@ -264,6 +310,19 @@ mod tests {
         let missing = GpgConfig { enabled: true, home: None, binary: "paperrust-no-such-gpg".into() };
         let r = rt.block_on(decrypt_if_needed(&missing, &enc, b""));
         assert!(r.as_ref().is_err_and(|e| e.contains("not found")), "{r:?}");
+    }
+
+    /// PR-420: output of the child is read up to a limit, never without bound.
+    #[tokio::test]
+    async fn child_output_is_capped() {
+        use tokio::io::AsyncReadExt;
+        let within = read_capped(tokio::io::repeat(b'a').take(1000), 1000, "output").await;
+        assert_eq!(within.map(|v| v.len()), Ok(1000));
+        // an endless stream stops at the limit instead of filling memory
+        let endless = read_capped(tokio::io::repeat(b'a'), 100_000, "output").await;
+        assert!(endless.as_ref().is_err_and(|e| e.contains("larger than the limit of 100000 bytes")), "{endless:?}");
+        let one_over = read_capped(tokio::io::repeat(b'a').take(1001), 1000, "diagnostics").await;
+        assert!(one_over.is_err_and(|e| e.contains("gpg diagnostics")));
     }
 
     /// Real encryption and decryption with the `gpg` program (own keyring in a

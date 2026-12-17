@@ -61,10 +61,24 @@ export function shareVersions(versions: DocumentVersionInfo[] | undefined, rootI
   }))
 }
 
-/** Preselection: the newest redacted version, otherwise the main document (like paperless-ngx). */
-export function defaultShareVersion(list: ShareVersion[], rootId: number): number {
+/**
+ * Audit PR-276: must the user pick the version himself? Yes whenever the document has more than one version
+ * and none of them carries the redaction mark. The mark can be missing although a version was redacted
+ * (recording it failed, or the version was replaced from outside); then the main document is the fully
+ * readable original and must not be the silent default.
+ */
+export function needsVersionChoice(list: ShareVersion[]): boolean {
+  return list.length > 1 && !list.some((v) => v.redacted)
+}
+
+/**
+ * Preselection: the newest redacted version; with a single version the main document (like paperless-ngx);
+ * `undefined` when the user has to choose ({@link needsVersionChoice}).
+ */
+export function defaultShareVersion(list: ShareVersion[], rootId: number): number | undefined {
   const redacted = list.filter((v) => v.redacted)
-  return redacted.length ? redacted[redacted.length - 1].id : rootId
+  if (redacted.length) return redacted[redacted.length - 1].id
+  return needsVersionChoice(list) ? undefined : rootId
 }
 
 /** Note "what is visible where" – only if there is at least one redacted version. */

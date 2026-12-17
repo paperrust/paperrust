@@ -53,7 +53,7 @@ pub async fn any_not_permitted(
         .to_owned();
     let q = Query::select().expr(Expr::exists(inner)).to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let (b,): (bool,) = sqlx::query_as_with(&sql, values).fetch_one(&mut *conn).await?;
+    let (b,): (bool,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *conn).await?;
     Ok(b)
 }
 
@@ -68,7 +68,7 @@ pub async fn owns_all_roots(conn: &mut PgConnection, user: &CurrentUser, ids: &[
         .and_where(Expr::expr(authorizing_owner()).ne(user.id));
     let q = Query::select().expr(Expr::exists(inner)).to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let (foreign,): (bool,) = sqlx::query_as_with(&sql, values).fetch_one(&mut *conn).await?;
+    let (foreign,): (bool,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *conn).await?;
     Ok(!foreign)
 }
 
@@ -105,6 +105,35 @@ pub async fn has_document_permissions(
     Ok(ok)
 }
 
+/// The acting user as stored NOW (groups, model permissions, `is_active`), read over the caller's
+/// connection – i.e. inside its transaction, after the document rows are locked (audit PR-213,
+/// PR-214). `None` = the account is gone or was deactivated since the request was authenticated.
+pub async fn reload_active_user(conn: &mut PgConnection, user_id: i64) -> Result<Option<CurrentUser>, ApiError> {
+    Ok(pl_authz::user::load_user_by_id(&mut *conn, user_id).await?.filter(|u| u.is_active))
+}
+
+/// [`has_document_permissions`] evaluated with the CURRENT state: the user is read again and the
+/// object permissions come from the caller's transaction. Call it after locking the document rows,
+/// so that an owner/group/grant change committed while the request waited is honoured and a later
+/// one waits for this transaction (audit PR-214).
+pub async fn has_document_permissions_now(
+    conn: &mut PgConnection,
+    user_id: i64,
+    documents: &[i64],
+    needs: OperationNeeds,
+) -> Result<bool, ApiError> {
+    match reload_active_user(conn, user_id).await? {
+        Some(user) => has_document_permissions(conn, &user, documents, needs).await,
+        None => Ok(false),
+    }
+}
+
+/// `OwnedObjectSerializer.update`: may `user` change owner or permissions of an object owned by
+/// `owner_id`? (superuser, the owner, or nobody owns it)
+pub fn may_change_ownership(user: &CurrentUser, owner_id: Option<i64>) -> bool {
+    user.is_superuser || owner_id.is_none() || owner_id == Some(user.id)
+}
+
 /// Entry of an action in `PermissionsSpec`: `None` = key missing (leave unchanged).
 #[derive(Clone, Debug, Default)]
 pub struct GranteesUpdate {
@@ -121,7 +150,7 @@ async fn existing_ids(conn: &mut PgConnection, table: &str, ids: &[i64]) -> Resu
     }
     let q = Query::select().column(a("id")).from(a(table)).and_where(Expr::col(a("id")).is_in(ids.iter().copied())).to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows: Vec<(i32,)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+    let rows: Vec<(i32,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
     Ok(rows.into_iter().map(|(i,)| i64::from(i)).collect())
 }
 
@@ -138,7 +167,7 @@ async fn permission_ids(conn: &mut PgConnection, ctype: i32, codenames: &[String
         .and_where(Expr::col(a("codename")).is_in(codenames.iter().cloned()))
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    Ok(sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?)
+    Ok(sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?)
 }
 
 /// `set_permissions_for_objects(permissions, Document, pks, merge=merge)`
@@ -212,7 +241,7 @@ async fn apply_entry(
             del.and_where(Expr::col(a(identity_field)).is_not_in(add_ids.iter().copied()));
         }
         let (sql, values) = del.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
     }
 
     if add_ids.is_empty() {
@@ -236,7 +265,7 @@ async fn apply_entry(
         }
         ins.on_conflict(sea_query::OnConflict::new().do_nothing().to_owned());
         let (sql, values) = ins.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
     }
     Ok(())
 }

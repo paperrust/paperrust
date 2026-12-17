@@ -30,8 +30,8 @@ async fn fresh_db(server: &str, name: &str, max_conn: u32) -> PgPool {
     assert!(name.starts_with("pl_fix1_") && name != TEMPLATE);
     pl_authz::grants::set_native(true);
     let admin = PgPool::connect(&format!("{server}/postgres")).await.expect("admin");
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).execute(&admin).await.expect("drop");
-    sqlx::query(&format!("CREATE DATABASE {name} TEMPLATE {TEMPLATE}")).execute(&admin).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&admin).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {name} TEMPLATE {TEMPLATE}"))).execute(&admin).await.expect("create");
     admin.close().await;
     PgPoolOptions::new().max_connections(max_conn).connect(&format!("{server}/{name}")).await.expect("connect")
 }
@@ -39,7 +39,7 @@ async fn fresh_db(server: &str, name: &str, max_conn: u32) -> PgPool {
 async fn drop_db(server: &str, pool: PgPool, name: &str) {
     pool.close().await;
     let admin = PgPool::connect(&format!("{server}/postgres")).await.expect("admin");
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).execute(&admin).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&admin).await;
     admin.close().await;
 }
 

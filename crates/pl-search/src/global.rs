@@ -15,7 +15,10 @@
 //
 // Serializer context: upstream passes only `context={"request": request}` – no `user=`
 // kwarg, no `full_perms`, no `view`. Consequences reproduced here:
-//   * `self.user` is None → `user_can_change` is `owner is None` (never the per-user check),
+//   * NOT reproduced (PR-235, Known differences): upstream's `self.user` is None, so its
+//     `user_can_change` is `owner is None` even for the owner. Here it is the value of the detail
+//     endpoint for the requesting user: no owner, own object, active superuser, or a
+//     `change_<model>` object grant to the user or one of their groups (one query per section),
 //   * `permissions` never appears (full_perms is False regardless of the query string),
 //   * annotated `document_count` is missing on top-level objects (read-only field skipped),
 //     but present on tag children (`get_children` annotates), children ordered by
@@ -26,7 +29,7 @@
 // pl-search, pl-fields-views keeps them private) are reproduced locally from those crates'
 // implementations; see docs/contract/pl-search.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pl_authz::ObjectModel;
@@ -83,32 +86,29 @@ impl Ctx {
     }
 }
 
-/// The serializers' `self.user` (None): `get_user_can_change` → `owner is None`.
-fn no_user() -> User {
-    User {
-        id: i64::MIN,
-        username: String::new(),
-        password: String::new(),
-        first_name: String::new(),
-        last_name: String::new(),
-        email: String::new(),
-        is_active: false,
-        is_staff: false,
-        is_superuser: false,
-        last_login: None,
-        date_joined: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
-        groups: Vec::new(),
-        permissions: Default::default(),
-    }
+/// `OwnedObjectSerializer.get_user_can_change` for the requesting user: no owner, own object,
+/// active superuser, or an object grant (`granted`, from [`granted_change_ids`]).
+fn can_change(user: &User, owner: Option<i64>, id: i64, granted: &HashSet<i64>) -> Value {
+    Value::Bool(owner.is_none() || owner == Some(user.id) || (user.is_active && user.is_superuser) || granted.contains(&id))
 }
 
-fn can_change(owner: Option<i64>) -> Value {
-    Value::Bool(owner.is_none())
+/// The ones of `ids` (rows of `model`) on which the user or one of their groups holds the object
+/// permission `perm` (`change_<model>`). One query for all ids; none for superusers (decided
+/// without grants) and inactive users (guardian grants nothing to them).
+async fn granted_change_ids(c: &Ctx, model: &ObjectModel, perm: &str, ids: &[i64]) -> Result<HashSet<i64>, ViewError> {
+    if ids.is_empty() || !c.user.is_active || c.user.is_superuser {
+        return Ok(HashSet::new());
+    }
+    let mut q = Query::select();
+    q.expr(Expr::cust("\"t\".\"id\"::int8")).from_as(a(model.table), a("t"));
+    q.and_where(Expr::col((a("t"), a("id"))).is_in(ids.to_vec()));
+    q.and_where(pl_authz::objects::granted_key_cond(&c.user, model, perm, Expr::col((a("t"), a("id"))).into()));
+    Ok(ids_query(&c.db, &q).await?.into_iter().collect())
 }
 
 async fn ids_query(db: &PgPool, q: &SelectStatement) -> Result<Vec<i64>, ViewError> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     rows.iter().map(|r| r.try_get::<i64, _>(0).map_err(ViewError::from)).collect()
 }
 
@@ -127,20 +127,26 @@ async fn matching_objects(c: &Ctx, kind: Kind, query: &str, limit: usize) -> Res
     q.order_by((a(ALIAS), a("name")), Order::Asc);
     q.limit(limit as u64);
     let rows: Vec<ObjectRow> = fetch(&c.db, kind, &q, false, false).await.map_err(api)?;
-    let nobody = no_user();
     let no_grants = HashMap::new();
-    let none = Default::default();
-    let mut out = Vec::with_capacity(rows.len());
+    let mut with_children = Vec::with_capacity(rows.len());
+    let mut ids: Vec<i64> = Vec::new();
     for row in &rows {
         let children = if kind == Kind::Tag {
             Some(pl_objects::objects::children_of(&c.db, &c.user, row, &c.request).await.map_err(api)?)
         } else {
             None
         };
+        ids.extend(pl_objects::serialize::all_pks(std::slice::from_ref(row), children.as_ref()));
+        with_children.push((row, children));
+    }
+    // PR-235: `user_can_change` of the requesting user for all serialized objects, one query
+    let granted = granted_change_ids(c, kind.model(), kind.codename("change"), &ids).await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (row, children) in &with_children {
         let sctx = SerCtx {
-            user: &nobody,
+            user: &c.user,
             full_perms: false,
-            change: ChangeSource::PerObject(&none),
+            change: ChangeSource::PerObject(&granted),
             grantees: &no_grants,
             children: children.as_ref(),
         };
@@ -173,7 +179,7 @@ async fn saved_views(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>, V
     q.order_by((a("sv"), a("name")), Order::Asc);
     q.limit(limit as u64);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(&c.db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&c.db).await?;
     let ids: Vec<i64> = rows.iter().map(|r| r.try_get::<i64, _>("id")).collect::<Result<_, _>>()?;
     let mut rules: HashMap<i64, Vec<Value>> = HashMap::new();
     if !ids.is_empty() {
@@ -192,6 +198,7 @@ async fn saved_views(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>, V
         }
     }
     let legacy = if c.api_version < 10 && !rows.is_empty() { Some(legacy_visibility(&c.db, c.user.id).await?) } else { None };
+    let granted = granted_change_ids(c, &SAVED_VIEW, "change_savedview", &ids).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
         let id: i64 = r.try_get("id")?;
@@ -210,7 +217,7 @@ async fn saved_views(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>, V
             r.try_get::<Option<sqlx::types::Json<Value>>, _>("display_fields")?.map(|j| j.0).unwrap_or(Value::Null),
         );
         m.insert("owner".into(), json!(owner));
-        m.insert("user_can_change".into(), can_change(owner));
+        m.insert("user_can_change".into(), can_change(&c.user, owner, id, &granted));
         if let Some((dash, side)) = &legacy {
             m.insert("show_on_dashboard".into(), json!(py_in(dash, id)));
             m.insert("show_in_sidebar".into(), json!(py_in(side, id)));
@@ -310,7 +317,7 @@ async fn mail_rules(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>, Vi
     q.cond_where(c.restrict(&MAIL_RULE, "view_mailrule", "r"));
     q.limit(limit as u64);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(&c.db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&c.db).await?;
     let ids: Vec<i64> = rows.iter().map(|r| r.try_get::<i64, _>("id")).collect::<Result<_, _>>()?;
     // assign_tags in Tag.Meta.ordering ("name",)
     let mut tags: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -327,6 +334,7 @@ async fn mail_rules(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>, Vi
             tags.entry(rule).or_default().push(tag);
         }
     }
+    let granted = granted_change_ids(c, &MAIL_RULE, "change_mailrule", &ids).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
         let id: i64 = r.try_get("id")?;
@@ -361,16 +369,18 @@ async fn mail_rules(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>, Vi
         m.insert("consumption_scope".into(), json!(r.try_get::<i64, _>("consumption_scope")?));
         m.insert("pdf_layout".into(), json!(r.try_get::<i64, _>("pdf_layout")?));
         m.insert("owner".into(), json!(owner));
-        m.insert("user_can_change".into(), can_change(owner));
+        m.insert("user_can_change".into(), can_change(&c.user, owner, id, &granted));
         m.insert("stop_processing".into(), json!(r.try_get::<bool, _>("stop_processing")?));
         out.push(Value::Object(m));
     }
     Ok(out)
 }
 
-/// `ObfuscatedPasswordField.to_representation`.
-fn obfuscate(pw: &str) -> String {
-    "*".repeat(pw.chars().count().max(10))
+/// Mask shown instead of a mail password or token: always ten stars, like the account endpoint of
+/// pl-mail (PR-233). Upstream's `ObfuscatedPasswordField` prints one star per character (at least
+/// ten), which gives away the length of longer secrets.
+fn obfuscate(_secret: &str) -> String {
+    "*".repeat(10)
 }
 
 async fn mail_accounts(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>, ViewError> {
@@ -396,13 +406,16 @@ async fn mail_accounts(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>,
     q.cond_where(c.restrict(&MAIL_ACCOUNT, "view_mailaccount", "ma"));
     q.limit(limit as u64);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(&c.db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&c.db).await?;
+    let ids: Vec<i64> = rows.iter().map(|r| r.try_get::<i64, _>("id")).collect::<Result<_, _>>()?;
+    let granted = granted_change_ids(c, &MAIL_ACCOUNT, "change_mailaccount", &ids).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
+        let id: i64 = r.try_get("id")?;
         let owner: Option<i64> = r.try_get("owner_id")?;
         let exp: Option<chrono::DateTime<chrono::Utc>> = r.try_get("expiration")?;
         let mut m = Map::new();
-        m.insert("id".into(), json!(r.try_get::<i64, _>("id")?));
+        m.insert("id".into(), json!(id));
         m.insert("name".into(), json!(r.try_get::<String, _>("name")?));
         m.insert("imap_server".into(), json!(r.try_get::<String, _>("imap_server")?));
         m.insert("imap_port".into(), json!(r.try_get::<Option<i64>, _>("imap_port")?));
@@ -412,7 +425,7 @@ async fn mail_accounts(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>,
         m.insert("character_set".into(), json!(r.try_get::<String, _>("character_set")?));
         m.insert("is_token".into(), json!(r.try_get::<bool, _>("is_token")?));
         m.insert("owner".into(), json!(owner));
-        m.insert("user_can_change".into(), can_change(owner));
+        m.insert("user_can_change".into(), can_change(&c.user, owner, id, &granted));
         m.insert("account_type".into(), json!(r.try_get::<i64, _>("account_type")?));
         m.insert("expiration".into(), pl_core::datetime::format_datetime_opt(exp.as_ref(), &c.tz));
         out.push(Value::Object(m));
@@ -445,7 +458,7 @@ async fn custom_fields(c: &Ctx, query: &str, limit: usize) -> Result<Vec<Value>,
     q.order_by((a("cf"), a("created")), Order::Asc);
     q.limit(limit as u64);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(&c.db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&c.db).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
         let mut m = Map::new();
@@ -585,10 +598,46 @@ mod tests {
         }
     }
 
+    fn user(id: i64, is_superuser: bool, is_active: bool) -> User {
+        User {
+            id,
+            username: format!("u{id}"),
+            password: String::new(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: String::new(),
+            is_active,
+            is_staff: false,
+            is_superuser,
+            last_login: None,
+            date_joined: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            groups: Vec::new(),
+            permissions: Default::default(),
+        }
+    }
+
+    /// PR-235: the global search answered `user_can_change = false` for the owner and for users
+    /// with a change grant; it must be the value of the detail endpoint.
     #[test]
-    fn nobody_can_change_only_unowned() {
-        assert_eq!(can_change(None), Value::Bool(true));
-        assert_eq!(can_change(Some(2)), Value::Bool(false));
+    fn user_can_change_like_the_detail_endpoint() {
+        let none = HashSet::new();
+        let granted: HashSet<i64> = [5].into();
+        let u = user(2, false, true);
+        assert_eq!(can_change(&u, None, 5, &none), Value::Bool(true), "unowned");
+        assert_eq!(can_change(&u, Some(2), 5, &none), Value::Bool(true), "owner");
+        assert_eq!(can_change(&u, Some(3), 5, &none), Value::Bool(false), "foreign, no grant");
+        assert_eq!(can_change(&u, Some(3), 5, &granted), Value::Bool(true), "user or group change grant");
+        assert_eq!(can_change(&u, Some(3), 6, &granted), Value::Bool(false), "grant on another object");
+        assert_eq!(can_change(&user(9, true, true), Some(3), 5, &none), Value::Bool(true), "active superuser");
+        assert_eq!(can_change(&user(9, true, false), Some(3), 5, &none), Value::Bool(false), "inactive superuser");
+    }
+
+    /// PR-233: neither the secret nor its length shows (short and long passwords and tokens).
+    #[test]
+    fn mail_secret_mask_has_a_fixed_length() {
+        for secret in ["", "pw", "exactly10!", "a-much-longer-password-than-ten-characters", &"t".repeat(2048), "pässwörter-ü"] {
+            assert_eq!(obfuscate(secret), "**********", "{} characters", secret.chars().count());
+        }
     }
 
     #[test]

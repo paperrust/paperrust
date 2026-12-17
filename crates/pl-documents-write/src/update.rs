@@ -34,10 +34,12 @@ use crate::views::Peer;
 
 /// Request context for auditlog (middleware data + settings).
 pub fn log_ctx(state: &AppState, ctx: &RequestContext, auth: &AuthUser, peer: Option<std::net::SocketAddr>) -> LogCtx {
-    let meta = crate::audit::RequestMeta::from_request(&ctx.headers, peer);
+    // Audit PR-305: forwarding headers only from a trusted proxy.
+    let meta = crate::audit::RequestMeta::for_state(state, &ctx.headers, peer);
     let user = auth.user();
-    let (actor_id, actor_email) =
-        pl_core::client::audit_actor(user.id, &user.email, crate::user::request_user_source(auth.context().method));
+    // Audit PR-374 (contract "Known differences"): the authenticated user is the actor whatever
+    // the authentication method (upstream: NULL for token/basic).
+    let (actor_id, actor_email) = pl_core::client::audit_actor_attributed(user.id, &user.email);
     LogCtx::middleware(
         state.config().audit_log_enabled,
         actor_id.as_ref().map(|id| (id, actor_email.as_deref())),
@@ -121,11 +123,11 @@ async fn content_doc_id(conn: &mut PgConnection, ctx: &RequestContext, root_id: 
     };
     match ctx.query.get("version") {
         None => {
-            let v: Option<i32> = sqlx::query_scalar(&latest(false)).bind(root_id as i32).fetch_optional(&mut *conn).await?;
+            let v: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*latest(false))).bind(root_id as i32).fetch_optional(&mut *conn).await?;
             Ok(v.map(i64::from).unwrap_or(root_id))
         }
         Some("") => {
-            let v: Option<i32> = sqlx::query_scalar(&latest(true)).bind(root_id as i32).fetch_optional(&mut *conn).await?;
+            let v: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*latest(true))).bind(root_id as i32).fetch_optional(&mut *conn).await?;
             Ok(v.map(i64::from).unwrap_or(root_id))
         }
         Some(p) => {
@@ -284,12 +286,14 @@ async fn update(
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let r: ApiResult<()> = async {
+            // `txscope::run`: files renamed inside this attempt are moved back if it does not
+            // commit (audit PR-215).
+            let r: ApiResult<()> = crate::txscope::run(&media.media_lock, async {
                 let mut tx = begin_root_tx(conn, root.id).await?;
                 apply_update(&mut tx, &base_ctx, &media, &user, &root, vd.clone(), &sdata, spartial).await?;
                 tx.commit().await?;
                 Ok(())
-            }
+            })
             .await;
             if !retry_conflict(&r, attempt, root.id).await {
                 break r?;
@@ -340,12 +344,14 @@ async fn update(
         let mut attempt = 0u32;
         let outcome = loop {
             attempt += 1;
-            let r = async {
+            // `txscope::run`: the workflow's file moves follow this transaction (audit PR-215)
+            // and its "remove password" action starts only for the committed run (audit PR-402).
+            let r = crate::txscope::run(&media.media_lock, async {
                 let mut tx = begin_root_tx(conn, root.id).await?;
                 let o = crate::workflows::run_updated(&mut tx, &after, &media, tz, root.id).await?;
                 tx.commit().await?;
                 Ok(o)
-            }
+            })
             .await;
             if !retry_conflict(&r, attempt, root.id).await {
                 break r?;
@@ -416,7 +422,7 @@ pub(crate) async fn save_version_content(
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        let r: ApiResult<()> = async {
+        let r: ApiResult<()> = crate::txscope::run(&media.media_lock, async {
             let mut tx = sqlx::Connection::begin(&mut *conn).await?;
             lock_root_then_version(&mut tx, root_id, version_id).await?;
             if let Some(mut cd) = docs::load_global(&mut tx, version_id).await? {
@@ -425,7 +431,7 @@ pub(crate) async fn save_version_content(
             }
             tx.commit().await?;
             Ok(())
-        }
+        })
         .await;
         match r {
             Err(e) if e.is_retryable() && attempt < pl_consumer::db::MAX_ATTEMPTS => {
@@ -446,7 +452,7 @@ pub(crate) async fn lock_root_then_version(conn: &mut PgConnection, root_id: i64
 /// only with the "multiple number ranges" switch; a different value set by hand remains). Own
 /// transaction; errors are only logged, the change to the document stays valid.
 async fn set_asn_location(conn: &mut PgConnection, ctx: &LogCtx, media: &MediaCfg, doc_id: i64, asn: i64, own_fields: &[i64]) {
-    let r: Result<(), String> = async {
+    let r: Result<(), String> = crate::txscope::run(&media.media_lock, async {
         let mut tx = sqlx::Connection::begin(&mut *conn).await.map_err(|e| e.to_string())?;
         let res: Result<(), String> = async {
             let Some(p) = pl_consumer::asn_location::plan(&mut tx, doc_id, asn, own_fields).await.map_err(|e| e.to_string())? else {
@@ -467,7 +473,7 @@ async fn set_asn_location(conn: &mut PgConnection, ctx: &LogCtx, media: &MediaCf
                 Err(e)
             }
         }
-    }
+    })
     .await;
     if let Err(e) = r {
         tracing::warn!(target: "paperrust.asn_location", "document {doc_id}: could not set location for ASN {asn}: {e}");
@@ -519,6 +525,25 @@ async fn apply_update(
     partial: bool,
 ) -> ApiResult<()> {
     let doc_id = root.id;
+    // Audit PR-213: `root` and `user` were read before this transaction. Now that the row is
+    // locked, decide with the CURRENT state: the document as stored, the user as stored (active,
+    // groups, model permissions) and the object permission evaluated in this transaction. An
+    // owner change or a revoked grant committed while this request waited rejects it; one that
+    // comes later waits for this transaction.
+    let Some(stored) = docs::load_live(conn, doc_id).await? else {
+        return Err(ApiError::Core(pl_core::ApiError::not_found_model("Document")));
+    };
+    let denied = || ApiError::Core(pl_core::ApiError::permission_denied());
+    let Some(user) = crate::perms::reload_active_user(conn, user.id).await? else {
+        return Err(denied());
+    };
+    let user = &user;
+    if !user.is_superuser
+        && (!crate::user::has_perm(user, "change_document")
+            || crate::perms::any_not_permitted(conn, user, &[doc_id], "change_document", false).await?)
+    {
+        return Err(denied());
+    }
     if let Some(cd) = vd.created_date.take() {
         if vd.created.is_none() {
             vd.created = Some(cd);
@@ -536,7 +561,7 @@ async fn apply_update(
                     continue;
                 }
                 if let Some(list) = c.value_document_ids.as_ref().filter(|v| !v.is_null()) {
-                    let ids: Vec<i64> = list.as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+                    let ids: Vec<i64> = serializer::doclink_ids(list);
                     for d in ids {
                         cfi::remove_doclink(conn, base_ctx, media, doc_id, &f, d).await?;
                     }
@@ -572,9 +597,9 @@ async fn apply_update(
     let ctx = if base_ctx.enabled { base_ctx.set_actor(user.id, &user.email) } else { base_ctx.clone() };
 
     // OwnedObjectSerializer.update
-    let owner_changed = vd.owner.is_some_and(|o| o != root.owner_id);
-    if (owner_changed || vd.set_permissions.is_some()) && !(user.is_superuser || root.owner_id == Some(user.id) || root.owner_id.is_none())
-    {
+    // (PR-213: against the owner stored now, not the copy from `get_object`)
+    let owner_changed = vd.owner.is_some_and(|o| o != stored.owner_id);
+    if (owner_changed || vd.set_permissions.is_some()) && !crate::perms::may_change_ownership(user, stored.owner_id) {
         return Err(ApiError::Core(pl_core::ApiError::permission_denied_msg("Insufficient permissions.")));
     }
     if let Some(spec) = &vd.set_permissions {
@@ -655,7 +680,7 @@ async fn apply_update(
                 Ok(item) => {
                     let value = item.value.clone().unwrap_or(Value::Null);
                     if item.field.data_type == "documentlink" {
-                        let ids: Vec<i64> = value.as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+                        let ids: Vec<i64> = serializer::doclink_ids(&value);
                         cfi::reflect_doclinks(conn, &ctx, media, doc_id, &item.field, &ids).await?;
                     }
                     let id = cfi::update_or_create(conn, &ctx, media, doc_id, &item.field, &value).await?;
@@ -710,6 +735,41 @@ pub async fn destroy_handler(
     match r {
         Ok(r) => r,
         Err(e) => e.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use crate::perms::may_change_ownership;
+
+    fn user(id: i64, superuser: bool) -> pl_authz::User {
+        pl_authz::User {
+            id,
+            username: format!("u{id}"),
+            password: String::new(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: String::new(),
+            is_active: true,
+            is_staff: false,
+            is_superuser: superuser,
+            last_login: None,
+            date_joined: chrono::Utc::now(),
+            groups: Vec::new(),
+            permissions: Default::default(),
+        }
+    }
+
+    /// Audit PR-213: the owner guard is evaluated against the owner stored NOW. `get_object` saw
+    /// owner 7 (the caller); meanwhile the document went to user 9 – both serialised orders:
+    /// transfer first → the former owner is refused; PATCH first → still the owner, allowed.
+    #[test]
+    fn former_owner_is_refused_after_transfer() {
+        let former = user(7, false);
+        assert!(may_change_ownership(&former, Some(7)), "PATCH before the transfer");
+        assert!(!may_change_ownership(&former, Some(9)), "PATCH after the transfer");
+        assert!(may_change_ownership(&former, None), "unowned");
+        assert!(may_change_ownership(&user(1, true), Some(9)), "superuser");
     }
 }
 

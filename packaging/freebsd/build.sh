@@ -18,6 +18,8 @@
 #   OUT_DIR             default ./out
 #   SKIP_PKG_INSTALL=1  do not install build/runtime packages with pkg(8)
 #   MAKE_PKG=0          only the tar.gz, no native pkg(8) package
+#   RUSTUP_INIT_SHA256  expected SHA-256 of the rustup installer script (only used when rustup is
+#                       missing); the build stops before running it when the download differs
 #
 # Output in OUT_DIR:
 #   PaperRust-<ver>-freebsd-<arch>.tar.gz   tree for PREFIX=/usr/local (bin/, share/paperrust/, etc/rc.d/ …)
@@ -87,9 +89,26 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 if ! command -v rustup >/dev/null 2>&1; then
 	log "rustup"
-	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
-	sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none --no-modify-path
-	rm -f /tmp/rustup-init.sh
+	# Private directory created for this run only (mktemp -d: mode 0700, fresh name), removed on
+	# success and on failure. Never a fixed name in the shared /tmp.
+	RUSTUP_TMP="$(mktemp -d "${TMPDIR:-/tmp}/paperrust-rustup.XXXXXXXX")" || die "mktemp failed"
+	trap 'rm -rf "$RUSTUP_TMP"' EXIT
+	trap 'rm -rf "$RUSTUP_TMP"; exit 1' INT TERM HUP
+	RUSTUP_INIT="$RUSTUP_TMP/rustup-init.sh"
+	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$RUSTUP_INIT"
+	# The file that runs must be the one just downloaded: a regular, non-empty file (no link) that
+	# is the rustup installer; RUSTUP_INIT_SHA256 pins its exact content when set.
+	if [ -L "$RUSTUP_INIT" ] || [ ! -f "$RUSTUP_INIT" ] || [ ! -s "$RUSTUP_INIT" ]; then
+		die "rustup installer download is not a regular file"
+	fi
+	grep -q 'rustup-init' "$RUSTUP_INIT" || die "downloaded file is not the rustup installer"
+	if [ -n "${RUSTUP_INIT_SHA256:-}" ]; then
+		got="$(sha256 -q "$RUSTUP_INIT")"
+		[ "$got" = "$RUSTUP_INIT_SHA256" ] || die "rustup installer checksum mismatch (got $got)"
+	fi
+	sh "$RUSTUP_INIT" -y --profile minimal --default-toolchain none --no-modify-path
+	rm -rf "$RUSTUP_TMP"
+	trap - EXIT INT TERM HUP
 fi
 # no argument: installs the toolchain named in rust-toolchain.toml (rustup >= 1.28)
 rustup toolchain install || rustup show
@@ -147,6 +166,17 @@ install -m 0644 "$REPO/LICENSE" "$REPO/NOTICE" "$P/share/licenses/paperrust/"
 if [ -f "$REPO/upstream/LICENSE" ]; then
 	install -m 0644 "$REPO/upstream/LICENSE" "$P/share/licenses/paperrust/paperless-ngx/LICENSE"
 fi
+# License texts the shipped NOTICE refers to (WordCraft, its fonts, craft-libs, heic-rs), under the
+# same relative path NOTICE names; the package must not ship a NOTICE that points at missing files.
+PDFTOOL_LICENSES="wordcraft/LICENSE-MIT wordcraft/LICENSE-MIT-craft-libs wordcraft/OFL-Inter.txt
+wordcraft/OFL-JetBrainsMono.txt wordcraft/OFL-SourceSans3.txt wordcraft/OFL-SourceSerif4.txt
+heic-rs/LICENSE-MIT heic-rs/NOTICE"
+LIC_DST="$P/share/licenses/paperrust/crates/pl-pdftools/licenses"
+mkdir -p "$LIC_DST/wordcraft" "$LIC_DST/heic-rs"
+for f in $PDFTOOL_LICENSES; do
+	install -m 0644 "$REPO/crates/pl-pdftools/licenses/$f" "$LIC_DST/$f"
+	[ -s "$LIC_DST/$f" ] || die "license text $f missing in the package tree"
+done
 printf '%s\n' "$VERSION" >"$P/share/paperrust/VERSION"
 find "$P" -type d -exec chmod 0755 {} +
 find "$P/share" -type f -exec chmod 0644 {} +

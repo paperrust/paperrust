@@ -1,0 +1,30 @@
+{
+ "rules": [
+  {
+   "name": "workflow-action-passwords-masked",
+   "reason": "Audit PR-175 (2026-11-29), bewusst: upstream gibt die gespeicherten Dokument-Passwörter einer Workflow-Aktion (passwords) im Klartext zurück; PaperRust gibt in jeder Darstellung (Liste, Detail, Antwort auf Schreibzugriffe, verschachtelt in /api/workflows/) je Eintrag nur die Maske aus. Akzeptiert wird ausschließlich genau dieser Wert auf der PaperRust-Seite und nur bei gleichem Status; Anzahl und Reihenfolge der Einträge werden weiter verglichen. Blind eingetragen (kein Paritätslauf seit der Änderung).",
+   "ref": "docs/contract/pl-workflows.md#known-differences (15. Geheimnisse werden nie ausgegeben, PR-175)",
+   "case": "*",
+   "kind": [
+    "value"
+   ],
+   "path": "(step\\d+:)?\\$(\\.results\\[\\d+\\])?(\\.actions\\[\\d+\\])?\\.passwords(\\[\\d+\\])?",
+   "b": "**********",
+   "status": "same",
+   "target": "b"
+  },
+  {
+   "name": "workflow-webhook-header-values-masked",
+   "reason": "Audit PR-175 (2026-11-29), bewusst: upstream gibt die Werte der Webhook-Header (z. B. Authorization) im Klartext zurück; PaperRust gibt je Header nur die Maske aus, die Header-Namen bleiben sichtbar und werden weiter verglichen. Akzeptiert wird ausschließlich genau dieser Wert auf der PaperRust-Seite und nur bei gleichem Status. url, params und body des Webhooks sind nicht maskiert und fallen nicht unter die Regel. Blind eingetragen (kein Paritätslauf seit der Änderung).",
+   "ref": "docs/contract/pl-workflows.md#known-differences (15. Geheimnisse werden nie ausgegeben, PR-175)",
+   "case": "*",
+   "kind": [
+    "value"
+   ],
+   "path": "(step\\d+:)?\\$(\\.results\\[\\d+\\])?(\\.actions\\[\\d+\\])?\\.webhook\\.headers\\.[^.\\[\\]]+",
+   "b": "**********",
+   "status": "same",
+   "target": "b"
+  }
+ ]
+}

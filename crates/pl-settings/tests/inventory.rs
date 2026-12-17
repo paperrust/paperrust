@@ -23,6 +23,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("PAPERRUST_REDIS_CONNECT_TIMEOUT", "entfernt, nur Warnung"),
     ("PAPERRUST_REDIS_RETRY_AFTER", "entfernt, nur Warnung"),
     ("PAPERRUST_ASN_TEST_DATABASE_URL", "Test"),
+    ("PAPERRUST_CLI_USERS_TEST_DATABASE_URL", "Test (pl-cli users)"),
+    ("PAPERRUST_STORE_TEST_DATABASE_URL", "Test (pl-store legacy advisory lock)"),
+    ("PAPERRUST_PPOCR_SAMPLE", "Test (pl-ocr ppocr_e2e: local sample page)"),
+    ("PAPERRUST_TEST_PG", "Test (pl-fields-views bundles db)"),
+    ("PAPERRUST_TIMELINE_TEST_DATABASE_URL", "Test (pl-timeline backfill_lock)"),
+    ("PAPERRUST_FOLDERS_BENCH_DATABASE_URL", "Test (pl-api-v2 folders_bench, large DB copy)"),
+    ("PAPERRUST_CONSUMER_DM_TEST_DATABASE_URL", "Test (pl-consumer lock_table_db, stage-1 DB copy)"),
+    ("PAPERRUST_AI_DM_TEST_DATABASE_URL", "Test (pl-ai lock_table_db, stage-1 DB copy)"),
     // example names in the pl-system config.rs tests for the PAPERLESS_* startup mirror
     ("PAPERRUST_FUTURE_SETTING", "Test (pl-system config.rs)"),
     ("PAPERRUST_UPDATE_CHECK", "Test (pl-system config.rs)"),
@@ -30,6 +38,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("PAPERRUST_CONSUMER_TEST_DATABASE_URL", "Test"),
     ("PAPERRUST_FOLDERS_TEST_DATABASE_URL", "Test (pl-api-v2 folders_api)"),
     ("PAPERRUST_INDEXER_DB_URL", "Test"),
+    ("PAPERRUST_INDEXER_TEST_DATABASE_URL", "Test (pl-indexer dirty_db)"),
     ("PAPERRUST_INDEXER_PARITY_CONTROL_INDEX", "Test"),
     ("PAPERRUST_INDEXER_PARITY_DIR", "Test"),
     ("PAPERRUST_INTEGRITY_TEST_DATABASE_URL", "Test"),
@@ -62,6 +71,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("PAPERRUST_X", "Beispielname in Doku-Kommentaren/Tests"),
     ("PAPERRUST_ZZ_OV_FILE", "Test (pl-core live_overlay_precedence)"),
     ("PAPERRUST_ZZ_OV_GLOBAL", "Test (pl-core live_overlay_precedence)"),
+    ("PAPERRUST_ZZ_F_A", "Test (pl-core config file precedence)"),
+    ("PAPERRUST_ZZ_MIX_A", "Test (pl-core alias precedence)"),
+    ("PAPERRUST_ZZ_MIX_B", "Test (pl-core alias precedence)"),
+    ("PAPERRUST_ZZ_MIX_C", "Test (pl-core alias precedence)"),
     ("PAPERRUST_DB", "Präfix (starts_with) in pl-dbmigrate/src/switch.rs, kein eigener Name"),
 ];
 

@@ -185,43 +185,53 @@ pub async fn notes_create_handler(
         let result: ApiResult<Value> = async {
             let lctx = log_ctx(&state, &ctx, &auth, peer);
             let media = MediaCfg::from_config(&state.live_config());
-            let mut conn = state.db().acquire().await?;
-            let created = now_micros();
-            let id: i32 = sqlx::query_scalar(
-                "INSERT INTO documents_note (note, format, created, document_id, user_id) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-            )
-            .bind(&note)
-            .bind(format)
-            .bind(created)
-            .bind(doc_id as i32)
-            .bind(auth.user().id as i32)
-            .fetch_one(&mut *conn)
-            .await?;
-            if lctx.enabled {
-                let n = NoteRow {
-                    id: i64::from(id),
-                    note: note.clone(),
-                    format: format.to_string(),
-                    created,
-                    document_id: Some(doc_id),
-                    user_id: Some(auth.user().id),
-                    deleted_at: None,
-                    restored_at: None,
-                    transaction_id: None,
-                };
-                let ch = auditlog::diff(None, Some(&auditlog::note_fields(&n)), &[], None);
-                auditlog::write_diff(&mut conn, &lctx, "note", n.id, &n.note, auditlog::CREATE, ch).await?;
-                if let Some(d) = docs::load_global(&mut conn, doc_id).await? {
-                    let r = docs::repr(&mut conn, &d).await?;
-                    let mut ch = Map::new();
-                    ch.insert("Note Added".into(), json!(["None", id]));
-                    auditlog::write(&mut conn, &lctx, "document", doc_id, &r, auditlog::UPDATE, ch, None).await?;
+            let mut pc = state.db().acquire().await?;
+            // Audit PR-220: note, both audit entries and the document's `modified` are ONE
+            // transaction (upstream: autocommit per statement). A failing audit or document
+            // write leaves no note behind, so a repeated request cannot create it twice.
+            // `txscope::run`: a rename triggered by the save follows the transaction (PR-215).
+            crate::txscope::run(&media.media_lock, async {
+                let mut conn = sqlx::Connection::begin(&mut *pc).await?;
+                let created = now_micros();
+                let id: i32 = sqlx::query_scalar(
+                    "INSERT INTO documents_note (note, format, created, document_id, user_id) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                )
+                .bind(&note)
+                .bind(format)
+                .bind(created)
+                .bind(doc_id as i32)
+                .bind(auth.user().id as i32)
+                .fetch_one(&mut *conn)
+                .await?;
+                if lctx.enabled {
+                    let n = NoteRow {
+                        id: i64::from(id),
+                        note: note.clone(),
+                        format: format.to_string(),
+                        created,
+                        document_id: Some(doc_id),
+                        user_id: Some(auth.user().id),
+                        deleted_at: None,
+                        restored_at: None,
+                        transaction_id: None,
+                    };
+                    let ch = auditlog::diff(None, Some(&auditlog::note_fields(&n)), &[], None);
+                    auditlog::write_diff(&mut conn, &lctx, "note", n.id, &n.note, auditlog::CREATE, ch).await?;
+                    if let Some(d) = docs::load_global(&mut conn, doc_id).await? {
+                        let r = docs::repr(&mut conn, &d).await?;
+                        let mut ch = Map::new();
+                        ch.insert("Note Added".into(), json!(["None", id]));
+                        auditlog::write(&mut conn, &lctx, "document", doc_id, &r, auditlog::UPDATE, ch, None).await?;
+                    }
                 }
-            }
-            if let Some(mut d) = docs::load_global(&mut conn, doc_id).await? {
-                docs::save(&mut conn, &lctx, Some(&media), &mut d, Some(&["modified"])).await?;
-            }
-            drop(conn);
+                if let Some(mut d) = docs::load_global(&mut conn, doc_id).await? {
+                    docs::save(&mut conn, &lctx, Some(&media), &mut d, Some(&["modified"])).await?;
+                }
+                conn.commit().await?;
+                Ok::<(), ApiError>(())
+            })
+            .await?;
+            drop(pc);
             crate::index::add_or_update(&state, &[doc_id]).await;
             notes_json(&state, &auth, doc_id).await
         }
@@ -273,25 +283,34 @@ pub async fn notes_destroy_handler(
         };
         let lctx = log_ctx(&state, &ctx, &auth, peer);
         let media = MediaCfg::from_config(&state.live_config());
-        let mut conn = state.db().acquire().await?;
-        // get_object_or_404(Note, id=…, document=doc) – Note.objects (without trash)
-        let note = softdelete::load_note(&mut conn, note_id).await?.filter(|n| n.deleted_at.is_none() && n.document_id == Some(doc_id));
-        let Some(note) = note else {
-            return Err(ApiError::Core(pl_core::ApiError::not_found_model("Note")));
-        };
-        if lctx.enabled
-            && let Some(d) = docs::load_global(&mut conn, doc_id).await?
-        {
-            let r = docs::repr(&mut conn, &d).await?;
-            let mut ch = Map::new();
-            ch.insert("Note Deleted".into(), json!([note.id, "None"]));
-            auditlog::write(&mut conn, &lctx, "document", doc_id, &r, auditlog::UPDATE, ch, None).await?;
-        }
-        softdelete::soft_delete_note(&mut conn, &lctx, &note, uuid::Uuid::new_v4(), false).await?;
-        if let Some(mut d) = docs::load_global(&mut conn, doc_id).await? {
-            docs::save(&mut conn, &lctx, Some(&media), &mut d, Some(&["modified"])).await?;
-        }
-        drop(conn);
+        let mut pc = state.db().acquire().await?;
+        // Audit PR-220: the "Note Deleted" entry of the document, the soft delete of the note and
+        // the document's `modified` are ONE transaction (upstream: autocommit, entry first). If
+        // the delete fails, no entry claims a deletion that did not happen.
+        crate::txscope::run(&media.media_lock, async {
+            let mut conn = sqlx::Connection::begin(&mut *pc).await?;
+            // get_object_or_404(Note, id=…, document=doc) – Note.objects (without trash)
+            let note = softdelete::load_note(&mut conn, note_id).await?.filter(|n| n.deleted_at.is_none() && n.document_id == Some(doc_id));
+            let Some(note) = note else {
+                return Err(ApiError::Core(pl_core::ApiError::not_found_model("Note")));
+            };
+            if lctx.enabled
+                && let Some(d) = docs::load_global(&mut conn, doc_id).await?
+            {
+                let r = docs::repr(&mut conn, &d).await?;
+                let mut ch = Map::new();
+                ch.insert("Note Deleted".into(), json!([note.id, "None"]));
+                auditlog::write(&mut conn, &lctx, "document", doc_id, &r, auditlog::UPDATE, ch, None).await?;
+            }
+            softdelete::soft_delete_note(&mut conn, &lctx, &note, uuid::Uuid::new_v4(), false).await?;
+            if let Some(mut d) = docs::load_global(&mut conn, doc_id).await? {
+                docs::save(&mut conn, &lctx, Some(&media), &mut d, Some(&["modified"])).await?;
+            }
+            conn.commit().await?;
+            Ok::<(), ApiError>(())
+        })
+        .await?;
+        drop(pc);
         crate::index::add_or_update(&state, &[doc_id]).await;
         Ok(ok(&ctx, notes_json(&state, &auth, doc_id).await?))
     }

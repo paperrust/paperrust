@@ -168,12 +168,12 @@ async fn scan_and_smtp_end_to_end() {
     assert!(admin_url.contains("127.0.0.1") || admin_url.contains("localhost"), "local test databases only");
     let db = format!("pl_scan_e2e_{}", std::process::id());
     let admin = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&admin_url).await.expect("admin connect");
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {db}")).execute(&admin).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db} TEMPLATE paperless_snapshot")).execute(&admin).await.expect("create test db");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {db}"))).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {db} TEMPLATE paperless_snapshot"))).execute(&admin).await.expect("create test db");
     let url = format!("{}/{db}", admin_url.trim_end_matches('/').rsplit_once('/').unwrap().0);
     let result = tokio::spawn(run(url)).await;
     // always clean up
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)")).execute(&admin).await.expect("drop test db");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))).execute(&admin).await.expect("drop test db");
     if let Err(e) = result {
         std::panic::resume_unwind(e.into_panic());
     }
@@ -260,6 +260,11 @@ async fn run(url: String) {
     // a different user does not see the job, a superuser does
     assert_eq!(call(&r, "GET", &format!("/api/x-scan/jobs/{jid}/"), Some(VIEWER), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&r, "GET", &format!("/api/x-scan/jobs/{jid}/"), Some(SU), None).await.0, StatusCode::OK);
+    // unknown job (e.g. after a restart): 404 with a clear message
+    let (st, v) = call(&r, "GET", "/api/x-scan/jobs/00000000-0000-4000-8000-000000000000/", Some(ADDER), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(v["code"], "job_unknown", "{v}");
+    assert_eq!(v["detail"], pl_scan::api::JOB_UNKNOWN_DETAIL);
     {
         let calls = queue.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -315,7 +320,12 @@ async fn run(url: String) {
 
     // --- SMTP intake with real device storage ---
     let smtp_cfg = pl_scan::smtp::SmtpConfig::from_lookup(
-        |k| (k == pl_scan::smtp::SETTING_ENABLED).then(|| "on".into()),
+        // loopback: plaintext is allowed there (PR-421)
+        |k| match k {
+            pl_scan::smtp::SETTING_ENABLED => Some("on".into()),
+            pl_scan::smtp::SETTING_LISTEN => Some("127.0.0.1:2525".into()),
+            _ => None,
+        },
         scratch.path().to_path_buf(),
     )
     .unwrap()
@@ -366,6 +376,27 @@ async fn run(url: String) {
     sqlx::query("UPDATE auth_user SET is_active = false WHERE id = $1").bind(adder as i32).execute(&pool).await.unwrap();
     let (auth, _) = send_scan_mail(addr, &t2).await;
     assert!(auth.starts_with("535"), "inactive owner: {auth}");
+
+    // --- PR-372/PR-380: a device whose owner no longer exists is revoked by the list ---
+    sqlx::query(
+        "INSERT INTO paperrust_scan_device (name, token_hash, token_hint, owner_id) VALUES ('Verwaist', repeat('f', 64), 'scan-ff', 2147483000)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (st, v) = call(&r, "GET", "/api/x-scan/devices/", Some(SU), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let orphan = v["results"].as_array().unwrap().iter().find(|d| d["name"] == "Verwaist").expect("orphan listed").clone();
+    assert!(!orphan["revoked_at"].is_null() && orphan["owner_username"].is_null(), "{orphan}");
+    let oid = orphan["id"].as_i64().unwrap();
+    assert_eq!(call(&r, "DELETE", &format!("/api/x-scan/devices/{oid}/"), Some(SU), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(pl_scan::store::revoke_orphaned_devices(&pool).await.unwrap(), 0);
+
+    // --- PR-168: a plain-http scanner has no certificate; confirming one is refused ---
+    assert!(s["tls_fingerprint"].is_null(), "{s}");
+    let (st, v) =
+        call(&r, "PATCH", &format!("/api/x-scan/scanners/{sid}/"), Some(SU), Some(json!({"accept_certificate": true}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
 
     // --- Rename/remove scanner ---
     let (st, v) = call(&r, "PATCH", &format!("/api/x-scan/scanners/{sid}/"), Some(SU), Some(json!({"name": "Büro"}))).await;

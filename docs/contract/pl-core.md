@@ -421,9 +421,96 @@ Konfiguration (Defaults, URL/Hosts, DB, dotenv, entfernte Variablen → Hinweis)
       `cores / tasks` threads (Raspberry Pi 5: 14.8 s → 24 s); default again 2026-11-23 with the page
       pool (NAS, 3 cores, `results/benchmark/2026-11-23-nas-adaptive/bericht.md`: lone scan 15.5 s as
       serial, OCR batch 55 s instead of 95 s, 0 errors).
+15. **Cache: gemeinsame Tabelle für Sperren, Fehlschlag beim Anlegen** (PR-071, 2026-11-29): Kann die
+    Tabelle `paperrust_cache` beim lokalen Backend nicht angelegt werden, merkt sich der Prozess das
+    nicht mehr dauerhaft. Fehlt nur das Recht (`42501`) oder ist die Datenbank schreibgeschützt
+    (`25006`), bleiben geschützte Schlüssel für `cache::GUARD_TABLE_RETRY` (60 s) im Prozess (Warnung
+    im Log), danach wird die Tabelle erneut gesucht. Jeder andere Fehler ist ein Fehler für diesen
+    Zugriff (fail-closed) und wird nicht gemerkt; existiert die Tabelle nach einem fehlgeschlagenen
+    `CREATE` doch (gleichzeitige Anlage durch einen anderen Prozess), gilt sie als gemeinsam.
+16. **Cache-Laufzeiten begrenzt** (PR-072): Zeitspannen über `cache::MAX_TIMEOUT_SECS` (≈ 100 Jahre)
+    werden in beiden Backends auf diesen Wert gekürzt (Django/`LocMemCache` rechnet mit `float` und
+    kennt keine Grenze); `Instant + Duration` wird geprüft addiert, nie Panic.
+17. **`fetch_all_ids` bei Sortierung nach Ausgabe-Alias** (PR-073): Sortiert die Abfrage nach einem
+    eigenen `SELECT`-Alias (`expr AS "x" … ORDER BY "x"`), bleibt die `SELECT`-Liste erhalten und die
+    ID wird als `__pl_all_id` angehängt (sonst weiterhin nur die ID). Erkennung am gebauten SQL
+    (`pagination::all_ids_statement`), nur äußere Klauseln.
+18. **Seitenzahlen jenseits von 64 Bit** (PR-074): `PageRequest::offset_hint` liefert `None`, wenn Seite
+    oder Offset nicht in `bigint` passt (vorher abgeschnitten); `fetch_page` zählt dann nur und
+    antwortet wie Django mit 404 `Invalid page.`, ohne Ergebniszeilen zu lesen.
+19. **`sanitize_file_name`/`html_unescape`** (PR-256): vollständige CPython-`html.unescape`-Semantik
+    (alle 2231 HTML5-Namen inkl. der semikolonlosen Altformen mit längstem Präfix, numerische
+    Referenzen mit/ohne `;`, Windows-1252-Ersetzung, ungültige Codepunkte). Tabellen in
+    `html_entities.rs`, erzeugt aus CPython 3.12 `html.entities.html5`. Unverändert Näherung:
+    `str.isprintable`.
+20. **Audit: Herkunft nur von vertrauenswürdigen Proxys** (PR-305, bewusst anders als django-auditlog):
+    `client::audit_remote_addr_trusted/_port_trusted/audit_remote_trusted(headers, peer,
+    &config.trusted_proxies)` nehmen `X-Forwarded-For`/`-Port` nur, wenn die TCP-Gegenstelle in
+    `PAPERLESS_TRUSTED_PROXIES` steht, und gehen die Kette von rechts durch (erste nicht
+    vertrauenswürdige Adresse = Client); sonst zählt die Gegenstelle, Port `NULL`. Die alten
+    Funktionen (`audit_remote*`) behalten das upstream-Verhalten, bis die Aufrufer umgestellt sind
+    (pl-objects, pl-documents-write, pl-fields-views – siehe deren Verträge).
+21. **Audit-Akteur bei Token/Basic** (PR-374, bewusst anders als upstream): `client::audit_actor_attributed`
+    liefert immer den angemeldeten Nutzer (`actor_id`, `actor_email`), nie Zugangsdaten.
+    `audit_actor` (upstream: `NULL` bei DRF-Authentifizierung) bleibt, bis die Aufrufer umgestellt sind.
+22. **Geschützter Cache-Präfix `paperrust:once:`** (`cache::GUARDED_ONCE_PREFIX`, PR-384): für
+    Einmal-Marken (z. B. verbrauchte OIDC-`jti`), gleiche Garantien wie `allauth:rl:`.
+23. **Lange geschützte Cache-Schlüssel werden gekürzt** (Audit 2026-12, Befund A): ein geschützter
+    Schlüssel (`is_guarded_key`) länger als `cache::GUARDED_MAX_KEY_LEN` (200 Byte) wird durch
+    `cache::bounded_key` ersetzt: die ersten 96 Byte (an einer Zeichengrenze) + `:sha256:` + SHA-256-
+    Hex des ganzen Schlüssels. Gilt in `LocalCache` (alle Methoden) und über `DjangoCache::key` auch
+    für die Tabelle `paperrust_cache`; das Ergebnis bleibt geschützt und ändert sich bei erneuter
+    Anwendung nicht. Normale Schlüssel und kurze geschützte Schlüssel bleiben unverändert. Grund: der
+    Schutzbereich verdrängt nie; ein Aufrufer mit frei wählbarem Schlüsselteil hätte ihn mit riesigen
+    Schlüsseln füllen können. Django kürzt nicht (warnt nur ab 250 Zeichen für memcached). Test
+    `cache::tests::overlong_guarded_keys_are_digested`. Neue Abhängigkeit: `sha2` (Workspace).
+
+24. **DoS audit 2026-12: overload answers 503 for one request, the database is not marked down.**
+    `dbconn::note_error`: only connection errors and a closed pool mark the database down; a pool
+    timeout (`PoolTimedOut`) only asks `watch_health` for a probe with its own connection
+    (`dbconn::suspect`), which marks it down only if that probe fails. `From<sqlx::Error> for
+    ApiError`: `dbconn::is_overload` (pool timeout, SQLSTATE `57014` statement timeout, and only while
+    the database is not marked down) → `ApiError::busy()` = **503** `{"detail": "The server is busy.
+    Please try again in a moment."}` with `Retry-After: 2`. Before, a single pool timeout under plain
+    load turned the whole API into 503 "database not reachable" until the next probe. upstream: 500
+    page. Test `dbconn::tests::down_flag_and_probe`.
+25. **`overload` module** (DoS audit 2026-12): `overload::Gate` (process-wide limit, uncontended
+    `try_acquire` first, bounded wait, then `Busy` → `ApiError::busy`), `overload::KeyedGate` (same
+    per key, entries only while in use), `cores()` / `half_cores()`. Used by pl-authz (password
+    hashing), pl-documents (metadata, suggestions, large list pages, per-user list requests).
+    Tests `overload::tests::*`.
+26. **Optional session time limits** (DoS audit 2026-12, `state::session_timeouts`):
+    `PAPERRUST_DB_STATEMENT_TIMEOUT` → `statement_timeout`, `PAPERRUST_DB_IDLE_IN_TRANSACTION_TIMEOUT`
+    → `idle_in_transaction_session_timeout`, seconds, default **0 = off**, sent as startup options of
+    the pool connections built by `AppState::new` (no cost per query). Off by default because HTTP
+    handlers, worker tasks (consumer, export, index, mail), server-run migrations and the side pools
+    (long poll, queue control: `dbconn::side_pool` copies the connect options) share the same pool and
+    options, so a limit would also cancel legitimate long background work. The CLI builds its own
+    connections without them. **Not done:** a per-request 5 s acquire timeout for HTTP only – sqlx has
+    one acquire timeout per pool and handlers and background work share the pool; the existing
+    `PAPERRUST_DB_ACQUIRE_TIMEOUT` (default 30 s) applies to both. An HTTP-only bound needs either a
+    separate HTTP pool in `AppState` (pl-server would have to hand the main pool to the workers) or a
+    request deadline layer in pl-server (owner decision). Test
+    `state::service_tests::session_timeouts_off_by_default`.
 
 ## API-Änderungen
 
+* 2026-12-11 (Audit Befund A, nur Ergänzungen): `cache::{bounded_key, GUARDED_MAX_KEY_LEN}`;
+  `DjangoCache::key` liefert für lange geschützte Schlüssel die gekürzte Form. Abhängigkeit `sha2`.
+
+* 2026-11-29, Folgerunde (nur Ergänzungen, keine geänderte Signatur):
+  `safepath::{is_within, readable_within}` (PR-123: liegt die vorhandene Datei nach Auflösen aller
+  Links im Medienordner? gleiche Regel wie `pl_files::serve::is_within`, für Crates ohne pl-files;
+  `readable_within` = `true` bei fehlender Datei, `false` + Warnung bei Link nach außen oder
+  unprüfbarem Pfad); `vision::VisionOcr::{records_in_tx, record_tx}` (PR-325/326/327: Abschrift und
+  Kennzeichnung in der Transaktion des Dokumenttexts; beide mit Vorgabe-Implementierung, bestehende
+  Implementierungen bleiben gültig und behalten `record` nach dem Commit).
+
+* 2026-11-29 (Audit-Befunde, nur Ergänzungen, keine geänderte Signatur): `cache::{MAX_TIMEOUT_SECS,
+  GUARD_TABLE_RETRY, GUARDED_ONCE_PREFIX}`; `pagination::{all_ids_statement, ALL_IDS_ALIAS}`;
+  `safepath::html_unescape` (jetzt `pub`); `client::{is_trusted_proxy, audit_remote_addr_trusted,
+  audit_remote_port_trusted, audit_remote_trusted, audit_actor_attributed}`. `GuardTable` hat ein
+  zweites privates Feld (weiter nur über `Default` erzeugbar).
 * 2026-11-14 (ohne Django/Celery/Redis): Modul `celery` entfernt; `TaskRequest`, `record_task`,
   `TRACKED_TASKS`, `DEFAULT_QUEUE`, `trigger_source`, `tracked_task_type`, `determine_trigger_source`,
   `extract_input_data` jetzt in `tasks`; `CeleryProducer`, `PICKLE_ONLY_TASKS` entfernt.
@@ -534,3 +621,21 @@ Vorher hing bei einem PostgreSQL-Ausfall **jede** Anfrage bis zur Pool-Zeitgrenz
   und hebt die Markierung auf. Solange „weg“: pl-server antwortet sofort (Middleware `dbcheck::unavailable_middleware`).
 - `retry_stale_once` wartet beim zweiten Versuch höchstens `RETRY_LIMIT` (3 s) statt 30 s.
 Bewusste Abweichung: upstream antwortet mit 500 (`OperationalError`).
+
+## Lean-Befunde C1–C4 (2026-12-11, `verification/lean/PaperRustProof/Core.lean`)
+
+* **C1 – `filters.rs` `parse_number`:** Die Kommastelle wird mit `saturating_add` berechnet. Vorher lief
+  `Stellen + Exponent` bei Exponenten nahe `i64::MAX` über (Release: `1e9223372036854775807` wurde als 0
+  gelesen, `id__gt=…` traf dann alles; Debug: Absturz). Jetzt: „außerhalb des Bereichs" (leeres Ergebnis).
+* **C2 – `filters.rs` `parse_number`:** Die Abkürzung „mehr als 40 Stellen = außerhalb" zählt führende Nullen
+  nicht mehr mit. Vorher galt z. B. `000…0007` (über 40 Stellen) als außerhalb statt als 7.
+* **C3 – `config.rs` `Env::get`:** Prozessumgebung schlägt die Konfigurationsdatei auch über Namensgrenzen
+  hinweg. Vorher gewann ein Dateiwert unter `PAPERRUST_X` gegen `PAPERLESS_X` aus der Prozessumgebung, weil nur
+  die Namensreihenfolge zählte.
+* **C4 – `config.rs` `var` / `vars_live`:** lesen jetzt als letzte Schicht auch die Konfigurationsdatei
+  (Prozess → gespeicherte Einstellung → Datei), wie `Env::from_process().get` und wie die Einstellungsseite es
+  anzeigt. Neu öffentlich: `var_from`, `vars_from`, `file_layer`. **Verhaltensänderung für alle Leser von
+  `pl_core::config::var`:** ein nur in der Datei gesetzter Wert wirkt dort jetzt.
+
+Die neuen Tests (`numbers`, `process_wins_over_file_across_alias_names`, `var_reads_the_file_layer_last`) sind
+geschrieben, aber noch nicht gelaufen (nur `cargo check`).

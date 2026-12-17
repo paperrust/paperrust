@@ -1,4 +1,5 @@
 // Framework-free logic of ProfileEditDialogComponent (common/profile-edit-dialog/profile-edit-dialog.component.ts).
+import { withPrefix } from '../../../lib/script-prefix'
 import type { UserProfile } from '../../../api/admin'
 
 export interface ProfileForm {
@@ -32,6 +33,14 @@ export function profilePayload(form: ProfileForm, emailConfirmShown: boolean, pa
   return out
 }
 
+/**
+ * PR-057: a session signed in with a device token gets 403 when it tries to change the password or rotate
+ * the API token (`touchesCredentials`); other 403 answers keep their general text.
+ */
+export function credentialsDenied(err: unknown, touchesCredentials: boolean): boolean {
+  return touchesCredentials && (err as { status?: unknown } | null)?.status === 403
+}
+
 /** get qrSvgDataUrl() */
 export function qrSvgDataUrl(svg: string | null | undefined): string | null {
   if (!svg) return null
@@ -43,5 +52,5 @@ export function qrSvgDataUrl(svg: string | null | undefined): string | null {
  * The login pages are at the server root path, return to the Light UI (`base`, e.g. /rs/app).
  */
 export function logoutUrl(base: string): string {
-  return `/accounts/logout/?next=${encodeURIComponent(`/accounts/login/?next=${base.replace(/\/$/, '')}/`)}`
+  return withPrefix(`/accounts/logout/?next=${encodeURIComponent(withPrefix(`/accounts/login/?next=${base.replace(/\/$/, '')}/`))}`)
 }

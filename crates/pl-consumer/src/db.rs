@@ -33,12 +33,12 @@ pub fn trunc_micros(t: DateTime<Utc>) -> DateTime<Utc> {
 
 pub(crate) async fn fetch_all(conn: &mut PgConnection, q: &SelectStatement) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
     let (sql, vals) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, vals).fetch_all(conn).await
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), vals).fetch_all(conn).await
 }
 
 pub(crate) async fn fetch_optional(conn: &mut PgConnection, q: &SelectStatement) -> Result<Option<sqlx::postgres::PgRow>, sqlx::Error> {
     let (sql, vals) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, vals).fetch_optional(conn).await
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), vals).fetch_optional(conn).await
 }
 
 pub(crate) async fn ids(conn: &mut PgConnection, q: &SelectStatement) -> Result<Vec<i64>, sqlx::Error> {
@@ -74,7 +74,7 @@ pub async fn insert_document_tags(conn: &mut PgConnection, pairs: &[(i64, i64)],
             ins.on_conflict(sea_query::OnConflict::new().do_nothing().to_owned());
         }
         let (sql, v) = ins.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -89,8 +89,10 @@ pub async fn lock_documents_sorted(conn: &mut PgConnection, ids: &[i64]) -> Resu
     if ids32.is_empty() {
         return Ok(());
     }
-    let sql = format!("SELECT id FROM {} WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE", pl_authz::grants::document_row_table());
-    sqlx::query(&sql).bind(&ids32).execute(&mut *conn).await?;
+    // not `document_row_table()`: before the refresher has seen stage 4 that is the view, which refuses row locks
+    let table = pl_authz::grants::document_lock_table(&mut *conn).await?;
+    let sql = format!("SELECT id FROM {table} WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE");
+    sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(&ids32).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -108,7 +110,7 @@ pub async fn touch_modified_sorted(conn: &mut PgConnection, ids: &[i64], at: Dat
         "UPDATE {t} x SET modified = $2 FROM (SELECT y.id FROM {t} y WHERE y.id = ANY($1) AND y.deleted_at IS NULL \
          ORDER BY y.id FOR NO KEY UPDATE) s WHERE x.id = s.id"
     );
-    Ok(sqlx::query(&sql).bind(&ids32).bind(at).execute(&mut *conn).await?.rows_affected())
+    Ok(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(&ids32).bind(at).execute(&mut *conn).await?.rows_affected())
 }
 
 fn ids32_sorted(ids: &[i64]) -> Vec<i32> {
@@ -251,7 +253,7 @@ pub async fn load_documents(conn: &mut PgConnection, ids: &[i64]) -> Result<Vec<
     }
     let ids32: Vec<i32> = ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
     let sql = format!("SELECT {} FROM documents_document WHERE id = ANY($1)", DOC_COLS.join(", "));
-    let rows = sqlx::query(&sql).bind(ids32).fetch_all(&mut *conn).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(ids32).fetch_all(&mut *conn).await?;
     rows.iter().map(doc_from_row).collect()
 }
 
@@ -288,7 +290,7 @@ pub async fn insert_document(conn: &mut PgConnection, d: &DocRow) -> Result<i64,
     q.values(vals).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
     q.returning_col(a("id"));
     let (sql, v) = q.build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, v).fetch_one(&mut *conn).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).fetch_one(&mut *conn).await?;
     Ok(i64::from(row.try_get::<i32, _>(0)?))
 }
 
@@ -334,7 +336,7 @@ pub async fn update_document_fields(conn: &mut PgConnection, d: &DocRow, fields:
     q.and_where(Expr::col(a("id")).eq(d.id));
     let (sql, v) = q.build_sqlx(PostgresQueryBuilder);
     crate::lookup::forget_doc(d.id);
-    sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -706,6 +708,18 @@ pub async fn matchables(
     class_name: &str,
     owner: Option<&pl_authz::User>,
 ) -> Result<Vec<pl_matching::Matchable>, sqlx::Error> {
+    matchables_scoped(conn, model, class_name, owner, false).await
+}
+
+/// [`matchables`]; with `unowned_only` a document without owner only gets candidates that have no
+/// owner either (PR-392, setting `consumer_unowned_public_only`) instead of all of them.
+pub async fn matchables_scoped(
+    conn: &mut PgConnection,
+    model: &pl_authz::ObjectModel,
+    class_name: &str,
+    owner: Option<&pl_authz::User>,
+    unowned_only: bool,
+) -> Result<Vec<pl_matching::Matchable>, sqlx::Error> {
     let mut q = Query::select();
     q.columns([a("id"), a("name"), a("match"), a("matching_algorithm"), a("is_insensitive")])
         .from(a(model.table))
@@ -715,6 +729,8 @@ pub async fn matchables(
         let perm = format!("view_{}", model.model_name);
         let sub = pl_authz::objects::permitted_object_ids(Some(u), model, &perm, &pl_authz::objects::PermOpts::default());
         q.and_where(Expr::col(a("id")).in_subquery(sub));
+    } else if unowned_only {
+        q.and_where(Expr::col(a("owner_id")).is_null());
     }
     let rows = fetch_all(conn, &q).await?;
     rows.iter()
@@ -733,12 +749,21 @@ pub async fn matchables(
 
 /// `restrict_queryset_to_visible(Tag.objects.filter(is_inbox_tag=True), owner, "view_tag")`.
 pub async fn inbox_tags(conn: &mut PgConnection, owner: Option<&pl_authz::User>) -> Result<Vec<i64>, sqlx::Error> {
+    inbox_tags_scoped(conn, owner, false).await
+}
+
+/// [`inbox_tags`]; with `unowned_only` a document without owner only gets inbox tags without
+/// owner (PR-392) instead of the inbox tags of every user.
+pub async fn inbox_tags_scoped(conn: &mut PgConnection, owner: Option<&pl_authz::User>, unowned_only: bool) -> Result<Vec<i64>, sqlx::Error> {
     let mut q = Query::select();
     q.column((a("t"), a("id")))
         .from_as(a("documents_tag"), a("t"))
         .and_where(col("t", "is_inbox_tag").eq(true))
         .order_by((a("t"), a("name")), Order::Asc);
     q.cond_where(pl_authz::objects::restrict_to_visible(owner, &pl_authz::models::TAG, "view_tag", "t"));
+    if owner.is_none() && unowned_only {
+        q.and_where(col("t", "owner_id").is_null());
+    }
     ids(conn, &q).await
 }
 
@@ -776,21 +801,55 @@ pub async fn advisory_xact_lock(conn: &mut PgConnection, key: &str) -> Result<()
 /// (`documents_tag` has no case-insensitive unique constraint): the lookup and the insert run in
 /// one transaction under an advisory lock on `upper(name)` (same function as the lookup).
 pub async fn get_or_create_tag(conn: &mut PgConnection, name: &str) -> Result<i64, sqlx::Error> {
+    get_or_create_tag_for(conn, name, TagScope::Everyone).await
+}
+
+/// Which existing tags a lookup by name may pick (PR-279).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagScope {
+    /// upstream: any tag with that name; one without owner is preferred, then the oldest.
+    Everyone,
+    /// Only tags without owner.
+    Unowned,
+    /// Tags of this user (preferred) and tags without owner.
+    Owner(i64),
+}
+
+/// [`get_or_create_tag`] among the tags `scope` allows. Lock and transaction are the same for
+/// every scope (advisory lock on `upper(name)`); a tag that has to be created has no owner, so it
+/// is found by every later lookup of any scope and is still created at most once.
+pub async fn get_or_create_tag_for(conn: &mut PgConnection, name: &str, scope: TagScope) -> Result<i64, sqlx::Error> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('paperrust:tag:' || upper($1), 0))").bind(name).execute(&mut *tx).await?;
-    let id = get_or_create_tag_locked(&mut tx, name).await?;
+    let id = get_or_create_tag_locked(&mut tx, name, scope).await?;
     tx.commit().await?;
     Ok(id)
 }
 
-async fn get_or_create_tag_locked(conn: &mut PgConnection, name: &str) -> Result<i64, sqlx::Error> {
-    let q = Query::select()
-        .column(a("id"))
-        .from(a("documents_tag"))
-        .and_where(Expr::expr(Func::upper(Expr::col(a("name")))).eq(Func::upper(Expr::val(name))))
-        .order_by(a("id"), Order::Asc)
-        .limit(1)
-        .to_owned();
+/// Lookup of [`get_or_create_tag_for`]: the user's own tag first, then one without owner, then
+/// (only [`TagScope::Everyone`]) any other; oldest first within each group.
+fn tag_lookup_query(name: &str, scope: TagScope) -> sea_query::SelectStatement {
+    let mut q = Query::select();
+    q.column(a("id")).from(a("documents_tag")).and_where(Expr::expr(Func::upper(Expr::col(a("name")))).eq(Func::upper(Expr::val(name))));
+    match scope {
+        TagScope::Everyone => {}
+        TagScope::Unowned => {
+            q.and_where(Expr::col(a("owner_id")).is_null());
+        }
+        TagScope::Owner(o) => {
+            q.and_where(Expr::col(a("owner_id")).is_null().or(Expr::col(a("owner_id")).eq(o as i32)));
+            q.order_by_expr(Expr::col(a("owner_id")).is_null(), Order::Asc);
+        }
+    }
+    if scope == TagScope::Everyone {
+        q.order_by_expr(Expr::col(a("owner_id")).is_null(), Order::Desc);
+    }
+    q.order_by(a("id"), Order::Asc).limit(1);
+    q
+}
+
+async fn get_or_create_tag_locked(conn: &mut PgConnection, name: &str, scope: TagScope) -> Result<i64, sqlx::Error> {
+    let q = tag_lookup_query(name, scope);
     if let Some(r) = fetch_optional(conn, &q).await? {
         return Ok(i64::from(r.try_get::<i32, _>(0)?));
     }
@@ -803,7 +862,7 @@ async fn get_or_create_tag_locked(conn: &mut PgConnection, name: &str) -> Result
         .returning_col(a("id"))
         .to_owned();
     let (sql, v) = ins.build_sqlx(PostgresQueryBuilder);
-    let r = sqlx::query_with(&sql, v).fetch_one(&mut *conn).await?;
+    let r = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).fetch_one(&mut *conn).await?;
     Ok(i64::from(r.try_get::<i32, _>(0)?))
 }
 
@@ -815,6 +874,21 @@ mod tests {
     fn micros() {
         let t = DateTime::parse_from_rfc3339("2024-01-01T00:00:00.123456789Z").unwrap().with_timezone(&Utc);
         assert_eq!(trunc_micros(t).timestamp_subsec_nanos(), 123_456_000);
+    }
+
+    /// PR-279: a lookup for a document owner never reaches another user's private tag; the own
+    /// tag wins over an unowned one of the same name.
+    #[test]
+    fn tag_lookup_respects_the_owner() {
+        let sql = |s: TagScope| tag_lookup_query("Tax", s).to_string(PostgresQueryBuilder);
+        let owner = sql(TagScope::Owner(7));
+        assert!(owner.contains(r#"("owner_id" IS NULL OR "owner_id" = 7)"#), "{owner}");
+        assert!(owner.contains(r#"ORDER BY "owner_id" IS NULL ASC, "id" ASC LIMIT 1"#), "{owner}");
+        let unowned = sql(TagScope::Unowned);
+        assert!(unowned.contains(r#""owner_id" IS NULL ORDER BY "id" ASC"#), "{unowned}");
+        let all = sql(TagScope::Everyone);
+        assert!(!all.contains(r#"AND "owner_id""#), "{all}");
+        assert!(all.contains(r#"ORDER BY "owner_id" IS NULL DESC, "id" ASC LIMIT 1"#), "{all}");
     }
 
     #[test]

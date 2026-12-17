@@ -1,10 +1,11 @@
 // Client of the role API (/rs/api/v2/roles, docs/DESIGN2-ENTWIRREN.md §1). If the server does not answer with the API
 // (404/405/501/503, HTML/redirect page, 403 for non-administrators), loadRoles() returns the local default of the
 // four classic roles (`fallback: true`); the user management then writes only via v1.
+import { withPrefix } from '../../lib/script-prefix'
 import { getCookie } from '../../api/v1'
 import { fallbackInfo, sortRoles, type Role, type RoleMode, type RolesInfo, type Topic } from '../admin/roles'
 
-const BASE = '/rs/api/v2/roles'
+const BASE = withPrefix('/rs/api/v2/roles')
 const UNAVAILABLE = new Set([404, 405, 501, 503])
 
 export class RolesUnavailable extends Error {

@@ -323,7 +323,7 @@ pub async fn row_exists(db: &mut PgConnection, table: &'static str, id: i64) -> 
         .and_where(Expr::col(Alias::new("id")).eq(id))
         .limit(1)
         .build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_optional(&mut *db).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *db).await?;
     Ok(row.is_some())
 }
 

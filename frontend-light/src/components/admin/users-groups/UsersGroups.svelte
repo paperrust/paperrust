@@ -1,5 +1,6 @@
 <!-- Port of admin/users-groups/users-groups.component.html (route usersgroups). Host <pngx-users-groups> in App.svelte. -->
 <script lang="ts">
+  import { withPrefix } from '../../../lib/script-prefix'
   import { t } from '../../../lib/i18n'
   import { icon } from '../../common/bootstrap-icon/icon'
   import { modals } from '../../../lib/modal.svelte'
@@ -41,7 +42,7 @@
           if (newUser.id === session.data?.user?.id && passwordSet) {
             toastService.showInfo(t('admin.users.password_changed_logged_out'))
             setTimeout(() => {
-              const basePath = '/'
+              const basePath = withPrefix('/')
               location.href = `${location.origin}${basePath}accounts/logout/?next=${basePath}accounts/login/?next=${basePath}`
             }, 2500)
           } else {
@@ -61,7 +62,8 @@
       {
         title: t('admin.users.confirm_delete_user_account'),
         messageBold: t('admin.users.operation_permanently_delete_user'),
-        message: t('common.operation_cannot_undone'),
+        // PR-372: the server hands the user's objects over to the deleting account
+        message: `${t('admin.users.delete_user_handover')} ${t('common.operation_cannot_undone')}`,
         btnClass: 'btn-danger',
         btnCaption: t('common.proceed'),
         onconfirm: async (setEnabled: (b: boolean) => void) => {

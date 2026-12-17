@@ -299,8 +299,14 @@ pub async fn apply(
     {
         return Err(StoreError::RevConflict { current });
     }
-    let rev: i64 = sqlx::query_scalar("SELECT nextval('paperrust_setting_rev')").fetch_one(&mut *tx).await?;
+    // Audit PR-137: the new state number is taken only at the very end, once it is certain that
+    // something changed and every write succeeded. `nextval` is not undone by a rollback, so
+    // taking it up front moved the published state on for a change set that did nothing (reset
+    // of an unset value, `if_unset` skip) or failed, while this function still returned the old
+    // number – the client's next write with that number then got a needless `rev_conflict`.
+    // Rows are written with the current number as a placeholder and stamped below.
     let mut keys = Vec::new();
+    let mut written: Vec<&'static str> = Vec::new();
     let mut ac_changes: Vec<(&'static SettingDef, Value)> = Vec::new();
     for p in &planned {
         match p {
@@ -338,11 +344,12 @@ pub async fn apply(
                         .bind(value)
                         .bind(ct)
                         .bind(kid)
-                        .bind(rev)
+                        .bind(current)
                         .bind(actor.user_id)
                         .bind(&actor.user_name)
                         .execute(&mut *tx)
                         .await?;
+                        written.push(def.key);
                     }
                 }
                 history(&mut tx, def.key, old_value, mask(def, raw.as_deref()), if raw.is_none() { Action::Reset } else { action }, actor)
@@ -372,10 +379,14 @@ pub async fn apply(
         }
     }
     if keys.is_empty() {
-        // Nothing changed: discard the transaction (rev not consumed? nextval is not
-        // transactional – the state jumps anyway; consumers only compare for inequality).
+        // Nothing changed: discard the transaction. No state number was taken, so `current` is
+        // still the published state.
         tx.rollback().await?;
         return Ok(current);
+    }
+    let rev: i64 = sqlx::query_scalar("SELECT nextval('paperrust_setting_rev')").fetch_one(&mut *tx).await?;
+    if !written.is_empty() {
+        sqlx::query("UPDATE paperrust_setting SET rev = $1 WHERE key = ANY($2)").bind(rev).bind(&written).execute(&mut *tx).await?;
     }
     sqlx::query("SELECT pg_notify($1, $2)")
         .bind(NOTIFY_CHANNEL)
@@ -456,9 +467,28 @@ pub async fn history_list(
         .collect()
 }
 
+/// `format` of [`export`].
+pub const EXPORT_FORMAT: &str = "paperrust-settings";
+/// `version` of [`export`]; [`import_changes`] accepts exactly this one.
+pub const EXPORT_VERSION: u64 = 1;
+
 /// Export of all DB values (`paperrust_setting` + AC columns, §2.7). Secrets only with
 /// `include_secrets` in plain text, otherwise `{"secret":true,"is_set":…}`.
+///
+/// Audit PR-138: state number, setting rows and ApplicationConfiguration are read in one
+/// transaction under the shared settings lock (like [`load_settings`]); [`apply`] holds the
+/// exclusive lock until its COMMIT, so the export is one finished configuration state and never a
+/// mix of two. (If `conn` is already inside a transaction, this is a savepoint of it.)
 pub async fn export(conn: &mut PgConnection, sb: &SecretBox, include_secrets: bool) -> Result<Value, sqlx::Error> {
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext('paperrust_setting'))").execute(&mut *tx).await?;
+    let doc = export_locked(&mut tx, sb, include_secrets).await?;
+    tx.commit().await?;
+    Ok(doc)
+}
+
+async fn export_locked(conn: &mut PgConnection, sb: &SecretBox, include_secrets: bool) -> Result<Value, sqlx::Error> {
     let rev = current_rev(conn).await?;
     let db = load_db(conn, sb).await?;
     let mut settings = Map::new();
@@ -484,7 +514,7 @@ pub async fn export(conn: &mut PgConnection, sb: &SecretBox, include_secrets: bo
             ac.insert(f.to_string(), if def.secret && !include_secrets { json!({"secret": true, "is_set": true}) } else { v.clone() });
         }
     }
-    Ok(json!({"format": "paperrust-settings", "version": 1, "rev": rev, "settings": settings, "appconfig": ac}))
+    Ok(json!({"format": EXPORT_FORMAT, "version": EXPORT_VERSION, "rev": rev, "settings": settings, "appconfig": ac}))
 }
 
 /// `KEY=value` lines (way back to paperless-ngx, §5 no. 5). Secrets only with `include_secrets`.
@@ -499,35 +529,83 @@ pub fn export_env(settings: &Settings, include_secrets: bool) -> String {
             out.push_str(&format!("# {}=*** (secret, use --include-secrets)\n", e.def.key));
             continue;
         }
-        let q = v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-        out.push_str(&format!("{}=\"{q}\"\n", e.def.key));
+        out.push_str(&format!("{}=\"{}\"\n", e.def.key, env_quote(v)));
     }
     out
 }
 
-/// Converts an export ([`export`]) into changes. Masked secrets are skipped.
-pub fn import_changes(doc: &Value) -> Result<Vec<(String, Input)>, String> {
-    if doc.get("format").and_then(Value::as_str) != Some("paperrust-settings") {
-        return Err("not a paperrust-settings export".into());
-    }
-    let mut out = Vec::new();
-    if let Some(m) = doc.get("settings").and_then(Value::as_object) {
-        for (k, v) in m {
-            match v {
-                Value::String(s) => out.push((k.clone(), Input::Raw(s.clone()))),
-                Value::Object(_) => {}
-                other => return Err(format!("{k}: unexpected value {other}")),
-            }
+/// Content of a double-quoted dotenv value: backslash, quote, line feed and carriage return as
+/// escapes (python-dotenv rules). Inverse of [`crate::migration::parse_dotenv`] (audit PR-439).
+pub(crate) fn env_quote(v: &str) -> String {
+    let mut q = String::with_capacity(v.len() + 2);
+    for c in v.chars() {
+        match c {
+            '\\' => q.push_str("\\\\"),
+            '"' => q.push_str("\\\""),
+            '\n' => q.push_str("\\n"),
+            '\r' => q.push_str("\\r"),
+            c => q.push(c),
         }
     }
-    if let Some(m) = doc.get("appconfig").and_then(Value::as_object) {
-        for (f, v) in m {
-            let def = appconfig::defs().find(|d| d.ac_field == Some(f.as_str())).ok_or_else(|| format!("unknown appconfig field {f}"))?;
-            if v.get("secret").is_some() && !matches!(def.ty, crate::schema::Ty::Json { .. }) {
+    q
+}
+
+/// Is `v` the placeholder of a secret that was exported without its value
+/// (`{"secret":true,"is_set":…[,"unreadable":…]}`)? `Err` = an object that is not exactly that.
+fn masked_secret(v: &Value) -> Result<bool, &'static str> {
+    let Some(m) = v.as_object() else { return Ok(false) };
+    let shape = m.get("secret") == Some(&Value::Bool(true))
+        && m.iter().all(|(k, v)| matches!(k.as_str(), "secret" | "is_set" | "unreadable") && v.is_boolean());
+    if shape { Ok(true) } else { Err("malformed entry (expected a value or {\"secret\":true,\"is_set\":…})") }
+}
+
+/// Converts an export ([`export`]) into changes. Masked secrets are skipped.
+///
+/// Audit PR-441: the whole document is checked before anything is returned – format name,
+/// format version ([`EXPORT_VERSION`]), both containers (`settings`, `appconfig`: objects, both
+/// required; an empty object is a valid empty export) and the shape of every entry. A file from
+/// another version or a damaged one gives an error that names the field, never a partial list.
+pub fn import_changes(doc: &Value) -> Result<Vec<(String, Input)>, String> {
+    if !doc.is_object() || doc.get("format").and_then(Value::as_str) != Some(EXPORT_FORMAT) {
+        return Err("format: not a paperrust-settings export".into());
+    }
+    match doc.get("version") {
+        Some(v) if v.as_u64() == Some(EXPORT_VERSION) => {}
+        Some(v) => return Err(format!("version: unsupported format version {v} (this server reads version {EXPORT_VERSION})")),
+        None => return Err("version: missing format version".into()),
+    }
+    let container = |name: &str| -> Result<&Map<String, Value>, String> {
+        match doc.get(name) {
+            Some(Value::Object(m)) => Ok(m),
+            Some(_) => Err(format!("{name}: must be an object")),
+            None => Err(format!("{name}: missing")),
+        }
+    };
+    let settings = container("settings")?;
+    let ac = container("appconfig")?;
+    let mut out = Vec::new();
+    for (k, v) in settings {
+        match v {
+            Value::String(s) => out.push((k.clone(), Input::Raw(s.clone()))),
+            Value::Object(_) => {
+                masked_secret(v).map_err(|e| format!("settings.{k}: {e}"))?;
+            }
+            other => return Err(format!("settings.{k}: unexpected value {other}")),
+        }
+    }
+    for (f, v) in ac {
+        let def =
+            appconfig::defs().find(|d| d.ac_field == Some(f.as_str())).ok_or_else(|| format!("appconfig.{f}: unknown appconfig field"))?;
+        if matches!(def.ty, crate::schema::Ty::Json { .. }) {
+            // A JSON-typed field holds objects as real values; only a secret one can be masked.
+            if def.secret && masked_secret(v) == Ok(true) {
                 continue;
             }
-            out.push((def.key.to_string(), Input::Json(v.clone())));
+        } else if v.is_object() {
+            masked_secret(v).map_err(|e| format!("appconfig.{f}: {e}"))?;
+            continue;
         }
+        out.push((def.key.to_string(), Input::Json(v.clone())));
     }
     Ok(out)
 }
@@ -543,18 +621,16 @@ pub async fn rekey(pool: &PgPool, old: &SecretBox, new: &SecretBox, actor: &Acto
             .await?;
     let mut n = 0;
     let mut keys = Vec::new();
-    let rev: i64 = sqlx::query_scalar("SELECT nextval('paperrust_setting_rev')").fetch_one(&mut *tx).await?;
     for (key, ct, kid) in rows {
         if kid.as_deref() == Some(new.kid()) {
             continue;
         }
         match old.open(&key, kid.as_deref().unwrap_or(""), &ct) {
             Ok(plain) => {
-                sqlx::query("UPDATE paperrust_setting SET secret_ct = $2, secret_kid = $3, rev = $4 WHERE key = $1")
+                sqlx::query("UPDATE paperrust_setting SET secret_ct = $2, secret_kid = $3 WHERE key = $1")
                     .bind(&key)
                     .bind(new.seal(&key, &plain))
                     .bind(new.kid())
-                    .bind(rev)
                     .execute(&mut *tx)
                     .await?;
                 history(&mut tx, &key, Some(MASK.into()), Some(MASK.into()), Action::Rekey, actor).await?;
@@ -567,6 +643,9 @@ pub async fn rekey(pool: &PgPool, old: &SecretBox, new: &SecretBox, actor: &Acto
         }
     }
     if n > 0 {
+        // PR-137: a state number only when something was re-keyed, and only after the writes.
+        let rev: i64 = sqlx::query_scalar("SELECT nextval('paperrust_setting_rev')").fetch_one(&mut *tx).await?;
+        sqlx::query("UPDATE paperrust_setting SET rev = $1 WHERE key = ANY($2)").bind(rev).bind(&keys).execute(&mut *tx).await?;
         sqlx::query("SELECT pg_notify($1, $2)")
             .bind(NOTIFY_CHANNEL)
             .bind(json!({"rev": rev, "keys": keys}).to_string())
@@ -612,5 +691,44 @@ mod tests {
         assert_eq!(ch.len(), 3, "{ch:?}");
         assert!(ch.iter().any(|(k, _)| k == "PAPERLESS_OCR_USER_ARGS"));
         assert!(import_changes(&json!({})).is_err());
+    }
+
+    /// Audit PR-441: foreign versions, damaged containers and malformed masks are errors that
+    /// name the field; nothing is applied in part; an empty valid export stays distinguishable.
+    #[test]
+    fn import_rejects_foreign_versions_and_damaged_parts() {
+        let base = |settings: Value, ac: Value, version: Value| json!({"format":"paperrust-settings","version":version,"settings":settings,"appconfig":ac});
+        // explicitly empty and valid
+        assert_eq!(import_changes(&base(json!({}), json!({}), json!(1))).unwrap(), Vec::new());
+        // version
+        assert!(import_changes(&base(json!({}), json!({}), json!(2))).unwrap_err().starts_with("version:"));
+        assert!(import_changes(&base(json!({}), json!({}), json!("1"))).unwrap_err().starts_with("version:"));
+        assert!(import_changes(&json!({"format":"paperrust-settings","settings":{},"appconfig":{}})).unwrap_err().starts_with("version:"));
+        // containers: wrong type or missing, even when the other part looks fine
+        let good = json!({"PAPERLESS_EMAIL_HOST": "smtp.example"});
+        assert!(import_changes(&base(good.clone(), json!([]), json!(1))).unwrap_err().starts_with("appconfig:"));
+        assert!(import_changes(&base(json!("x"), json!({"pages": 2}), json!(1))).unwrap_err().starts_with("settings:"));
+        assert!(import_changes(&json!({"format":"paperrust-settings","version":1,"settings":good})).unwrap_err().starts_with("appconfig:"));
+        assert!(import_changes(&json!({"format":"paperrust-settings","version":1,"appconfig":{}})).unwrap_err().starts_with("settings:"));
+        // an arbitrary object is not a masked secret
+        let e = import_changes(&base(json!({"PAPERLESS_EMAIL_HOST": {"x": 1}}), json!({}), json!(1))).unwrap_err();
+        assert!(e.starts_with("settings.PAPERLESS_EMAIL_HOST:"), "{e}");
+        let e = import_changes(&base(json!({"PAPERLESS_EMAIL_HOST": {"secret": "yes"}}), json!({}), json!(1))).unwrap_err();
+        assert!(e.starts_with("settings.PAPERLESS_EMAIL_HOST:"), "{e}");
+        let e = import_changes(&base(json!({}), json!({"pages": {"secret": false}}), json!(1))).unwrap_err();
+        assert!(e.starts_with("appconfig.pages:"), "{e}");
+        // the unreadable mask the export itself writes is accepted
+        let ok = base(json!({"PAPERLESS_EMAIL_HOST_PASSWORD": {"secret": true, "is_set": true, "unreadable": true}}), json!({}), json!(1));
+        assert_eq!(import_changes(&ok).unwrap(), Vec::new());
+    }
+
+    /// Audit PR-439: what `export_env` writes, the dotenv reader of the migration assistant
+    /// reads back unchanged.
+    #[test]
+    fn env_export_round_trips_through_the_dotenv_reader() {
+        for v in ["plain", "C:\\Users\\x\\new", "a\\nb", "say \"hi\"", "line1\nline2", "back\\\\slash\\", "cr\rlf\n", "tab\\t # no comment", "'single'", ""] {
+            let line = format!("KEY=\"{}\"\n", env_quote(v));
+            assert_eq!(crate::migration::parse_dotenv(&line), vec![("KEY".to_string(), v.to_string())], "{line}");
+        }
     }
 }

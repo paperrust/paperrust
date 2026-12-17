@@ -105,7 +105,7 @@ async fn get_object(db: &PgPool, ctx: &Ctx, _method: &Method, pk: &str) -> ApiRe
     select_columns(&mut q);
     q.and_where(Expr::cust_with_values("sl.id = $1", [id]));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let Some(row) = sqlx::query_with(&sql, values).fetch_optional(db).await? else {
+    let Some(row) = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await? else {
         return Err(ApiError::not_found(LABEL));
     };
     let l = from_row(&row)?;
@@ -127,7 +127,7 @@ async fn list_inner(db: &PgPool, ctx: &Ctx) -> ApiResult<Response> {
     let mut cq = q.clone();
     cq.expr(Expr::cust("COUNT(*)::int8"));
     let (sql, values) = cq.build_sqlx(PostgresQueryBuilder);
-    let count: i64 = sqlx::query_scalar_with(&sql, values).fetch_one(db).await?;
+    let count: i64 = sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
     match ordering_terms(ctx, &["created", "expiration", "document__title"]) {
         Some(t) => apply_ordering(&mut q, &t, |n| match n {
             "document__title" => "d.title".into(),
@@ -142,14 +142,14 @@ async fn list_inner(db: &PgPool, ctx: &Ctx) -> ApiResult<Response> {
         let mut iq = q.clone();
         iq.expr(Expr::cust("sl.id::int8"));
         let (sql, values) = iq.build_sqlx(PostgresQueryBuilder);
-        Some(sqlx::query_scalar_with::<_, i64, _>(&sql, values).fetch_all(db).await?)
+        Some(sqlx::query_scalar_with::<_, i64, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?)
     } else {
         None
     };
     select_columns(&mut q);
     q.limit(page.page_size).offset(page.offset());
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     let mut results = Vec::with_capacity(rows.len());
     for r in &rows {
         results.push(to_json(&from_row(r)?));
@@ -171,22 +171,21 @@ pub async fn create(State(st): State<AppState>, ctx: Ctx, body: Bytes) -> Respon
     finish(LIST_ALLOW, create_inner(&st.inner.db, &ctx, &body).await)
 }
 
-/// Consumes one value of the `documents_sharelink.id` identity sequence (like a failed INSERT).
-const BURN_ID_SQL: &str = "SELECT nextval(pg_get_serial_sequence('documents_sharelink', 'id'))";
-
 async fn create_inner(db: &PgPool, ctx: &Ctx, body: &[u8]) -> ApiResult<Response> {
     require_model_perm(ctx, &OM)?;
     let data = require_object(parse_body(&ctx.headers, body)?)?;
     let mut errs = Errors::default();
     // Field order: expiration, document, file_version
-    let expiration = match datetime_field(&data, "expiration", false, &mut errs) {
+    let expiration = match datetime_field(&data, "expiration", false, crate::shim::is_html_input(&ctx.headers), &mut errs) {
         F::Val(v) => v,
         _ => None,
     };
     let mut document: Option<(i64, String)> = None;
     match data.get("document") {
-        // blank=True → not required; missing → IntegrityError on INSERT (500)
-        None => {}
+        // Upstream: blank=True → not required; the INSERT then fails (IntegrityError → 500) and
+        // burns an id of the sequence. PaperRust: field error before anything is written (audit
+        // PR-150, contract "Known differences" 2).
+        None => errs.add("document", crate::fields::REQUIRED),
         Some(Value::Null) => errs.add("document", crate::fields::NULL),
         Some(v) => match pk_input(v) {
             Err(m) => errs.add("document", &m),
@@ -223,11 +222,8 @@ async fn create_inner(db: &PgPool, ctx: &Ctx, body: &[u8]) -> ApiResult<Response
     };
     errs.into_result()?;
     let Some((doc_id, title)) = document else {
-        // upstream: IntegrityError (document_id NOT NULL) → 500. The failed INSERT has already
-        // drawn an id from the identity sequence; draw one too so later ids stay the same
-        // (W2 parity run 2026-11-08, w2.sl.create.validation: next link got id 7 vs 6).
-        sqlx::query(BURN_ID_SQL).execute(db).await?;
-        return Err(ApiError::ServerError);
+        // unreachable: every path without a document has added a field error above
+        return Err(ApiError::bad_request(json!({"document": [crate::fields::REQUIRED]})));
     };
     let slug = get_random_string(50);
     let now = Utc::now();

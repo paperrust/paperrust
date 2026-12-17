@@ -28,8 +28,8 @@ async fn same_text_int4_then_int8_on_one_connection() {
     let server = std::env::var("PAPERRUST_SQLBIND_TEST_SERVER").expect("PAPERRUST_SQLBIND_TEST_SERVER");
     let server = server.trim_end_matches('/');
     let mut admin = PgConnection::connect(&format!("{server}/postgres")).await.expect("connect");
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&mut admin).await.expect("drop");
-    sqlx::query(&format!("CREATE DATABASE {DB}")).execute(&mut admin).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&mut admin).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {DB}"))).execute(&mut admin).await.expect("create");
     let mut c = PgConnection::connect(&format!("{server}/{DB}")).await.expect("connect test db");
     sqlx::query("CREATE TABLE t_corr (id integer PRIMARY KEY, name text NOT NULL)").execute(&mut c).await.expect("table");
     sqlx::query("INSERT INTO t_corr VALUES (1, 'a'), (2, 'b')").execute(&mut c).await.expect("rows");
@@ -40,8 +40,8 @@ async fn same_text_int4_then_int8_on_one_connection() {
         let (s1, v1) = Raw::build_sqlx(&stmt(1i32.into()), PostgresQueryBuilder);
         let (s2, v2) = Raw::build_sqlx(&stmt(2i64.into()), PostgresQueryBuilder);
         assert_eq!(s1, s2);
-        assert_eq!(sqlx::query_with(&s1, v1).fetch_all(&mut c).await.expect("int4").len(), 1);
-        let err = sqlx::query_with(&s2, v2).fetch_all(&mut c).await.expect_err("int8 nach int4 muss scheitern");
+        assert_eq!(sqlx::query_with(sqlx::AssertSqlSafe(&*s1), v1).fetch_all(&mut c).await.expect("int4").len(), 1);
+        let err = sqlx::query_with(sqlx::AssertSqlSafe(&*s2), v2).fetch_all(&mut c).await.expect_err("int8 nach int4 muss scheitern");
         assert!(err.to_string().contains("incorrect binary data format"), "{err}");
     }
     // 2) pl_core::sqlbind: both orders, repeatedly
@@ -50,11 +50,11 @@ async fn same_text_int4_then_int8_on_one_connection() {
         for _ in 0..3 {
             for v in [sea_query::Value::from(1i32), 2i64.into(), Some(2i16).into(), 1i64.into(), 2i32.into()] {
                 let (s, vals) = stmt(v).build_sqlx(PostgresQueryBuilder);
-                let rows = sqlx::query_with(&s, vals).fetch_all(&mut c).await.expect("getaggte Anweisung");
+                let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*s), vals).fetch_all(&mut c).await.expect("getaggte Anweisung");
                 assert_eq!(rows.len(), 1, "{s}");
             }
         }
     }
     c.close().await.ok();
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&mut admin).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&mut admin).await;
 }

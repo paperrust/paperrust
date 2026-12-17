@@ -25,12 +25,13 @@ pub async fn any_not_permitted(db: &PgPool, user: &User, ids: &[i64]) -> Result<
     let inner = Query::select()
         .expr(Expr::val(1))
         .from(a("documents_document"))
-        .and_where(Expr::col(a("id")).is_in(ids.iter().copied()))
+        // one bind parameter for any number of ids (audit PR-124)
+        .and_where(crate::db::id_in("\"id\"", ids))
         .and_where(Expr::col(a("deleted_at")).is_null())
         .and_where(Expr::col(a("id")).not_in_subquery(permitted))
         .to_owned();
     let q = Query::select().expr_as(Expr::exists(inner), a("denied")).to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let (b,): (bool,) = sqlx::query_as_with(&sql, values).fetch_one(db).await?;
+    let (b,): (bool,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
     Ok(b)
 }

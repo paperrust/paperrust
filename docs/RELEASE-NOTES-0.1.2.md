@@ -46,7 +46,8 @@ paperless-ngx kann die Datenbank weiter lesen.
 - **Hochladen in einen gerade gelöschten Ordner** landet in „Unsortiert“, statt abzubrechen.
 - Eine unlesbare Einstellungsdatei der Desktop-App wird beim Wechsel der Betriebsart nicht mehr überschrieben
   (vorher wären alle Server-Profile verloren gegangen).
-- Linux-Pakete werden wieder auf Debian 12 gebaut (glibc 2.36) und laufen auf Debian 12 und Ubuntu 22.04.
+- Linux-Pakete werden wieder auf Debian 12 gebaut (glibc 2.36) und laufen auf Debian 12 und Ubuntu 24.04
+  (Ubuntu 22.04 hat glibc 2.35 und reicht dafür nicht).
 
 ## Bekannte Grenzen
 

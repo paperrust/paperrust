@@ -139,11 +139,11 @@ async fn set_app_config(pool: &PgPool, values: &Map<String, Value>) {
     for (k, v) in values {
         assert!(APP_CONFIG_COLUMNS.contains(&k.as_str()), "unbekannte Spalte {k}");
         if v.is_null() {
-            sqlx::query(&format!("UPDATE paperless_applicationconfiguration SET {k} = NULL")).execute(pool).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE paperless_applicationconfiguration SET {k} = NULL"))).execute(pool).await.unwrap();
             continue;
         }
         let sql = format!("UPDATE paperless_applicationconfiguration SET {k} = $1");
-        let q = sqlx::query(&sql);
+        let q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
         let q = match (k.as_str(), v) {
             ("barcode_tag_mapping", v) => q.bind(v.clone()),
             (_, Value::Bool(b)) => q.bind(*b),

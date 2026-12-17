@@ -46,7 +46,7 @@ async fn owner_exists(db: &PgPool, id: Option<i64>) -> Result<bool> {
         .expr(Expr::exists(Query::select().expr(Expr::val(1)).from(a("auth_user")).and_where(Expr::col(a("id")).eq(id)).to_owned()))
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let (b,): (bool,) = sqlx::query_as_with(&sql, values).fetch_one(db).await?;
+    let (b,): (bool,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
     Ok(b)
 }
 
@@ -64,12 +64,65 @@ fn is_v9(ctx: &RequestContext) -> bool {
 }
 
 /// Serialize rows with the serializer of the request's API version.
+///
+/// PaperRust (Known difference, audit PR-201): a task that points at a document the caller may
+/// not view is returned without its document reference and without `input_data`/`result_data`
+/// (file name, source path, metadata) – see [`hide_document_data`].
 async fn serialize_rows(db: &PgPool, ctx: &RequestContext, tz: &Tz, user: &User, rows: &[TaskRow]) -> Result<Vec<Value>> {
+    let rows = &hide_foreign_document_data(db, user, rows).await?;
     if !is_v9(ctx) {
         return rows.iter().map(|r| serialize::v10(r, ctx.language, tz).map_err(|e| Error::Api(ApiError::internal(e)))).collect();
     }
     let dups = duplicate_documents(db, user, rows).await?;
     Ok(rows.iter().map(|r| serialize::v9(r, tz, dups.get(&r.id).cloned().unwrap_or_default())).collect())
+}
+
+/// Must the document-related fields of a task be hidden from user `user_id`?
+///
+/// `refs` = documents the task points at, `docs` = those of them that exist, with "caller may
+/// view it". Hidden if any referenced document exists and is not viewable (permission never
+/// granted or withdrawn since), or no longer exists and the task is not the caller's own (the
+/// task of somebody else's deleted document still carries its file name).
+fn hide_document_data(task_owner: Option<i64>, user_id: i64, refs: &[i64], docs: &HashMap<i64, bool>) -> bool {
+    refs.iter().any(|d| match docs.get(d) {
+        Some(viewable) => !viewable,
+        None => task_owner != Some(user_id),
+    })
+}
+
+/// Audit PR-201: the task list is filtered by task ownership (and lets owner-less tasks
+/// through), not by the permissions of the documents the tasks are about. For callers who are
+/// not staff/superuser, blank the document reference and the input/result data of every task
+/// whose document they may not view **now** (same rule as upstream's v9 `duplicate_documents`:
+/// `get_objects_for_user_owner_aware(view_document)`, staff see all).
+async fn hide_foreign_document_data(db: &PgPool, user: &User, rows: &[TaskRow]) -> Result<Vec<TaskRow>> {
+    if user.is_staff || user.is_superuser {
+        return Ok(rows.to_vec());
+    }
+    let refs: Vec<Vec<i64>> = rows.iter().map(TaskRow::referenced_document_ids).collect();
+    let mut ids: Vec<i64> = refs.iter().flatten().copied().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut docs: HashMap<i64, bool> = HashMap::new();
+    if !ids.is_empty() {
+        let mut q = Query::select();
+        q.column((a("d"), a("id")))
+            .expr_as(
+                Expr::col((a("d"), a("id"))).in_subquery(objects::permitted_document_ids(Some(user), "view_document", true)),
+                a("viewable"),
+            )
+            .from_as(a(DOCUMENT.table), a("d"))
+            .and_where(query::id_in_list("d", &ids));
+        let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
+        for d in sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await? {
+            docs.insert(i64::from(d.try_get::<i32, _>("id")?), d.try_get::<bool, _>("viewable")?);
+        }
+    }
+    Ok(rows
+        .iter()
+        .zip(&refs)
+        .map(|(r, refs)| if hide_document_data(r.owner_id, user.id, refs, &docs) { r.without_document_data() } else { r.clone() })
+        .collect())
 }
 
 /// `TaskSerializerV9.get_duplicate_documents` for all rows in one query.
@@ -96,7 +149,7 @@ async fn duplicate_documents(db: &PgPool, user: &User, rows: &[TaskRow]) -> Resu
         q.and_where(Expr::col((a("d"), a("id"))).in_subquery(objects::permitted_document_ids(Some(user), "view_document", true)));
     }
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let docs = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let docs = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     let mut by_id: HashMap<i64, Value> = HashMap::new();
     for d in docs {
         let id = i64::from(d.try_get::<i32, _>("id")?);
@@ -131,7 +184,7 @@ pub async fn list(State(state): State<AppState>, ctx: RequestContext, auth: Auth
     if is_v9(&ctx) {
         // v9: not paginated
         let (sql, values) = sel.build_sqlx(PostgresQueryBuilder);
-        let rows = rows_of(&sqlx::query_with(&sql, values).fetch_all(db).await?)?;
+        let rows = rows_of(&sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?)?;
         let data = serialize_rows(db, &ctx, &tz, user, &rows).await?;
         return Ok(Drf::ok(Value::Array(data)).into_response());
     }
@@ -165,7 +218,7 @@ pub async fn retrieve(
     let mut sel = select_tasks(cond);
     sel.and_where(col("id").eq(id));
     let (sql, values) = sel.build_sqlx(PostgresQueryBuilder);
-    let rows = rows_of(&sqlx::query_with(&sql, values).fetch_all(db).await?)?;
+    let rows = rows_of(&sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?)?;
     let Some(row) = rows.into_iter().next() else {
         return Err(ApiError::not_found_model("PaperlessTask").into());
     };
@@ -194,9 +247,9 @@ pub async fn acknowledge(
         q.expr(Expr::col((a(T), a("id"))).count())
             .from_as(a(TABLE), a(T))
             .cond_where(base.clone())
-            .and_where(col("id").is_in(ids.iter().copied()));
+            .and_where(query::id_in_list(T, ids));
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-        let (n,): (i64,) = sqlx::query_as_with(&sql, values).fetch_one(db).await?;
+        let (n,): (i64,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
         if n != ids.len() as i64 {
             db_error = Some("Some tasks in tasks don't exist or were specified twice.");
         }
@@ -212,12 +265,12 @@ pub async fn acknowledge(
             ids.and_where(col("acknowledged").eq(false));
         }
         body::AckTarget::Tasks(list) => {
-            ids.and_where(col("id").is_in(list));
+            ids.and_where(query::id_in_list(T, &list));
         }
     }
     upd.and_where(Expr::col(a("id")).in_subquery(ids));
     let (sql, values) = upd.build_sqlx(PostgresQueryBuilder);
-    let res = sqlx::query_with(&sql, values).execute(db).await?;
+    let res = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(db).await?;
     Ok(Drf::ok(json!({"result": res.rows_affected()})).into_response())
 }
 
@@ -265,7 +318,7 @@ pub async fn summary(State(state): State<AppState>, ctx: RequestContext, auth: A
         .cond_where(cond)
         .group_by_col((a(T), a("task_type")));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(state.db()).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(state.db()).await?;
     let tz = state.config().tz;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
@@ -308,7 +361,7 @@ pub async fn status_counts(State(state): State<AppState>, ctx: RequestContext, a
         .from_as(a(TABLE), a(T))
         .cond_where(cond);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let r = sqlx::query_with(&sql, values).fetch_one(db).await?;
+    let r = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
     let mut m = Map::new();
     for k in ["all", "needs_attention", "in_progress", "completed"] {
         m.insert(k.into(), Value::from(r.try_get::<i64, _>(k)?));
@@ -325,7 +378,41 @@ pub async fn active(State(state): State<AppState>, ctx: RequestContext, auth: Au
     let mut sel = select_tasks(query::base_condition(user, is_v9(&ctx), &ctx.query));
     sel.and_where(col("status").is_in(["pending", "started"])).order_by((a(T), a("date_created")), sea_query::Order::Desc).limit(50);
     let (sql, values) = sel.build_sqlx(PostgresQueryBuilder);
-    let rows = rows_of(&sqlx::query_with(&sql, values).fetch_all(db).await?)?;
+    let rows = rows_of(&sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?)?;
     let data = serialize_rows(db, &ctx, &tz, user, &rows).await?;
     Ok(Drf::ok(Value::Array(data)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit PR-203: a long id list is one bind parameter (not one per id).
+    #[test]
+    fn long_id_lists_use_one_bind_parameter() {
+        let ids: Vec<i64> = (1..=100_000).collect();
+        let mut q = Query::select();
+        q.expr(Expr::col((a(T), a("id"))).count()).from_as(a(TABLE), a(T)).and_where(query::id_in_list(T, &ids));
+        let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
+        assert_eq!(values.0.0.len(), 1, "{}", &sql[..sql.len().min(200)]);
+        assert!(sql.contains("\"t\".\"id\" IN (SELECT jsonb_array_elements_text($1::jsonb)::bigint)"), "{sql}");
+    }
+
+    /// Audit PR-201: who gets the document-related fields of a task.
+    #[test]
+    fn document_data_is_hidden_without_document_permission() {
+        let docs: HashMap<i64, bool> = [(1, true), (2, false)].into_iter().collect();
+        // viewable document: shown, also for an owner-less task
+        assert!(!hide_document_data(None, 7, &[1], &docs));
+        // permission withdrawn (or never there): hidden, even for the task's own owner
+        assert!(hide_document_data(Some(7), 7, &[2], &docs));
+        assert!(hide_document_data(None, 7, &[2], &docs));
+        assert!(hide_document_data(Some(7), 7, &[1, 2], &docs));
+        // document gone: the uploader keeps the view of his own task, others do not
+        assert!(!hide_document_data(Some(7), 7, &[99], &docs));
+        assert!(hide_document_data(None, 7, &[99], &docs));
+        assert!(hide_document_data(Some(8), 7, &[99], &docs));
+        // tasks without a document reference are unchanged
+        assert!(!hide_document_data(None, 7, &[], &docs));
+    }
 }

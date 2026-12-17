@@ -29,6 +29,15 @@ use crate::sql::{
 use crate::textfold::{UpperFold, folded_lookup};
 use crate::{FilterContext, User};
 
+/// Folder condition as the caller may evaluate it (audit PR-342): with a [`crate::Viewer`] in the
+/// context only folders visible to that caller count; without one (superuser, system) unchanged.
+fn folder_scoped(ctx: &FilterContext, c: pl_domain::filter::FolderCond) -> pl_domain::filter::FolderCond {
+    match &ctx.viewer {
+        Some(v) => c.scoped(v.user_id, v.subjects.clone()),
+        None => c,
+    }
+}
+
 const AUTO_MIN: i64 = -2_147_483_648;
 const AUTO_MAX: i64 = 2_147_483_647;
 
@@ -656,7 +665,7 @@ async fn filter_cond<D: FilterDb>(
         }
         (DtCmp(c, op), C::Dt(dt)) => Cond::Expr(cmp(doc_col(c), op, Expr::val(dt))),
         (FolderId, C::Int(v)) => match v.range_check(i64::MIN, i64::MAX) {
-            RangeCheck::InRange(x) => Cond::Expr(folder_exists(&f::FolderCond::In(vec![x]))),
+            RangeCheck::InRange(x) => Cond::Expr(folder_exists(&folder_scoped(ctx, f::FolderCond::In(vec![x])))),
             _ => Cond::False,
         },
         (FolderIn(tree), C::IntList(list)) => {
@@ -664,11 +673,11 @@ async fn filter_cond<D: FilterDb>(
             if vals.is_empty() {
                 Cond::False
             } else {
-                Cond::Expr(folder_exists(&if tree { f::FolderCond::Tree(vals) } else { f::FolderCond::In(vals) }))
+                Cond::Expr(folder_exists(&folder_scoped(ctx, if tree { f::FolderCond::Tree(vals) } else { f::FolderCond::In(vals) })))
             }
         }
         (FolderIsNull, C::Bool(b)) => {
-            let e = folder_exists(&f::FolderCond::Any);
+            let e = folder_exists(&folder_scoped(ctx, f::FolderCond::Any));
             Cond::Expr(if b { e.not() } else { e })
         }
         (HasDuplicates, C::Bool(b)) => {
@@ -774,9 +783,9 @@ async fn filter_cond<D: FilterDb>(
         }
         (CustomFieldQuery, C::Raw(raw)) => custom_field_query_cond(&raw, "custom_field_query", ctx, db).await?,
         (SharedBy, C::Raw(raw)) => {
-            // owner_id=value: Django's int(value); ValueError → 500
+            // owner_id=value: Django's int(value); ValueError → upstream 500, here 400 (PR-109)
             let Some(v) = py_int(&raw) else {
-                return Err(FilterError::internal("ValueError: Field 'id' expected a number"));
+                return Err(FilterError::field("shared_by__id", "Enter a number."));
             };
             match v.range_check(AUTO_MIN, AUTO_MAX) {
                 RangeCheck::InRange(x) => Cond::Expr(doc_col("owner_id").eq(x).and(document_is_shared())),
@@ -1032,7 +1041,7 @@ async fn filter_pred<D: FilterDb>(spec: Spec, value: Cleaned, ctx: &FilterContex
         (DtCmp(c, op), C::Dt(dt)) => P::Ts { col: ast_ts_col(c)?, op: ast_cmp(op), at: dt },
         (HasDuplicates, C::Bool(b)) => P::HasDuplicates(b),
         (FolderId, C::Int(v)) => match v.range_check(i64::MIN, i64::MAX) {
-            RangeCheck::InRange(x) => P::Folder(f::FolderCond::In(vec![x])),
+            RangeCheck::InRange(x) => P::Folder(folder_scoped(ctx, f::FolderCond::In(vec![x]))),
             _ => P::False,
         },
         (FolderIn(tree), C::IntList(list)) => {
@@ -1040,13 +1049,13 @@ async fn filter_pred<D: FilterDb>(spec: Spec, value: Cleaned, ctx: &FilterContex
             if vals.is_empty() {
                 P::False
             } else if tree {
-                P::Folder(f::FolderCond::Tree(vals))
+                P::Folder(folder_scoped(ctx, f::FolderCond::Tree(vals)))
             } else {
-                P::Folder(f::FolderCond::In(vals))
+                P::Folder(folder_scoped(ctx, f::FolderCond::In(vals)))
             }
         }
         (FolderIsNull, C::Bool(b)) => {
-            let e = P::Folder(f::FolderCond::Any);
+            let e = P::Folder(folder_scoped(ctx, f::FolderCond::Any));
             if b { e.negate() } else { e }
         }
         (IsTagged, C::Bool(b)) => {
@@ -1136,7 +1145,7 @@ async fn filter_pred<D: FilterDb>(spec: Spec, value: Cleaned, ctx: &FilterContex
         (CustomFieldQuery, C::Raw(raw)) => crate::cfquery::custom_field_query_pred(&raw, "custom_field_query", ctx, db).await?,
         (SharedBy, C::Raw(raw)) => {
             let Some(v) = py_int(&raw) else {
-                return Err(FilterError::internal("ValueError: Field 'id' expected a number"));
+                return Err(FilterError::field("shared_by__id", "Enter a number."));
             };
             match v.range_check(AUTO_MIN, AUTO_MAX) {
                 RangeCheck::InRange(x) => P::SharedBy(x),

@@ -50,6 +50,11 @@ pub fn ngx_id(uuid: &str, kind: &str) -> Option<i64> {
     i64::from_str_radix(u.strip_prefix(&prefix)?, 16).ok()
 }
 
+/// Stable identity of the logged-in account from `/api/ui_settings/` (user ID as synthetic UUID).
+fn ngx_identity(ui: &Value) -> Result<String> {
+    ui["user"]["id"].as_i64().map(|i| ngx_uuid(8, i)).ok_or_else(|| Error::Protocol("account identity missing".into()))
+}
+
 fn stale(ts: Option<String>, every: chrono::Duration) -> bool {
     ts.and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
         .is_none_or(|t| chrono::Utc::now().signed_duration_since(t.with_timezone(&chrono::Utc)) > every)
@@ -72,10 +77,17 @@ impl SyncClient {
         let token = ngx.token(username, &password, code).await;
         drop(password);
         let token = token?;
+        // stable identity of the account on this server (a user name can be given to someone else)
+        let ui = ngx.get_json_as("api/ui_settings/", token.as_str()).await?;
+        let identity = ngx_identity(&ui)?;
+        // another account than the replica's owner → purge before anything is unlocked
+        self.switch_owner(username, &identity).await?;
         self.inner.secrets.set(&target_for(&self.inner.cfg.profile_id), &token)?;
         ngx.set_token(Some(token.clone()));
         self.inner.remote.set_token(Some(token));
         self.inner.replica.set_remote_field("user_name", Some(username)).await?;
+        self.inner.replica.set_setting(OWNER_IDENTITY, &identity).await?;
+        self.inner.replica.clear_setting(AUTH_LOCKED).await?;
         self.set_status(|s| {
             s.logged_in = true;
             s.online = true;
@@ -147,8 +159,13 @@ impl SyncClient {
         for (kind, ep) in META {
             match ngx.list_all(ep).await {
                 Ok(l) => lists.push((kind, l)),
-                // without permission (e.g. user list) → skip the kind, do not delete the local state
-                Err(Error::Api { status: 403 | 404, .. }) => {}
+                // The server confirms that this kind is not readable (any more): nothing of it stays
+                // local – the objects are removed below (empty list) and the stored v1 answers here.
+                // Network errors keep the local state (error out of the run, retried).
+                Err(Error::Api { status: 403 | 404, .. }) => {
+                    r.cache_delete_prefix(&format!("/api/{ep}/")).await?;
+                    lists.push((kind, Vec::new()));
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -192,12 +209,26 @@ impl SyncClient {
         let me = json!({"uuid": u["id"].as_i64().map(|i| ngx_uuid(8, i)), "legacy_id": u["id"], "username": u["username"],
                         "first_name": u["first_name"], "last_name": u["last_name"], "email": "", "is_superuser": u["is_superuser"],
                         "is_staff": u["is_staff"], "groups": [], "permissions": ui["permissions"], "auth": "token"});
+        // Permissions changed since the last run: stored v1 answers may show more than is allowed
+        // now, and the master data is checked again right away (not only after META_EVERY).
+        let old_me: Value = r.remote_text("me_json").await?.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or(Value::Null);
+        let perms_changed =
+            !old_me.is_null() && (old_me["permissions"] != me["permissions"] || old_me["is_superuser"] != me["is_superuser"]);
+        if perms_changed {
+            r.cache_clear().await?;
+        }
+        // replica of an older client version: the session that filled it is still valid
+        if r.setting(OWNER_IDENTITY).await?.is_none()
+            && let Ok(id) = ngx_identity(&ui)
+        {
+            r.set_setting(OWNER_IDENTITY, &id).await?;
+        }
         r.set_remote_field("me_json", Some(&me.to_string())).await?;
         r.set_remote_field("ui_settings", Some(&json!({"settings": ui["settings"]}).to_string())).await?;
         let _ = r.cache_put("/api/ui_settings/", 200, Some("application/json"), ui.to_string().as_bytes()).await;
         // 2. master data
         self.set_status(|s| s.phase = Some("metadata".into()));
-        let (users, doclink) = if stale(r.setting("ngx_meta_at").await?, META_EVERY) || r.count_objects("tag").await? == 0 {
+        let (users, doclink) = if perms_changed || stale(r.setting("ngx_meta_at").await?, META_EVERY) || r.count_objects("tag").await? == 0 {
             rep.full = true;
             self.ngx_metadata(u, &mut rep).await?
         } else {
@@ -209,21 +240,34 @@ impl SyncClient {
         self.set_status(|s| s.phase = Some("resolve".into()));
         rep.resolved = true;
         let items = r.selection().await?;
+        // 4. deleted / permission revoked (all visible IDs). Asked first: a confirmed refusal (403,
+        // `view_document` revoked) means nothing is visible → every local document and its files go.
+        // It must not abort the run before the cleanup; network errors still do.
+        let visible: HashSet<i64> = match ngx.doc_ids(&[]).await {
+            Ok(v) => v.into_iter().collect(),
+            Err(Error::Api { status: 403, .. }) => {
+                tracing::warn!("the server denies reading documents; removing the local documents");
+                self.purge_all_documents(&mut rep).await?;
+                self.housekeeping().await?;
+                return Ok(rep);
+            }
+            Err(e) => return Err(e),
+        };
         let p = self.preview_selection_ngx(&items).await?;
         if !p.within_limits {
             return Err(Error::LimitExceeded(p.message.unwrap_or_default()));
         }
-        // 4. deleted / permission revoked (all visible IDs)
-        let visible: HashSet<i64> = ngx.doc_ids(&[]).await?.into_iter().collect();
         let states = r.document_states().await?;
         let at = now();
         let mut local: HashMap<String, (bool, bool)> = HashMap::new();
         for (key, _rev, sel, det) in states {
             let id = ngx_id(&key, "document");
             if id.is_none_or(|i| !visible.contains(&i)) {
-                let paths = r.delete_document(&key).await?;
-                FileCache::remove_paths(&paths).await;
-                rep.documents_removed += 1;
+                if self.inner.files.purge_document(r, &key).await? {
+                    rep.documents_removed += 1;
+                } else {
+                    rep.documents_pending_delete += 1;
+                }
                 continue;
             }
             if sel && !p.docs.contains_key(&key) {
@@ -314,8 +358,9 @@ impl SyncClient {
                 rep.documents_fetched += 1;
             }
             for id in chunk.iter().filter(|i| !got.contains(i)) {
-                let paths = r.delete_document(&ngx_uuid(1, *id)).await?;
-                FileCache::remove_paths(&paths).await;
+                if !self.inner.files.purge_document(r, &ngx_uuid(1, *id)).await? {
+                    rep.documents_pending_delete += 1;
+                }
                 missing.insert(*id);
             }
             self.set_status(|s| s.done += chunk.len() as u64);

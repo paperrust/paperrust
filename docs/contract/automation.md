@@ -178,6 +178,11 @@ Recht `view_workflow`. Query `cursor` (id aus `next_cursor`), `limit` (1–200, 
 `code`, `message`, `changed_fields`, `source`; `next_cursor` (oder `null`), `counts` (`this_week`,
 `errors_this_week`, `total`), `retention_days`. 404 für unbekannte Workflows.
 
+Dokumente (PR-008): id und Titel gibt es nur für Dokumente, die der Nutzer sehen darf – Modellrecht
+`view_document` **und** Objektrecht. Ohne `view_document` sind alle Dokumente `hidden`. Der Filter `document`
+wirkt nur für ein sichtbares Dokument; für ein fremdes oder unbekanntes Dokument ist `items` leer (wie „keine
+Läufe“), damit sich Zeiten und Ergebnisse nicht einem Dokument zuordnen lassen, das der Nutzer nicht öffnen darf.
+
 ### 3.7 `POST /runs/cleanup`
 
 Nur Superuser. Körper `older_than_days` (≥ 1, Standard = eingestellte Frist). Antwort `{deleted, older_than_days}`.
@@ -193,6 +198,11 @@ die der Nutzer sieht. Muster: `correspondent_tag`, `correspondent_document_type`
 `share` (3 Stellen), `covered_by_workflow` (ein aktiver Workflow weist das schon zu); `generated_at`,
 `min_documents`, `min_share`, `cached`. Sortierung: `matches` absteigend, dann `share`, dann `key`.
 Zwischenspeicher je Nutzer und Parametersatz 10 min (Prozess), Abfragen mit `statement_timeout 20s`.
+Ein Treffer im Zwischenspeicher gilt nur, solange der Nutzer dasselbe sieht (PR-010): vor jeder Antwort wird ein
+Fingerabdruck der sichtbaren Dokumente, Tags, Korrespondenten, Dokumenttypen und Speicherpfade berechnet
+(`suggest::visibility_fingerprint`, eine Abfrage: Anzahl und zwei Summen über die ids je Menge). Weicht er vom
+gespeicherten ab (Freigabe entzogen oder erteilt, Besitzer oder Gruppe geändert, Zeile neu/gelöscht), wird neu
+gerechnet.
 
 ### 3.9 `POST /suggestions/draft`
 
@@ -220,6 +230,10 @@ Recht `add_workflow`; `description` (1–2000 Zeichen). Durchreichung an `pl_ai:
   (gleiche Prüfung/Schritte wie `/api/mail_rules/`), dann je Workflow Einlese-Auslöser an die Regel binden
   (fehlt einer → `{type:1, sources:[3], filter_mailrule}` ergänzt; vorhandene bekommen `filter_mailrule` und,
   bei begrenzten Quellen, die Quelle 3) und speichern wie 3.3, dann löschen. Antwort 201/200 wie GET.
+* Verbindungen (PR-009): `GET /mail-flows`, `GET /mail-flows/{rule}` und das Rendern der Antwort nach dem
+  Speichern halten nie eine Poolverbindung, während eine zweite angefordert wird. Offen (CROSS-REQUEST pl-mail):
+  `rules::save_in` prüft während der Transaktion über den Pool (`validate(db, …)`) und braucht dabei kurz eine
+  zweite Verbindung.
 
 ### 3.12 `GET /export-ngx` – Rückweg
 
@@ -229,6 +243,9 @@ Recht `view_workflow`. Antwort `workflows[]` (`{source_workflow_id, workflow: <n
 Bedingung, wenn je Auslösertyp genau ein Auslöser mit genau einer umkehrbaren Bedingung besteht (Tags beliebig ↔
 keiner, „alle“ mit einem Tag → keiner, Korrespondent/Typ/Speicherpfad ist/beliebig ↔ keiner, Quellen beim Einlesen
 → Rest). Nicht umkehrbar: Dateiname, Pfad, Mailregel, Inhaltsabgleich, Benutzerfeld-Abfrage, mehrere Bedingungen.
+Der Sonst-Auslöser vom Typ „Einlesen“ trägt zusätzlich `filter_filename: "*"` (passt auf jeden Dateinamen):
+ohne Dateiname-, Pfad- oder Mailregel-Filter lehnt die Workflow-API (ngx und PaperRust) einen Einlese-Auslöser ab
+(„File name, path or mail rule filter are required“; Lean-Befund A-F1).
 
 ## 4 Known differences / Grenzen
 

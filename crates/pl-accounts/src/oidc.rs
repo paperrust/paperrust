@@ -47,12 +47,93 @@ impl std::fmt::Display for OidcError {
     }
 }
 
-fn client() -> Result<reqwest::Client, OidcError> {
+/// Upper bound for one provider response body (discovery, token, userinfo, profile). Real
+/// documents are a few KiB; the limit applies while reading, with or without `Content-Length`.
+pub const MAX_PROVIDER_RESPONSE: usize = 1024 * 1024;
+
+/// May provider traffic (which carries the authorization code, the client secret, tokens and the
+/// identity) go to `url`? HTTPS always; plain HTTP only to this machine (loopback) or when the
+/// operator allowed it (`PAPERRUST_SOCIALACCOUNT_ALLOW_INSECURE_HTTP`).
+pub fn transport_ok(url: &url::Url, allow_insecure: bool) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            allow_insecure
+                || match url.host() {
+                    Some(url::Host::Domain(d)) => {
+                        let d = d.trim_end_matches('.').to_ascii_lowercase();
+                        d == "localhost" || d.ends_with(".localhost")
+                    }
+                    Some(url::Host::Ipv4(a)) => a.is_loopback(),
+                    Some(url::Host::Ipv6(a)) => a.is_loopback(),
+                    None => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+/// [`transport_ok`] for a configured or discovered endpoint, before anything is sent to it.
+pub fn ensure_transport(url: &str, allow_insecure: bool) -> Result<(), OidcError> {
+    let parsed = url::Url::parse(url).map_err(|_| OidcError::Request("provider endpoint is not a valid URL".into()))?;
+    if transport_ok(&parsed, allow_insecure) {
+        Ok(())
+    } else {
+        Err(OidcError::Request(
+            "provider endpoint is not HTTPS (PAPERRUST_SOCIALACCOUNT_ALLOW_INSECURE_HTTP=true allows plain HTTP)".into(),
+        ))
+    }
+}
+
+/// HTTP client for provider requests: timeout as allauth, and redirects only to endpoints that
+/// pass [`transport_ok`] (no downgrade to plain HTTP behind an HTTPS endpoint).
+///
+/// DoS audit 2026-12: built once per `allow_insecure` value and reused (connection pool, TLS
+/// sessions) instead of a new client per request; a clone is cheap.
+pub(crate) fn client(allow_insecure: bool) -> Result<reqwest::Client, OidcError> {
+    static SECURE: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static INSECURE: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let cell = if allow_insecure { &INSECURE } else { &SECURE };
+    if let Some(c) = cell.get() {
+        return Ok(c.clone());
+    }
+    let c = build_client(allow_insecure)?;
+    Ok(cell.get_or_init(|| c).clone())
+}
+
+fn build_client(allow_insecure: bool) -> Result<reqwest::Client, OidcError> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else if !transport_ok(attempt.url(), allow_insecure) {
+            attempt.error("redirect to an unencrypted provider endpoint refused")
+        } else {
+            attempt.follow()
+        }
+    });
     reqwest::Client::builder()
         .user_agent(pl_core::brand::USER_AGENT)
         .timeout(REQUESTS_TIMEOUT)
+        .redirect(policy)
         .build()
         .map_err(|e| OidcError::Internal(e.to_string()))
+}
+
+/// Read a response body up to [`MAX_PROVIDER_RESPONSE`]; a longer one aborts the request while
+/// reading (the announced length is only a shortcut, it is not trusted).
+pub(crate) async fn read_limited(mut r: reqwest::Response) -> Result<Vec<u8>, OidcError> {
+    let too_large = || OidcError::Request("provider response too large".into());
+    if r.content_length().is_some_and(|n| n > MAX_PROVIDER_RESPONSE as u64) {
+        return Err(too_large());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| OidcError::Request(e.without_url().to_string()))? {
+        if out.len() + chunk.len() > MAX_PROVIDER_RESPONSE {
+            return Err(too_large());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Python `urllib.parse.quote_plus(s, safe="")` (UTF-8).
@@ -162,8 +243,9 @@ pub fn server_url(app: &App) -> Result<String, OidcError> {
     Ok(if url.contains("/.well-known/") { url.clone() } else { format!("{url}/.well-known/openid-configuration") })
 }
 
-async fn get_json(url: &str, bearer: Option<&str>) -> Result<Value, OidcError> {
-    let c = client()?;
+async fn get_json(url: &str, bearer: Option<&str>, allow_insecure: bool) -> Result<Value, OidcError> {
+    ensure_transport(url, allow_insecure)?;
+    let c = client(allow_insecure)?;
     let mut rb = c.get(url);
     if let Some(t) = bearer {
         rb = rb.header("Authorization", format!("Bearer {t}"));
@@ -172,16 +254,60 @@ async fn get_json(url: &str, bearer: Option<&str>) -> Result<Value, OidcError> {
     if r.status().is_client_error() || r.status().is_server_error() {
         return Err(OidcError::Request(format!("HTTP {}", r.status())));
     }
-    let bytes = r.bytes().await.map_err(|e| OidcError::Request(e.to_string()))?;
+    let bytes = read_limited(r).await?;
     serde_json::from_slice(&bytes).map_err(|e| OidcError::Request(format!("JSONDecodeError: {e}")))
 }
 
+/// How long a fetched discovery document is reused (DoS audit 2026-12).
+pub const DISCOVERY_TTL: Duration = Duration::from_secs(600);
+/// Most discovery documents kept (one per configured provider URL in practice).
+pub const DISCOVERY_CACHE_MAX: usize = 64;
+
+/// Fetched discovery documents by (URL, allow_insecure), with the fetch time.
+type DiscoveryCache = std::collections::HashMap<(String, bool), (std::time::Instant, Map<String, Value>)>;
+
+fn discovery_cache() -> std::sync::MutexGuard<'static, DiscoveryCache> {
+    static C: std::sync::OnceLock<std::sync::Mutex<DiscoveryCache>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A fresh cached document for `key`, if any.
+fn discovery_cached(cache: &DiscoveryCache, key: &(String, bool), now: std::time::Instant) -> Option<Map<String, Value>> {
+    cache.get(key).filter(|(at, _)| now.duration_since(*at) < DISCOVERY_TTL).map(|(_, m)| m.clone())
+}
+
+/// Store a document: expired entries go first; when still full, the oldest entry is evicted.
+fn discovery_store(cache: &mut DiscoveryCache, key: (String, bool), doc: Map<String, Value>, now: std::time::Instant) {
+    if cache.len() >= DISCOVERY_CACHE_MAX && !cache.contains_key(&key) {
+        cache.retain(|_, (at, _)| now.duration_since(*at) < DISCOVERY_TTL);
+        if cache.len() >= DISCOVERY_CACHE_MAX
+            && let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(key, (now, doc));
+}
+
 /// `OpenIDConnectOAuth2Adapter.openid_config` (discovery + overrides).
-pub async fn openid_config(app: &App) -> Result<Map<String, Value>, OidcError> {
+///
+/// PaperRust (DoS audit 2026-12): the discovery document is cached per URL for
+/// [`DISCOVERY_TTL`] (upstream fetches it on every login start and callback); failures are not
+/// cached. The overrides are applied on every call.
+pub async fn openid_config(app: &App, allow_insecure: bool) -> Result<Map<String, Value>, OidcError> {
     let url = server_url(app)?;
-    let mut cfg = match get_json(&url, None).await? {
-        Value::Object(m) => m,
-        _ => return Err(OidcError::Internal("openid configuration is not an object".into())),
+    let key = (url, allow_insecure);
+    let cached = discovery_cached(&discovery_cache(), &key, std::time::Instant::now());
+    let mut cfg = match cached {
+        Some(m) => m,
+        None => {
+            let m = match get_json(&key.0, None, allow_insecure).await? {
+                Value::Object(m) => m,
+                _ => return Err(OidcError::Internal("openid configuration is not an object".into())),
+            };
+            discovery_store(&mut discovery_cache(), key, m.clone(), std::time::Instant::now());
+            m
+        }
     };
     if let Some(Value::Object(o)) = app.settings.get("openid_configuration_overrides") {
         for (k, v) in o {
@@ -256,7 +382,10 @@ pub async fn access_token(
     code: &str,
     basic: bool,
     verifier: Option<&str>,
+    allow_insecure: bool,
 ) -> Result<Map<String, Value>, OidcError> {
+    // before the code, the PKCE verifier and the client secret leave this machine
+    ensure_transport(token_url, allow_insecure)?;
     let mut data: Vec<(String, String)> =
         vec![("redirect_uri".into(), callback.into()), ("grant_type".into(), "authorization_code".into()), ("code".into(), code.into())];
     if !basic {
@@ -269,7 +398,7 @@ pub async fn access_token(
     {
         data.push(("code_verifier".into(), v.into()));
     }
-    let c = client()?;
+    let c = client(allow_insecure)?;
     let mut rb = c.post(token_url).header("Content-Type", "application/x-www-form-urlencoded").body(urlencode(&data));
     if basic {
         rb = rb.header("Authorization", basic_header(&app.client_id, &app.secret));
@@ -277,7 +406,7 @@ pub async fn access_token(
     let r = rb.send().await.map_err(|e| OidcError::Request(e.to_string()))?;
     let status = r.status().as_u16();
     let ct = r.headers().get("content-type").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
-    let body = r.bytes().await.map_err(|e| OidcError::Request(e.to_string()))?;
+    let body = read_limited(r).await?;
     let mut tok: Option<Map<String, Value>> = None;
     if status == 200 || status == 201 {
         let Some(ct) = ct else { return Err(OidcError::Internal("KeyError: 'content-type'".into())) };
@@ -305,8 +434,23 @@ pub async fn access_token(
 }
 
 /// `_fetch_user_info(access_token)`.
-pub async fn userinfo(url: &str, token: &str) -> Result<Value, OidcError> {
-    get_json(url, Some(token)).await
+pub async fn userinfo(url: &str, token: &str, allow_insecure: bool) -> Result<Value, OidcError> {
+    get_json(url, Some(token), allow_insecure).await
+}
+
+/// OIDC Core 5.3.2: the UserInfo `sub` must be exactly the `sub` of the ID token, otherwise the
+/// UserInfo values must not be used. Missing, empty or differing subjects are an error (PR-170;
+/// allauth 65.20.1 does not compare them).
+pub fn check_userinfo_subject(userinfo: &Value, id_token: &Map<String, Value>) -> Result<(), OidcError> {
+    let usable = |v: &Value| match v {
+        Value::String(s) => !s.is_empty(),
+        Value::Number(_) => true,
+        _ => false,
+    };
+    match (userinfo.get("sub"), id_token.get("sub")) {
+        (Some(a), Some(b)) if usable(a) && a == b => Ok(()),
+        _ => Err(OidcError::OAuth2("userinfo subject does not match id_token".into())),
+    }
 }
 
 fn b64url(seg: &str) -> Option<Vec<u8>> {
@@ -316,7 +460,8 @@ fn b64url(seg: &str) -> Option<Vec<u8>> {
 }
 
 /// `jwt.decode(credential, options={verify_signature: False, verify_iss/aud/exp: True},
-/// issuer=…, audience=client_id)`. Fehler → `OAuth2Error("Invalid id_token")`.
+/// issuer=…, audience=client_id)`. Error → `OAuth2Error("Invalid id_token")`.
+/// Deviation (PR-173): `exp` is required (OIDC Core 2); PyJWT only checks it when present.
 pub fn decode_id_token(token: &str, issuer: &str, audience: &str, now: f64) -> Result<Map<String, Value>, OidcError> {
     let bad = || OidcError::OAuth2("Invalid id_token".into());
     let (signing_input, sig) = token.rsplit_once('.').ok_or_else(bad)?;
@@ -329,18 +474,16 @@ pub fn decode_id_token(token: &str, issuer: &str, audience: &str, now: f64) -> R
     b64url(sig).ok_or_else(bad)?;
     let payload: Value = serde_json::from_slice(&b64url(payload).ok_or_else(bad)?).map_err(|_| bad())?;
     let Value::Object(p) = payload else { return Err(bad()) };
-    // exp
-    if let Some(exp) = p.get("exp") {
-        let e = match exp {
-            Value::Number(n) => n.as_f64().map(|f| f.trunc()),
-            Value::String(s) => s.trim().parse::<i64>().ok().map(|i| i as f64),
-            Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            _ => None,
-        };
-        match e {
-            Some(e) if e > now => {}
-            _ => return Err(bad()),
-        }
+    // exp (mandatory)
+    let exp = match p.get("exp") {
+        Some(Value::Number(n)) => n.as_f64().map(|f| f.trunc()),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok().map(|i| i as f64),
+        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    };
+    match exp {
+        Some(e) if e > now => {}
+        _ => return Err(bad()),
     }
     // iss
     match p.get("iss") {
@@ -362,6 +505,12 @@ pub fn decode_id_token(token: &str, issuer: &str, audience: &str, now: f64) -> R
 }
 
 /// `verify_jti`: cache key and lifetime (`None` = no check).
+///
+/// Deviation (PR-384): allauth uses the plain key `jwt:iss=…,jti=…`. Here the key lives under the
+/// guarded prefix for one-time markers, `paperrust:once:` (`pl_core::cache::GUARDED_ONCE_PREFIX`,
+/// one of the `GUARDED_KEY_PREFIXES`; no longer filed under the rate limits): such entries are shared
+/// by all instances (always in `paperrust_cache`) and are never evicted before they expire, so a
+/// `jti` stays consumed until the token expires. Issuer and id are hashed (fixed key length).
 pub fn jti_key(p: &Map<String, Value>, now: f64) -> Option<(String, f64)> {
     let (iss, exp, jti) = (p.get("iss")?, p.get("exp")?, p.get("jti")?);
     if iss.is_null() || exp.is_null() || jti.is_null() {
@@ -369,7 +518,12 @@ pub fn jti_key(p: &Map<String, Value>, now: f64) -> Option<(String, f64)> {
     }
     let py = |v: &Value| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
     let timeout = exp.as_f64().unwrap_or(0.0) - now;
-    Some((format!("jwt:iss={},jti={}", py(iss), py(jti)), timeout))
+    let mut h = Sha256::new();
+    h.update(py(iss).as_bytes());
+    h.update([0u8]);
+    h.update(py(jti).as_bytes());
+    let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Some((format!("{}oidc-jti:{digest}", pl_core::cache::GUARDED_ONCE_PREFIX), timeout))
 }
 
 #[cfg(test)]
@@ -414,10 +568,135 @@ mod tests {
         ] {
             assert!(decode_id_token(&jwt(&bad), "https://idp", "cid", now).is_err(), "{bad}");
         }
-        // without exp: not checked; signature irrelevant
-        let noexp = serde_json::json!({"iss":"https://idp","aud":"cid"});
-        assert!(decode_id_token(&jwt(&noexp), "https://idp", "cid", now).is_ok());
         assert!(decode_id_token("a.b", "https://idp", "cid", now).is_err());
+    }
+
+    /// PR-173: `exp` is a required claim; missing, null, non-numeric or expired ends the login.
+    #[test]
+    fn id_token_requires_exp() {
+        let now = 1_000_000.0;
+        let valid = serde_json::json!({"iss":"https://idp","aud":"cid","exp":1_000_001});
+        assert!(decode_id_token(&jwt(&valid), "https://idp", "cid", now).is_ok());
+        for bad in [
+            serde_json::json!({"iss":"https://idp","aud":"cid"}),
+            serde_json::json!({"iss":"https://idp","aud":"cid","exp":null}),
+            serde_json::json!({"iss":"https://idp","aud":"cid","exp":[1_000_100]}),
+            serde_json::json!({"iss":"https://idp","aud":"cid","exp":""}),
+            serde_json::json!({"iss":"https://idp","aud":"cid","exp":999_999}),
+        ] {
+            assert!(decode_id_token(&jwt(&bad), "https://idp", "cid", now).is_err(), "{bad}");
+        }
+    }
+
+    /// PR-170: UserInfo is only accepted with exactly the subject of the ID token.
+    #[test]
+    fn userinfo_subject_must_match_id_token() {
+        let claims = |v: Value| v.as_object().cloned().unwrap_or_default();
+        let tok = claims(serde_json::json!({"sub": "alice"}));
+        assert!(check_userinfo_subject(&serde_json::json!({"sub": "alice", "groups": ["a"]}), &tok).is_ok());
+        for bad in [
+            serde_json::json!({"sub": "bob"}),
+            serde_json::json!({"sub": "Alice"}),
+            serde_json::json!({"sub": ""}),
+            serde_json::json!({"sub": null}),
+            serde_json::json!({"email": "alice@example.invalid"}),
+            serde_json::json!("alice"),
+            serde_json::json!(null),
+        ] {
+            assert!(check_userinfo_subject(&bad, &tok).is_err(), "{bad}");
+        }
+        // the ID token must carry a subject as well
+        assert!(check_userinfo_subject(&serde_json::json!({"sub": "alice"}), &claims(serde_json::json!({}))).is_err());
+        assert!(check_userinfo_subject(&serde_json::json!({"sub": ""}), &claims(serde_json::json!({"sub": ""}))).is_err());
+    }
+
+    /// PR-171: HTTPS is required; plain HTTP only for loopback or with the explicit switch.
+    #[test]
+    fn provider_transport_rules() {
+        for ok in ["https://idp.example.invalid/x", "http://127.0.0.1:8141/x", "http://localhost/x", "http://[::1]:9/x"] {
+            assert!(ensure_transport(ok, false).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://idp.example.invalid/token",
+            "http://192.0.2.10/token",
+            "http://localhost.example.invalid/token",
+            "ftp://idp.example.invalid/x",
+            "file:///etc/passwd",
+            "not a url",
+            "",
+        ] {
+            assert!(ensure_transport(bad, false).is_err(), "{bad}");
+        }
+        assert!(ensure_transport("http://idp.example.invalid/token", true).is_ok());
+        assert!(ensure_transport("ftp://idp.example.invalid/x", true).is_err());
+    }
+
+    /// PR-384: the replay key sits in the guarded cache area and identifies issuer + id.
+    #[test]
+    fn jti_key_is_guarded_and_distinct() {
+        let claims = |iss: &str, jti: &str| {
+            serde_json::json!({"iss": iss, "jti": jti, "exp": 1_000_100}).as_object().cloned().unwrap_or_default()
+        };
+        let (k, ttl) = jti_key(&claims("https://idp", "j1"), 1_000_000.0).unwrap();
+        assert!(pl_core::cache::is_guarded_key(&k), "{k}");
+        assert!(k.starts_with("paperrust:once:oidc-jti:") && !k.starts_with("allauth:rl:"), "{k}");
+        assert_eq!(ttl, 100.0);
+        assert_eq!(jti_key(&claims("https://idp", "j1"), 1_000_050.0).unwrap().0, k);
+        assert_ne!(jti_key(&claims("https://idp", "j2"), 1_000_000.0).unwrap().0, k);
+        assert_ne!(jti_key(&claims("https://other", "j1"), 1_000_000.0).unwrap().0, k);
+        // no ambiguity between issuer and id
+        assert_ne!(jti_key(&claims("a", "bc"), 0.0).unwrap().0, jti_key(&claims("ab", "c"), 0.0).unwrap().0);
+        assert!(jti_key(&serde_json::json!({"iss": "https://idp", "exp": 1}).as_object().cloned().unwrap_or_default(), 0.0).is_none());
+    }
+
+    /// One-shot local HTTP server answering every connection with `response`.
+    async fn serve_once(response: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(&response).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// PR-035: an oversized provider response is refused while reading, with and without a
+    /// `Content-Length` header; a normal one is parsed.
+    #[tokio::test]
+    async fn provider_response_size_is_limited() {
+        let small = serve_once(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"sub\":\"a\"}".to_vec()).await;
+        assert_eq!(get_json(&small, None, false).await.unwrap(), serde_json::json!({"sub": "a"}));
+
+        let body = vec![b' '; MAX_PROVIDER_RESPONSE + 1];
+        let mut announced = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        announced.extend_from_slice(&body);
+        let mut unannounced = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        unannounced.extend_from_slice(&body);
+        for resp in [announced, unannounced] {
+            let url = serve_once(resp).await;
+            match get_json(&url, None, false).await {
+                Err(OidcError::Request(e)) => assert_eq!(e, "provider response too large"),
+                other => panic!("expected size error, got {other:?}"),
+            }
+        }
+    }
+
+    /// PR-171: a redirect from an allowed endpoint to plain HTTP elsewhere is not followed.
+    #[tokio::test]
+    async fn downgrade_redirect_is_refused() {
+        let url = serve_once(
+            b"HTTP/1.1 302 Found\r\nLocation: http://idp.example.invalid/userinfo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(matches!(get_json(&url, Some("tok"), false).await, Err(OidcError::Request(_))));
     }
 
     #[test]
@@ -434,5 +713,39 @@ mod tests {
             u,
             "http://i/authorize?client_id=cid&redirect_uri=https%3A%2F%2Fh%2Fcb%2F&scope=openid&response_type=code&state=st&login_hint=a~b"
         );
+    }
+}
+
+#[cfg(test)]
+mod discovery_cache_tests {
+    use super::*;
+
+    /// DoS audit 2026-12: entries expire after the TTL; the map never grows beyond its maximum.
+    #[test]
+    fn ttl_and_bound() {
+        let t0 = std::time::Instant::now();
+        let mut c = DiscoveryCache::default();
+        let doc = |n: i64| {
+            let mut m = Map::new();
+            m.insert("n".into(), Value::from(n));
+            m
+        };
+        let k = ("https://idp.example/.well-known/openid-configuration".to_string(), false);
+        discovery_store(&mut c, k.clone(), doc(1), t0);
+        assert_eq!(discovery_cached(&c, &k, t0 + Duration::from_secs(599)), Some(doc(1)));
+        assert_eq!(discovery_cached(&c, &k, t0 + DISCOVERY_TTL), None, "expired");
+        assert_eq!(discovery_cached(&c, &(k.0.clone(), true), t0), None, "insecure switch is part of the key");
+        for i in 0..(DISCOVERY_CACHE_MAX as i64 + 10) {
+            discovery_store(&mut c, (format!("https://idp{i}.example/"), false), doc(i), t0 + Duration::from_millis(i as u64 + 1));
+        }
+        assert!(c.len() <= DISCOVERY_CACHE_MAX);
+        assert!(c.contains_key(&(format!("https://idp{}.example/", DISCOVERY_CACHE_MAX + 9), false)), "newest kept");
+    }
+
+    /// The client is built once per switch value and reused.
+    #[test]
+    fn client_reused() {
+        assert!(client(false).is_ok());
+        assert!(client(true).is_ok());
     }
 }

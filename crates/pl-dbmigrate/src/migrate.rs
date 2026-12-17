@@ -107,6 +107,106 @@ impl Shape {
 
 const MAX_DIFF_ROWS: usize = 20;
 
+/// Is the primary key of this table itself a credential? In the Django schema the tables with a
+/// text primary key are `django_session` (session key) and `authtoken_token` (API token): whoever
+/// reads such a key in a report can log in with it (audit PR-418).
+fn secret_pk(table: &Table) -> bool {
+    table.copy_columns().iter().any(|c| c.pk && matches!(c.kind, value::Kind::Text { .. }))
+}
+
+/// Columns whose content must not show up in a report (previews in conversion messages).
+fn secret_column(table: &str, column: &str) -> bool {
+    let c = column.to_ascii_lowercase();
+    ["password", "secret", "token", "api_key", "session"].iter().any(|w| c.contains(w))
+        || matches!(c.as_str(), "key" | "slug")
+        || (table == "mfa_authenticator" && c == "data")
+}
+
+/// Stand-in for a confidential primary key: the same key always gives the same label (rows can be
+/// matched between messages and runs), but the label is a truncated SHA-256 and reveals no part of
+/// the key.
+pub fn pk_label(table: &str, pk: &str) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(table.as_bytes());
+    h.update([0u8]);
+    h.update(pk.as_bytes());
+    format!("vertraulich#{}", &value::hex(&h.finalize())[..12])
+}
+
+/// Conversion message without the preview of the value (`reason: "value…"` → reason only).
+fn without_preview(msg: &str) -> String {
+    format!("{} (Wert vertraulich, nicht angezeigt)", msg.split(": ").next().unwrap_or_default())
+}
+
+/// What is known about writes to the target when a move failed or was interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStart {
+    /// the run ended before the first write (precheck, target not empty, …)
+    NotStarted,
+    /// the target was empty and the write transaction had been started
+    Started,
+    /// not known (the run state was lost with the interruption)
+    Unknown,
+}
+
+/// What was found out about the target after a failed or interrupted move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetState {
+    /// the move never wrote to the target
+    Untouched,
+    /// looked up: empty, nothing was committed
+    RolledBack,
+    /// looked up: holds objects although it was empty before – the COMMIT arrived
+    Committed(i64),
+    /// looked up: holds objects, origin not known
+    Unclear(i64),
+    /// could not be looked up
+    Unknown,
+}
+
+impl TargetState {
+    pub fn text(self) -> String {
+        match self {
+            TargetState::Untouched => "Ziel nicht verändert (der Umzug hat nichts in das Ziel geschrieben).".into(),
+            TargetState::RolledBack => "Ziel geprüft: leer – nichts festgeschrieben (zurückgerollt).".into(),
+            TargetState::Committed(n) => format!(
+                "ACHTUNG: Das Ziel enthält {n} Objekte, obwohl es vor dem Umzug leer war – der Umzug ist offenbar festgeschrieben \
+                 (COMMIT angekommen). Vor einem neuen Versuch mit --verify-only bzw. `verify` prüfen oder die Ziel-Datenbank neu anlegen."
+            ),
+            TargetState::Unclear(n) => format!(
+                "Das Ziel enthält {n} Objekte; ob sie von diesem Lauf stammen, ist nicht bekannt. Vor einem neuen Versuch prüfen \
+                 (--verify-only bzw. `verify`) oder die Ziel-Datenbank neu anlegen."
+            ),
+            TargetState::Unknown => {
+                "Zustand des Ziels unbekannt (Ziel nicht erreichbar) – vor einem neuen Versuch prüfen, ob es leer ist.".into()
+            }
+        }
+    }
+}
+
+/// State of the target after a failed or interrupted move, looked up with a fresh connection
+/// (audit PR-376): "rolled back" is only said when the target was actually found empty; a COMMIT
+/// that reached the server although the client saw an error is named as such.
+pub async fn target_state_after_failure(url: &str, start: WriteStart) -> TargetState {
+    if start == WriteStart::NotStarted {
+        return TargetState::Untouched;
+    }
+    let probe = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut c = connect_target(url).await?;
+        let n = target_object_count(&mut c).await;
+        let _ = c.close().await;
+        n
+    })
+    .await;
+    match (probe, start) {
+        (Ok(Ok(0)), _) => TargetState::RolledBack,
+        (Ok(Ok(n)), WriteStart::Started) => TargetState::Committed(n),
+        (Ok(Ok(n)), _) => TargetState::Unclear(n),
+        _ => TargetState::Unknown,
+    }
+}
+
 pub async fn connect_target(url: &str) -> Result<PgConnection> {
     let opts = PgConnectOptions::from_str(url).context("Ziel-URL ungültig (postgres://…)")?;
     let mut c = PgConnection::connect_with(&opts).await.context("Verbindung zur Ziel-PostgreSQL fehlgeschlagen")?;
@@ -225,6 +325,7 @@ async fn run_inner(opts: &Options, report: &mut Report, src: &mut Source) -> Res
         Mode::Migrate => {
             let t = target.as_mut().ok_or_else(|| anyhow!("Ziel fehlt (--target postgres://…)"))?;
             let n = target_object_count(t).await?;
+            report.target_empty_at_start = Some(n == 0);
             if n > 0 {
                 bail!(
                     "Ziel-Datenbank ist nicht leer ({n} Objekte im Schema public). Bitte eine neue, leere Datenbank \
@@ -544,6 +645,7 @@ async fn scan_table(
     let mut buf: Vec<u8> = Vec::with_capacity(opts.batch_bytes.min(16 << 20) + 4096);
     let mut read: Vec<Option<String>> = Vec::with_capacity(cols.len());
     let mut errors = false;
+    let hide_pk = secret_pk(table);
     // additional rows (catch-up: django_migrations) go through checksum/COPY like read rows
     let mut extra = adapt.extra_rows.iter();
     {
@@ -572,7 +674,11 @@ async fn scan_table(
                 }
                 if !row_issues.is_empty() {
                     let pk = pk_idx.and_then(|p| read[p].clone()).unwrap_or_else(|| "?".into());
+                    // never the key itself where the key is a credential (audit PR-418)
+                    let pk = if hide_pk { pk_label(&table.name, &pk) } else { pk };
                     for (i, fatal, msg) in row_issues {
+                        let msg =
+                            if (hide_pk && cols[i].pk) || secret_column(&table.name, &cols[i].name) { without_preview(&msg) } else { msg };
                         if fatal {
                             tr.errors += 1;
                             errors = true;
@@ -668,7 +774,7 @@ async fn migrate(
     }
     sqlx::raw_sql(prep.shape.pre).execute(&mut *tx).await.context("Anlegen des Schemas (pre-data) fehlgeschlagen")?;
     for ddl in prep.shape.newer_ddl() {
-        sqlx::raw_sql(&ddl).execute(&mut *tx).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*ddl)).execute(&mut *tx).await?;
     }
     check_target_structure(&mut tx, tables, report).await?;
     if !report.problems.is_empty() {
@@ -705,7 +811,7 @@ async fn migrate(
     if !opts.quiet {
         eprintln!("Primärschlüssel, Indizes, Unique- und Fremdschlüssel-Constraints anlegen (prüft alle Zeilen) …");
     }
-    sqlx::raw_sql(&prep.shape.post).execute(&mut *tx).await.context(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(&*prep.shape.post)).execute(&mut *tx).await.context(
         "Anlegen von Constraints/Indizes (post-data) fehlgeschlagen – die Quelldaten verletzen einen \
          Primärschlüssel, Unique- oder Fremdschlüssel-Constraint",
     )?;
@@ -739,7 +845,9 @@ async fn migrate(
             bail!("Umbau auf v{} ergab nicht das erwartete Schema – Ziel zurückgerollt (bleibt leer), Quelle unverändert", schema::VERSION);
         }
     }
-    tx.commit().await.context("COMMIT fehlgeschlagen – Ziel unverändert")?;
+    // a failed COMMIT has an unknown outcome (it may have reached the server): no claim about the
+    // target here, the callers look it up (`target_state_after_failure`, audit PR-376)
+    tx.commit().await.context("COMMIT fehlgeschlagen – Ausgang unbekannt, der Zustand des Ziels wird geprüft")?;
     report.result = "migrated".into();
     Ok(())
 }
@@ -750,7 +858,7 @@ async fn set_sequences(t: &mut PgConnection) -> Result<()> {
             "SELECT setval('{seq}', COALESCE((SELECT max(\"{col}\") FROM public.\"{table}\"), 0) + 1, false)",
             seq = seq.replace('\'', "''")
         );
-        sqlx::query(&sql).execute(&mut *t).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*sql)).execute(&mut *t).await?;
     }
     Ok(())
 }
@@ -784,7 +892,7 @@ async fn verify_target(
     prep: &Prep,
 ) -> Result<()> {
     for (i, table) in tables.iter().enumerate() {
-        let target_rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM public.\"{}\"", table.name)).fetch_one(&mut *t).await?;
+        let target_rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM public.\"{}\"", table.name))).fetch_one(&mut *t).await?;
         let (th, _) = target_hash(table, t, false).await?;
         let tr = &mut report.tables[i];
         tr.target_rows = Some(target_rows);
@@ -807,11 +915,14 @@ async fn verify_target(
             let (_, tm) = target_hash(table, t, true).await?;
             if let (Some(sm), Some(tm)) = (sm, tm) {
                 let mut diff: Vec<String> = vec![];
+                // confidential keys (session key, API token) only as stand-in labels (audit PR-418)
+                let hide_pk = secret_pk(table);
+                let shown = |k: &String| if hide_pk { pk_label(&table.name, k) } else { k.clone() };
                 for (k, v) in &sm {
                     match tm.get(k) {
                         Some(w) if w == v => {}
-                        Some(_) => diff.push(format!("pk={k}: Werte verschieden")),
-                        None => diff.push(format!("pk={k}: fehlt im Ziel")),
+                        Some(_) => diff.push(format!("pk={}: Werte verschieden", shown(k))),
+                        None => diff.push(format!("pk={}: fehlt im Ziel", shown(k))),
                     }
                     if diff.len() >= MAX_DIFF_ROWS {
                         break;
@@ -822,7 +933,7 @@ async fn verify_target(
                         break;
                     }
                     if !sm.contains_key(k) {
-                        diff.push(format!("pk={k}: nur im Ziel"));
+                        diff.push(format!("pk={}: nur im Ziel", shown(k)));
                     }
                 }
                 report.tables[i].diff_rows = diff;
@@ -833,8 +944,8 @@ async fn verify_target(
     // Sequences: next value > max(id)
     for (table, col, seq) in sequences(t).await? {
         let max: Option<i64> =
-            sqlx::query_scalar(&format!("SELECT max(\"{col}\")::bigint FROM public.\"{table}\"")).fetch_one(&mut *t).await?;
-        let row = sqlx::query(&format!("SELECT last_value, is_called FROM {seq}")).fetch_one(&mut *t).await?;
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT max(\"{col}\")::bigint FROM public.\"{table}\""))).fetch_one(&mut *t).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT last_value, is_called FROM {seq}"))).fetch_one(&mut *t).await?;
         let last: i64 = row.try_get(0)?;
         let called: bool = row.try_get(1)?;
         let next = if called { last + 1 } else { last };
@@ -925,7 +1036,7 @@ async fn target_hash(table: &Table, t: &mut PgConnection, collect: bool) -> Resu
     let sql = format!("SELECT {} FROM public.\"{}\"", exprs.join(", "), table.name);
     let mut th = TableHash::default();
     let mut map = collect.then(HashMap::new);
-    let mut stream = sqlx::query(&sql).fetch(&mut *t);
+    let mut stream = sqlx::query(sqlx::AssertSqlSafe(&*sql)).fetch(&mut *t);
     let mut vals: Vec<Option<String>> = Vec::with_capacity(cols.len());
     while let Some(row) = stream.next().await {
         let row = row?;
@@ -934,7 +1045,10 @@ async fn target_hash(table: &Table, t: &mut PgConnection, collect: bool) -> Resu
             let v: Option<String> = row.try_get(i)?;
             vals.push(match v {
                 None => None,
-                Some(s) => Some(canon_from_pg(c.kind, &s).map_err(|e| anyhow!("{}.{}: {e}", table.name, c.name))?),
+                Some(s) => Some(canon_from_pg(c.kind, &s).map_err(|e| {
+                    let e = if (c.pk && secret_pk(table)) || secret_column(&table.name, &c.name) { without_preview(&e) } else { e };
+                    anyhow!("{}.{}: {e}", table.name, c.name)
+                })?),
             });
         }
         let rh = row_hash(vals.iter().map(|v| v.as_deref()));
@@ -944,6 +1058,73 @@ async fn target_hash(table: &Table, t: &mut PgConnection, collect: bool) -> Resu
         }
     }
     Ok((th, map))
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    /// Audit PR-418: session keys and API tokens are primary keys; a conversion problem in such a
+    /// row must not put the key (or the content of a credential column) into any report.
+    #[tokio::test]
+    async fn issues_of_credential_tables_carry_no_keys() {
+        let tables = schema::tables().unwrap();
+        let by_name = |n: &str| tables.iter().find(|t| t.name == n).unwrap();
+        assert!(secret_pk(by_name("django_session")) && secret_pk(by_name("authtoken_token")));
+        assert!(!secret_pk(by_name("documents_document")) && !secret_pk(by_name("auth_user")));
+        assert!(secret_column("auth_user", "password") && secret_column("django_session", "session_data"));
+        assert!(!secret_column("documents_document", "title"));
+
+        let key = "sessionkey0123456789abcdefghijkl";
+        let label = pk_label("django_session", key);
+        assert_eq!(label, pk_label("django_session", key), "stable, rows can be matched");
+        assert_ne!(label, pk_label("django_session", "another"));
+        assert!(!label.contains(&key[..6]) && label.starts_with("vertraulich#"));
+
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("db.sqlite3");
+        {
+            let mut c =
+                sqlx::SqliteConnection::connect_with(&sqlx::sqlite::SqliteConnectOptions::new().filename(&db).create_if_missing(true))
+                    .await
+                    .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(&*format!(
+                "CREATE TABLE django_session (session_key text primary key, session_data text, expire_date text); \
+                 INSERT INTO django_session VALUES ('{key}', 'payload-secret', 'gestern'); \
+                 INSERT INTO django_session VALUES ('{key}2', CAST(X'ff5345435245542d32' AS TEXT), '2025-01-06 08:00:00')"
+            )))
+            .execute(&mut c)
+            .await
+            .unwrap();
+            c.close().await.unwrap();
+        }
+        let url = crate::detect::sqlite_url(&db);
+        let opts = Options {
+            source: url.clone(),
+            target: None,
+            mode: Mode::DryRun,
+            policy: Policy { nul: value::NulPolicy::Fail, utf8: value::Utf8Policy::Fail },
+            batch_bytes: 1 << 20,
+            skip_unknown_tables: false,
+            quiet: true,
+            max_issues: 50,
+            media: None,
+        };
+        let table = by_name("django_session");
+        let mut src = Source::connect(&url).await.unwrap();
+        let mut tr = TableReport::new(&table.name);
+        let mut progress = Progress { quiet: true, last: Instant::now() };
+        scan_table(&opts, table, &mut src, None, &mut tr, &mut progress, 0, 1, false, &Adapt::identity(table)).await.unwrap();
+        src.close().await;
+        assert_eq!(tr.errors, 2, "{:?}", tr.issues);
+        assert_eq!(tr.issues[0].pk, label);
+        let rep = Report { tables: vec![tr], ..Default::default() };
+        let out = format!("{}\n{}", rep.to_text(), rep.to_json());
+        assert!(out.contains("vertraulich#"), "{out}");
+        for secret in [key, "sessionkey", "payload-secret", "SECRET-2"] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+    }
 }
 
 #[cfg(test)]

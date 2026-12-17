@@ -34,3 +34,13 @@ describe('ProfileEditDialog logic', () => {
     expect(logoutUrl('/rs/app/')).toBe(logoutUrl('/rs/app'))
   })
 })
+
+describe('device token sign-in (PR-057)', () => {
+  it('recognises the 403 for credential changes only', async () => {
+    const { credentialsDenied } = await import('./profile-edit')
+    expect(credentialsDenied({ status: 403, body: { detail: 'x' } }, true)).toBe(true)
+    expect(credentialsDenied({ status: 403 }, false)).toBe(false)
+    expect(credentialsDenied({ status: 400 }, true)).toBe(false)
+    expect(credentialsDenied(null, true)).toBe(false)
+  })
+})

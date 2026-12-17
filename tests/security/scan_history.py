@@ -17,6 +17,7 @@ import hashlib
 import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -64,13 +65,44 @@ TEST_VALUE_HINT = re.compile(
     r"geheim|passwort|password|correct-horse|sample|mock|schein|demo)")
 
 
+# The word list above is only a hint. It downgrades a hit to "testvalue" only where that can be
+# checked: in test/fixture/documentation files, or for short values (a password like "test1234").
+# A long credential outside those files stays a finding even if it contains one of the words.
+FIXTURE_PATHS = re.compile(
+    r"(?i)(?:^|/)(?:tests?|fixtures?|testdata|examples?|reference|docs|e2e|benches|fuzz|selftest)/|"
+    r"(?:^|/)[^/]*(?:_tests?|\.test|\.spec)\.[a-z0-9]+$|(?:^|/)(?:test_[^/]*|conftest\.py)$|\.md$|"
+    r"\.env\.example$|(?:^|/)docker-compose[^/]*\.(?:ya?ml|env)$")
+TEST_VALUE_MAX_LEN = 32
+# Long lines are scanned completely, in overlapping windows (regex cost stays bounded on minified
+# files). A match may be cut only if it is longer than the overlap.
+WINDOW = 4000
+OVERLAP = 1000
+
+
+def windows(body: str):
+    """Yields (text, accept_before): matches starting at >= accept_before belong to the next window."""
+    if len(body) <= WINDOW:
+        yield body, len(body) + 1
+        return
+    step = WINDOW - OVERLAP
+    pos = 0
+    while True:
+        last = pos + WINDOW >= len(body)
+        yield body[pos:pos + WINDOW], (WINDOW + 1 if last else step)
+        if last:
+            return
+        pos += step
+
+
 def classify(kind: str, value: str, line: str, path: str) -> str:
     if kind == "email":
         if EXAMPLE_DOMAINS.search(value) or value.lower().startswith(("noreply@", "no-reply@")):
             return "example"
         return "finding"
     if kind in ("password-assignment", "url-credentials") and TEST_VALUE_HINT.search(value):
-        return "testvalue"
+        if FIXTURE_PATHS.search(path) or len(value) <= TEST_VALUE_MAX_LEN:
+            return "testvalue"
+        return "finding"
     if kind == "iban":
         # Only checksum-valid IBANs count; known example IBANs (DE89 3704 0044 0532 0130 00 and the like)
         compact = value.replace(" ", "")
@@ -103,12 +135,16 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(REPO / "results/release/security/secrets-history.md"))
     args = ap.parse_args()
+    errf = tempfile.TemporaryFile()
     proc = subprocess.Popen(
         ["git", "-c", "core.quotepath=off", "log", "--all", "-p", "--no-color", "--no-ext-diff", "-U0",
          "--format=COMMIT %H %ad", "--date=short", "--diff-filter=AM", "--no-renames"],
-        cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    assert proc.stdout
+        cwd=REPO, stdout=subprocess.PIPE, stderr=errf)
+    if proc.stdout is None:
+        print("ERROR: no output pipe from git", file=sys.stderr)
+        return 2
     commit = date = path = ""
+    n_commits = n_lines = n_long = 0
     findings: dict[tuple, set] = defaultdict(set)  # (kind, path, class) -> {commit}
     file_hits: dict[tuple, set] = defaultdict(set)
     counts: dict[str, int] = defaultdict(int)
@@ -117,6 +153,7 @@ def main() -> int:
         line = raw.decode("utf-8", "replace").rstrip("\n")
         if line.startswith("COMMIT "):
             _, commit, date = line.split(" ", 2)
+            n_commits += 1
             continue
         if line.startswith("+++ "):
             path = line[6:] if line.startswith("+++ b/") else line[4:]
@@ -132,24 +169,47 @@ def main() -> int:
             continue
         if SAFE_PATHS.search(path):
             continue
-        body = line[1:]
-        if len(body) > 4000:
-            body = body[:4000]
-        for kind, rx in RULES:
-            for m in rx.finditer(body):
-                val = m.group(1) if m.groups() and m.group(1) else m.group(0)
-                cls = classify(kind, val, body, path)
-                counts[f"{kind}:{cls}"] += 1
-                if cls in ("finding", "testvalue", "example"):
-                    h = hashlib.sha256(val.encode()).hexdigest()[:10]
-                    findings[(kind, path, cls, h)].add(commit[:10])
-    proc.wait()
+        full = line[1:]
+        n_lines += 1
+        if len(full) > WINDOW:
+            n_long += 1
+        for body, accept_before in windows(full):
+            for kind, rx in RULES:
+                for m in rx.finditer(body):
+                    if m.start() >= accept_before:
+                        continue  # found completely in the next window
+                    val = m.group(1) if m.groups() and m.group(1) else m.group(0)
+                    cls = classify(kind, val, body, path)
+                    counts[f"{kind}:{cls}"] += 1
+                    if cls in ("finding", "testvalue", "example"):
+                        h = hashlib.sha256(val.encode()).hexdigest()[:10]
+                        findings[(kind, path, cls, h)].add(commit[:10])
+    rc = proc.wait()
+    errf.seek(0)
+    git_err = errf.read().decode("utf-8", "replace").strip()
+    errf.close()
+    if rc != 0 or n_commits == 0:
+        # An aborted or empty git run must never produce a clean-looking report: no report is written.
+        print(f"ERROR: git log incomplete (exit {rc}, {n_commits} commits read): {git_err[-500:]}", file=sys.stderr)
+        print(f"no report written to {args.out}", file=sys.stderr)
+        return 2
 
     real = sorted(k for k in findings if k[2] == "finding")
     lines = ["# Geheimnis-Suchlauf über die Git-Geschichte", "",
              f"Alle Refs (`git log --all -p`, hinzugefügte Zeilen), {len(set(c for v in findings.values() for c in v))} "
              "Commits mit Treffern. **Keine Werte**, nur Art, Datei, Commit(s) und ein Kurz-Hash des Werts "
              "(SHA-256, 10 Zeichen) zum Wiedererkennen.", "",
+             "## Abdeckung und Grenzen", "",
+             f"- git log vollständig gelesen (Exit 0): {n_commits} Commits, {n_lines} hinzugefügte Zeilen geprüft.",
+             f"- {n_long} Zeilen länger als {WINDOW} Zeichen: vollständig geprüft, in überlappenden Fenstern "
+             f"({WINDOW} Zeichen, Überlappung {OVERLAP}); ein einzelner Treffer, der länger als {OVERLAP} Zeichen ist, "
+             "kann darin gekürzt erfasst sein.",
+             "- Nicht geprüft: Inhalt von Binärdateien (unten nur als Namen gelistet), gelöschte Zeilen, Commit-Nachrichten, "
+             "sowie Pfade unter upstream/, target/, reference/{venv,downloads,pg,bin,data,logs,run}/, node_modules, "
+             "fuzz/corpus, fuzz/artifacts.",
+             f"- Einstufung „testvalue“ (password-assignment, url-credentials) nur, wenn der Wert ein Testwort enthält UND "
+             f"die Datei eine Test-/Fixture-/Doku-Datei ist oder der Wert höchstens {TEST_VALUE_MAX_LEN} Zeichen hat; "
+             "längere Werte außerhalb solcher Dateien bleiben Treffer zur Prüfung.", "",
              "## Zählung je Regel/Einstufung", "", "| Regel:Einstufung | Treffer |", "|---|---:|"]
     lines += [f"| {k} | {v} |" for k, v in sorted(counts.items())]
     lines += ["", "## Verdächtige Dateien (Name)", ""]

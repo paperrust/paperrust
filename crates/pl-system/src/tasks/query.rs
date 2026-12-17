@@ -45,6 +45,16 @@ fn v9_type_to_sources(t: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// `"<alias>"."id" IN (<ids>)` with **one** bind parameter, whatever the number of ids (audit
+/// PR-203): the list travels as one JSON text and is unpacked in SQL. `is_in` binds one parameter
+/// per id and fails beyond PostgreSQL's limit of 65535 parameters. Same matches as `IN` (an id
+/// given twice matches its row once).
+pub fn id_in_list(alias: &str, ids: &[i64]) -> sea_query::SimpleExpr {
+    let list = serde_json::Value::from(ids.to_vec()).to_string();
+    // custom SQL: no sea-query form for unpacking a JSON array; the alias is a fixed identifier
+    Expr::cust_with_values(format!("\"{alias}\".\"id\" IN (SELECT jsonb_array_elements_text($1::jsonb)::bigint)"), [list])
+}
+
 /// `TasksViewSet.get_queryset()` as a condition on alias `t`.
 pub fn base_condition(user: &User, is_v9: bool, q: &QueryParams) -> Condition {
     let mut c = Cond::all();

@@ -341,13 +341,43 @@ pub fn render_page(doc: &dyn pl_ocr::render::RenderDoc, index: usize, s: ScanSet
         .map_err(|e| PdfOpsError::Pdf(format!("rendering page {} failed: {e}", index + 1)))?;
     let img = image::GrayImage::from_raw(r.width, r.height, r.data)
         .ok_or_else(|| PdfOpsError::Pdf("renderer returned an invalid bitmap".into()))?;
-    if s.upscale > 1.0 {
+    if let Some((nw, nh)) = upscaled_dims(img.width(), img.height(), s.upscale) {
         tracing::debug!(target: "paperless.barcodes", "Upscaling image by {} for better barcode detection", s.upscale);
-        let nw = pl_ocr::imageinfo::py_round(f64::from(img.width()) * s.upscale).max(1) as u32;
-        let nh = pl_ocr::imageinfo::py_round(f64::from(img.height()) * s.upscale).max(1) as u32;
         return Ok(image::imageops::resize(&img, nw, nh, image::imageops::FilterType::CatmullRom));
     }
     Ok(img)
+}
+
+/// Target size of the barcode upscale, or `None` when nothing is to be scaled.
+///
+/// PaperRust (audit PR-094): the upscaled raster obeys the same limits as the renderer
+/// ([`pl_ocr::render::MAX_RENDER_PIXELS`], [`pl_ocr::render::MAX_RENDER_SIDE`]). A factor that
+/// would exceed them is reduced to the largest one that still fits (down to "no upscale"), so a
+/// large scan with `barcode_upscale` set cannot allocate `factor²` times the render limit.
+pub fn upscaled_dims(w: u32, h: u32, factor: f64) -> Option<(u32, u32)> {
+    if factor.is_nan() || factor <= 1.0 || w == 0 || h == 0 {
+        return None;
+    }
+    let (wf, hf) = (f64::from(w), f64::from(h));
+    let max_px = pl_ocr::render::MAX_RENDER_PIXELS as f64;
+    let by_area = (max_px / (wf * hf)).sqrt();
+    let by_side = pl_ocr::render::MAX_RENDER_SIDE / wf.max(hf);
+    let limit = by_area.min(by_side);
+    if factor <= limit {
+        // unchanged upstream rounding: `page.resize((round(x*f), round(y*f)))`
+        let nw = pl_ocr::imageinfo::py_round(wf * factor).max(1) as u32;
+        let nh = pl_ocr::imageinfo::py_round(hf * factor).max(1) as u32;
+        return Some((nw, nh));
+    }
+    if limit <= 1.0 {
+        tracing::warn!(target: "paperless.barcodes", "Barcode upscale skipped: the page raster ({w}x{h}) is already at the pixel limit");
+        return None;
+    }
+    tracing::warn!(target: "paperless.barcodes", "Barcode upscale reduced from {factor} to {limit:.3}: the result would exceed the pixel limit");
+    // rounded down so that the product stays within the limit
+    let nw = ((wf * limit).floor() as u32).max(w);
+    let nh = ((hf * limit).floor() as u32).max(h);
+    Some((nw, nh))
 }
 
 /// `scan_pdf`: barcodes of all (or the first `max_pages`) pages. Errors are not
@@ -381,8 +411,13 @@ pub fn scan_pdf(
     Ok(out)
 }
 
+/// Most documents one barcode split may produce (audit AUD-4: a PDF with a separator on every
+/// page otherwise became thousands of documents, each a consume task). Upstream has no cap.
+pub const MAX_SPLIT_DOCUMENTS: usize = 500;
+
 /// `separate_pages`: split at the pages from `pages_to_split_on` (value = keep page).
 /// Outputs `{fname}_document_{i}.pdf` in `out_dir`, file times from `stats_source`.
+/// More than [`MAX_SPLIT_DOCUMENTS`] parts is an error before any file is written.
 pub fn separate_pages(
     pdf_file: &Path,
     pages_to_split_on: &BTreeMap<i64, bool>,
@@ -407,6 +442,7 @@ pub fn separate_pages(
     }
     documents.retain(|d| !d.is_empty());
     tracing::debug!(target: "paperless.barcodes", "Split into {} new documents", documents.len());
+    check_split_count(documents.len())?;
     let mut paths = Vec::new();
     for (doc_idx, pages) in documents.iter().enumerate() {
         let mut c = PageCopier::new();
@@ -421,6 +457,16 @@ pub fn separate_pages(
         paths.push(save_path);
     }
     Ok(paths)
+}
+
+/// The cap of [`separate_pages`].
+fn check_split_count(n: usize) -> Result<()> {
+    if n > MAX_SPLIT_DOCUMENTS {
+        return Err(crate::PdfOpsError::Value(format!(
+            "Barcode separation would create {n} documents, more than the limit of {MAX_SPLIT_DOCUMENTS}; the file was not split"
+        )));
+    }
+    Ok(())
 }
 
 /// `read_barcode_values`: barcodes outside the plugin (new versions, reprocessing).
@@ -443,6 +489,14 @@ pub fn read_barcode_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit AUD-4: the split cap allows exactly MAX_SPLIT_DOCUMENTS parts.
+    #[test]
+    fn split_count_is_capped() {
+        assert!(check_split_count(MAX_SPLIT_DOCUMENTS).is_ok());
+        let e = check_split_count(MAX_SPLIT_DOCUMENTS + 1).unwrap_err();
+        assert!(e.to_string().contains("more than the limit of 500"), "{e}");
+    }
 
     fn bc(page: i64, value: &str) -> Barcode {
         Barcode { page, value: value.into(), format: "QRCode".into() }
@@ -548,5 +602,60 @@ mod tests {
         let mut found = RxingReader.read(&img);
         found.sort();
         assert_eq!(found, vec![("ASN00123".to_string(), "Code128".to_string()), ("PATCHT".to_string(), "QRCode".to_string())]);
+    }
+
+    struct FakeDoc {
+        w: u32,
+        h: u32,
+    }
+
+    impl pl_ocr::render::RenderDoc for FakeDoc {
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_size_pt(&self, _index: usize) -> pl_ocr::Result<(f64, f64)> {
+            Ok((f64::from(self.w), f64::from(self.h)))
+        }
+        fn render(&self, _index: usize, dpi: f64, _gray: bool) -> pl_ocr::Result<pl_ocr::render::Raster> {
+            Ok(pl_ocr::render::Raster {
+                width: self.w,
+                height: self.h,
+                channels: 1,
+                data: vec![255; (self.w * self.h) as usize],
+                dpi,
+            })
+        }
+    }
+
+    /// Audit PR-094: the upscale after rendering obeys the renderer's pixel limits.
+    #[test]
+    fn upscale_respects_the_render_pixel_limit() {
+        use pl_ocr::render::{MAX_RENDER_PIXELS, MAX_RENDER_SIDE};
+        // normal case unchanged: Python rounding of both sides
+        assert_eq!(upscaled_dims(100, 50, 2.0), Some((200, 100)));
+        assert_eq!(upscaled_dims(101, 51, 1.5), Some((152, 76)));
+        assert_eq!(upscaled_dims(100, 50, 1.0), None);
+        assert_eq!(upscaled_dims(100, 50, 0.5), None);
+        assert_eq!(upscaled_dims(100, 50, f64::NAN), None);
+        assert_eq!(upscaled_dims(0, 50, 2.0), None);
+        let within = |d: Option<(u32, u32)>| match d {
+            None => true,
+            Some((w, h)) => {
+                u64::from(w) * u64::from(h) <= MAX_RENDER_PIXELS && f64::from(w) <= MAX_RENDER_SIDE && f64::from(h) <= MAX_RENDER_SIDE
+            }
+        };
+        // a page already at the limit is not enlarged at all
+        assert_eq!(upscaled_dims(20_000, 20_000, 4.0), None);
+        // a large page gets the largest factor that fits instead of the configured one
+        let (w, h) = upscaled_dims(10_000, 10_000, 4.0).unwrap();
+        assert!((10_000..=20_000).contains(&w) && w == h, "{w}x{h}");
+        assert!(u64::from(w) * u64::from(h) > MAX_RENDER_PIXELS / 2, "as large as allowed: {w}x{h}");
+        for (w, h, f) in [(10_000, 10_000, 4.0), (30_000, 9_000, 3.0), (64_000, 100, 8.0), (1, 60_000, 50.0), (5_000, 7_000, f64::INFINITY)] {
+            assert!(within(upscaled_dims(w, h, f)), "{w}x{h} * {f}");
+        }
+        // end to end through `render_page`
+        let s = ScanSettings { dpi: 300, upscale: 2.0, max_pages: 0 };
+        let img = render_page(&FakeDoc { w: 30, h: 20 }, 0, s).unwrap();
+        assert_eq!((img.width(), img.height()), (60, 40));
     }
 }

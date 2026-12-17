@@ -26,6 +26,18 @@ const HMAC_SIZE: usize = 32;
 pub const CONTENT_CHUNK_SIZE: usize = 1000;
 /// upstream default of `PAPERLESS_CLASSIFIER_MATCH_THRESHOLD`
 pub const DEFAULT_MATCH_THRESHOLD: f64 = 0.3;
+/// Upper bound for one dense training target matrix (documents x classes, `f32` cells): 2^28 cells
+/// = 1 GiB. A larger training set is rejected before anything is allocated (PR-002); the model
+/// in memory and on disk stays as it was.
+pub const MAX_TARGET_CELLS: usize = 1 << 28;
+
+/// PR-002: `rows * classes` must fit [`MAX_TARGET_CELLS`]; checked before the allocation.
+fn check_target_cells(rows: usize, classes: usize) -> Result<(), ClassifierError> {
+    match rows.checked_mul(classes) {
+        Some(n) if n <= MAX_TARGET_CELLS => Ok(()),
+        _ => Err(ClassifierError::TrainingSetTooLarge { documents: rows, classes }),
+    }
+}
 
 /// One training document. The caller (worker) builds these exactly like upstream `train()`:
 /// `Document.objects.exclude(tags__is_inbox_tag=True).order_by("pk")` (soft-deleted documents are
@@ -346,7 +358,12 @@ impl DocumentClassifier {
         let hash = training_hash(&docs)?;
         let hash_hex = hex(&hash);
         let latest = docs.iter().map(|d| d.modified_us).max().unwrap_or(i64::MIN);
-        if self.last_doc_change_us.is_some_and(|t| t >= latest) && self.last_auto_type_hash.as_deref() == Some(&hash_hex) {
+        // PR-268: a changed effective language needs a new vocabulary even when no document changed
+        // (prediction preprocesses with the language stored in the model).
+        if self.last_doc_change_us.is_some_and(|t| t >= latest)
+            && self.last_auto_type_hash.as_deref() == Some(&hash_hex)
+            && self.language == language
+        {
             return Ok(false);
         }
 
@@ -363,6 +380,16 @@ impl DocumentClassifier {
         let num_correspondents = count(&|d| d.correspondent);
         let num_document_types = count(&|d| d.document_type);
         let num_storage_paths = count(&|d| d.storage_path);
+        // PR-002: the dense target matrices (documents x classes) are bounded before the expensive
+        // vectorizing starts. Single-label targets have one more class (-1 = none).
+        if num_tags > 1 {
+            check_target_cells(docs.len(), num_tags)?;
+        }
+        for n in [num_correspondents, num_document_types, num_storage_paths] {
+            if n > 1 {
+                check_target_cells(docs.len(), n + 1)?;
+            }
+        }
 
         // Step 2: vectorize (content fetched in chunks, preprocessed while streaming)
         notify("Vectorizing document content...");
@@ -548,14 +575,50 @@ impl DocumentClassifier {
         Ok(c)
     }
 
-    /// upstream `save()`: write `<file>.part`, then rename over the target; partial file removed
-    /// on error.
+    /// upstream `save()`: write a partial file, then rename over the target; the partial file is
+    /// removed on error.
+    ///
+    /// PR-001: every call writes its own partial file (`<file>.<pid>-<n>-<nanos>.part`, created
+    /// exclusively), so concurrent training runs never share one and each cleans up only its own.
+    /// The data is flushed to disk before the atomic rename: a reader sees either the old or the
+    /// new complete model. PR-436: the file is created with mode 0600 on Unix (the model contains
+    /// words from document texts); replacing a model never widens its permissions.
     pub fn save(&self, path: &Path, key: &[u8]) -> Result<(), ClassifierError> {
+        use std::io::Write;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let bytes = self.to_bytes(key)?;
-        let mut tmp: PathBuf = path.to_path_buf();
-        let name = format!("{}.part", path.file_name().and_then(|n| n.to_str()).unwrap_or("model"));
-        tmp.set_file_name(name);
-        let res = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, path));
+        let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("model");
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let mut created: Option<(PathBuf, std::fs::File)> = None;
+        let mut last_err: Option<std::io::Error> = None;
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut tmp: PathBuf = path.to_path_buf();
+            tmp.set_file_name(format!("{base}.{}-{seq}-{nanos}.part", std::process::id()));
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600);
+            }
+            match o.open(&tmp) {
+                Ok(f) => {
+                    created = Some((tmp, f));
+                    break;
+                }
+                // a stale file of an earlier process with the same pid: never touch it, pick another name
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+                Err(e) => return Err(ClassifierError::Io(e)),
+            }
+        }
+        let Some((tmp, mut f)) = created else {
+            return Err(ClassifierError::Io(last_err.unwrap_or_else(|| std::io::Error::other("no free partial file name"))));
+        };
+        let res = f.write_all(&bytes).and_then(|_| f.sync_all()).and_then(|_| {
+            drop(f);
+            std::fs::rename(&tmp, path)
+        });
         if res.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -609,9 +672,109 @@ pub fn load_classifier(path: &Path, key: &[u8], raise_exception: bool) -> Result
     }
 }
 
+/// PR-437: deactivate a stored model, for callers that have established that the training set is
+/// empty (`train` returned [`ClassifierError::NoTrainingData`] after the document query itself
+/// succeeded). Must not be called after a failed query. `Ok(true)` if a file was removed; a
+/// missing file is not an error.
+pub fn remove_model(path: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR-001: writers running at the same time never share a partial file; a reader always gets a
+    /// complete, verifiable model and no partial file is left behind.
+    #[test]
+    fn concurrent_saves_keep_the_model_complete() {
+        let dir = std::env::temp_dir().join(format!("pl-classifier-save-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("model.bin");
+        let mut c = DocumentClassifier::new();
+        c.train(corpus(), Some(Language::English), contents, &TrainOptions { kind: ModelKind::NaiveBayes, ..Default::default() }, None)
+            .unwrap();
+        c.save(&f, b"k").unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    for _ in 0..15 {
+                        // On Windows a rename over a file that is being replaced or read at this very
+                        // moment can be refused; that is an error for this writer, never a torn model.
+                        let _ = c.save(&f, b"k");
+                    }
+                });
+            }
+            s.spawn(|| {
+                for _ in 0..30 {
+                    match DocumentClassifier::load(&f, b"k") {
+                        Ok(m) => assert_eq!(m.last_auto_type_hash, c.last_auto_type_hash),
+                        Err(ClassifierError::Io(_)) => {}
+                        Err(e) => panic!("reader saw a broken model: {e}"),
+                    }
+                }
+            });
+        });
+        assert!(DocumentClassifier::load(&f, b"k").is_ok());
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "partial files left behind: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PR-436: first creation and replacement of a 0600 model both end with a private file.
+    #[cfg(unix)]
+    #[test]
+    fn saved_model_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pl-classifier-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("model.bin");
+        let c = DocumentClassifier::new();
+        c.save(&f, b"k").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        c.save(&f, b"k").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PR-002: an oversized dense target is refused before the allocation, the model is untouched.
+    #[test]
+    fn oversized_target_matrix_is_rejected() {
+        assert!(check_target_cells(100_000, 2_000).is_ok());
+        assert!(matches!(
+            check_target_cells(100_000, 10_000),
+            Err(ClassifierError::TrainingSetTooLarge { documents: 100_000, classes: 10_000 })
+        ));
+        assert!(check_target_cells(usize::MAX, 3).is_err());
+    }
+
+    /// PR-268: same data, other language -> retrain; same language again -> skipped.
+    #[test]
+    fn language_change_retrains() {
+        let opts = TrainOptions { kind: ModelKind::NaiveBayes, ..Default::default() };
+        let mut c = DocumentClassifier::new();
+        assert!(c.train(corpus(), Some(Language::English), contents, &opts, None).unwrap());
+        assert!(!c.train(corpus(), Some(Language::English), contents, &opts, None).unwrap());
+        assert!(c.train(corpus(), Some(Language::German), contents, &opts, None).unwrap());
+        assert_eq!(c.language, Some(Language::German));
+        assert!(!c.train(corpus(), Some(Language::German), contents, &opts, None).unwrap());
+    }
+
+    /// PR-437
+    #[test]
+    fn remove_model_is_idempotent() {
+        let f = std::env::temp_dir().join(format!("pl-classifier-remove-{}.bin", std::process::id()));
+        DocumentClassifier::new().save(&f, b"k").unwrap();
+        assert!(remove_model(&f).unwrap());
+        assert!(!remove_model(&f).unwrap());
+    }
 
     fn doc(pk: i64, c: Option<i64>, t: Option<i64>, tags: &[i64]) -> TrainingDoc {
         TrainingDoc { pk, modified_us: pk * 1000, correspondent: c, document_type: t, storage_path: None, tags: tags.to_vec() }

@@ -22,6 +22,78 @@ const CREATE_SYSTEM_UNIX: u16 = 3;
 pub enum Method {
     Stored,
     Deflated,
+    /// `ZIP_BZIP2` (12), like CPython `zipfile` with `compresslevel=None` (level 9).
+    Bzip2,
+    /// `ZIP_LZMA` (14): raw LZMA1 with the 4-byte ZIP header and end marker, like CPython.
+    Lzma,
+}
+
+impl Method {
+    /// Compression method id of the ZIP format.
+    fn id(self) -> u16 {
+        match self {
+            Method::Stored => 0,
+            Method::Deflated => 8,
+            Method::Bzip2 => 12,
+            Method::Lzma => 14,
+        }
+    }
+
+    /// `ZipInfo.FileHeader` minimum version: `BZIP2_VERSION` 46, `LZMA_VERSION` 63.
+    fn version(self) -> u16 {
+        match self {
+            Method::Stored | Method::Deflated => DEFAULT_VERSION,
+            Method::Bzip2 => 46,
+            Method::Lzma => 63,
+        }
+    }
+}
+
+/// `zipfile.LZMACompressor._init`: `struct.pack('<BBH', 9, 4, len(props))` (LZMA SDK 9.04).
+const LZMA_ZIP_HEADER: [u8; 4] = [9, 4, 5, 0];
+
+/// Writes everything except the bytes `[from, to)` of the stream: removes the 8-byte size from
+/// the 13-byte header of the ".lzma" format, leaving 5 bytes of properties + raw LZMA1 (same
+/// approach as the exporter's ZIP writer in pl-cli).
+struct SkipRange<W: Write> {
+    inner: W,
+    pos: u64,
+    from: u64,
+    to: u64,
+}
+
+impl<W: Write> Write for SkipRange<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let start = self.pos;
+        let end = start + buf.len() as u64;
+        if end <= self.from || start >= self.to {
+            self.inner.write_all(buf)?;
+        } else {
+            let a = self.from.saturating_sub(start).min(buf.len() as u64) as usize;
+            let b = self.to.saturating_sub(start).min(buf.len() as u64) as usize;
+            self.inner.write_all(&buf[..a])?;
+            self.inner.write_all(&buf[b..])?;
+        }
+        self.pos = end;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Copy `input` into `w`, counting CRC and length.
+fn pump(input: &mut File, w: &mut dyn Write, crc: &mut flate2::Crc, buf: &mut [u8]) -> io::Result<u64> {
+    let mut total: u64 = 0;
+    loop {
+        let n = input.read(buf)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        crc.update(&buf[..n]);
+        total += n as u64;
+        w.write_all(&buf[..n])?;
+    }
 }
 
 struct Entry {
@@ -128,9 +200,13 @@ impl ZipWriter {
         let (dos_time, dos_date) = dos_datetime(meta.modified()?, self.tz)?;
         let file_size = meta.len();
         let zip64 = (file_size as f64) * 1.05 > ZIP64_LIMIT as f64;
-        let (name_bytes, flags) = if name.is_ascii() { (name.as_bytes().to_vec(), 0u16) } else { (name.as_bytes().to_vec(), 0x800u16) };
+        let (name_bytes, mut flags) = if name.is_ascii() { (name.as_bytes().to_vec(), 0u16) } else { (name.as_bytes().to_vec(), 0x800u16) };
         let method = self.method;
-        let extract_version = if zip64 { ZIP64_VERSION } else { DEFAULT_VERSION };
+        if method == Method::Lzma {
+            // zipfile: `_MASK_COMPRESS_OPTION_1` (end-of-stream marker present)
+            flags |= 0x02;
+        }
+        let extract_version = if zip64 { method.version().max(ZIP64_VERSION) } else { method.version() };
         let header_offset = self.out.stream_position()?;
 
         // Local file header (sizes patched afterwards; seekable output -> no data descriptor).
@@ -138,7 +214,7 @@ impl ZipWriter {
         put32(&mut h, 0x0403_4b50);
         put16(&mut h, extract_version);
         put16(&mut h, flags);
-        put16(&mut h, if method == Method::Deflated { 8 } else { 0 });
+        put16(&mut h, method.id());
         put16(&mut h, dos_time);
         put16(&mut h, dos_date);
         put32(&mut h, 0); // crc
@@ -163,31 +239,32 @@ impl ZipWriter {
 
         let mut crc = flate2::Crc::new();
         let mut buf = vec![0u8; 64 * 1024];
-        let mut total: u64 = 0;
-        match method {
-            Method::Stored => loop {
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                crc.update(&buf[..n]);
-                total += n as u64;
-                self.out.write_all(&buf[..n])?;
-            },
+        let total: u64 = match method {
+            Method::Stored => pump(&mut input, &mut self.out, &mut crc, &mut buf)?,
             Method::Deflated => {
                 let mut enc = flate2::write::DeflateEncoder::new(&mut self.out, flate2::Compression::new(6));
-                loop {
-                    let n = input.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    crc.update(&buf[..n]);
-                    total += n as u64;
-                    enc.write_all(&buf[..n])?;
-                }
+                let t = pump(&mut input, &mut enc, &mut crc, &mut buf)?;
                 enc.finish()?;
+                t
             }
-        }
+            Method::Bzip2 => {
+                let mut enc = bzip2::write::BzEncoder::new(&mut self.out, bzip2::Compression::new(9));
+                let t = pump(&mut input, &mut enc, &mut crc, &mut buf)?;
+                enc.finish()?;
+                t
+            }
+            Method::Lzma => {
+                self.out.write_all(&LZMA_ZIP_HEADER)?;
+                // Python: `lzma._encode_filter_properties({'id': FILTER_LZMA1})` = preset 6
+                let opts = xz2::stream::LzmaOptions::new_preset(6).map_err(io::Error::other)?;
+                let stream = xz2::stream::Stream::new_lzma_encoder(&opts).map_err(io::Error::other)?;
+                let sink = SkipRange { inner: &mut self.out, pos: 0, from: 5, to: 13 };
+                let mut enc = xz2::write::XzEncoder::new_stream(sink, stream);
+                let t = pump(&mut input, &mut enc, &mut crc, &mut buf)?;
+                enc.finish()?;
+                t
+            }
+        };
         let data_end = self.out.stream_position()?;
         let compress_size = data_end - data_start;
         if !zip64 && (total > ZIP64_LIMIT || compress_size > ZIP64_LIMIT) {
@@ -269,7 +346,7 @@ impl ZipWriter {
             put16(&mut c, create_version | (CREATE_SYSTEM_UNIX << 8));
             put16(&mut c, extract_version);
             put16(&mut c, e.flags);
-            put16(&mut c, if e.method == Method::Deflated { 8 } else { 0 });
+            put16(&mut c, e.method.id());
             put16(&mut c, e.dos_time);
             put16(&mut c, e.dos_date);
             put32(&mut c, e.crc);
@@ -370,6 +447,63 @@ mod tests {
                 let size = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
                 assert_eq!(size, 23);
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Audit PR-126: `compression=bzip2|lzma` entries with the layout CPython's `zipfile`
+    /// writes (method id, version needed, LZMA header and end-marker flag); the data
+    /// decompresses to the source.
+    #[test]
+    fn bzip2_and_lzma_entries_like_cpython() {
+        let dir = std::env::temp_dir().join(format!("plfiles-zip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.txt");
+        let content: Vec<u8> = b"hello bulk download ".iter().copied().cycle().take(50_000).collect();
+        std::fs::write(&src, &content).unwrap();
+        let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+        let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        for (method, id, version, flags) in [(Method::Bzip2, 12u16, 46u16, 0u16), (Method::Lzma, 14, 63, 0x02)] {
+            let out = dir.join(format!("out-{method:?}.zip"));
+            let mut z = ZipWriter::new(File::create(&out).unwrap(), method, chrono_tz::UTC);
+            z.write_file(&src, "a.txt").unwrap();
+            z.finish().unwrap();
+            let b = std::fs::read(&out).unwrap();
+            // local file header
+            assert_eq!(u32_at(&b, 0), 0x0403_4b50);
+            assert_eq!(u16_at(&b, 4), version, "{method:?}");
+            assert_eq!(u16_at(&b, 6), flags, "{method:?}");
+            assert_eq!(u16_at(&b, 8), id, "{method:?}");
+            let mut crc = flate2::Crc::new();
+            crc.update(&content);
+            assert_eq!(u32_at(&b, 14), crc.sum());
+            let csize = u32_at(&b, 18) as usize;
+            assert_eq!(u32_at(&b, 22) as usize, content.len());
+            assert!(csize < content.len() / 10, "{method:?} compressed to {csize}");
+            let data_start = 30 + u16_at(&b, 26) as usize + u16_at(&b, 28) as usize;
+            let data = &b[data_start..data_start + csize];
+            // central directory carries the same method and version
+            let cd = data_start + csize;
+            assert_eq!(u32_at(&b, cd), 0x0201_4b50);
+            assert_eq!(u16_at(&b, cd + 6), version);
+            assert_eq!(u16_at(&b, cd + 10), id);
+            let mut back = Vec::new();
+            match method {
+                Method::Bzip2 => {
+                    bzip2::read::BzDecoder::new(data).read_to_end(&mut back).unwrap();
+                }
+                _ => {
+                    // ZIP: version 9.4, 5 property bytes, raw LZMA1 with end marker
+                    assert_eq!(&data[..4], &LZMA_ZIP_HEADER);
+                    // ".lzma" container for the decoder: properties + unknown size + stream
+                    let mut alone = data[4..9].to_vec();
+                    alone.extend_from_slice(&[0xFF; 8]);
+                    alone.extend_from_slice(&data[9..]);
+                    let stream = xz2::stream::Stream::new_lzma_decoder(u64::MAX).unwrap();
+                    xz2::read::XzDecoder::new_stream(&alone[..], stream).read_to_end(&mut back).unwrap();
+                }
+            }
+            assert!(back == content, "{method:?} roundtrip");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

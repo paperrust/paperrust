@@ -178,8 +178,19 @@ impl Env {
     /// `os.getenv(key)` with PaperRust's name rules ([`candidates`]): for
     /// `PAPERLESS_X` first `PAPERRUST_X`, for `PAPERRUST_X` afterwards the transitional name
     /// `PAPERLESS_RS_X`.
+    ///
+    /// A name set in the process environment wins over every name that comes from the
+    /// configuration file, whichever of the names each side uses (docs/SETTINGS.md §2.1:
+    /// environment > file). Before, `PAPERRUST_X` in the file overrode `PAPERLESS_X` of the
+    /// process environment (Lean proof Core.lean, finding C3).
     pub fn get(&self, key: &str) -> Option<&str> {
-        candidates(key).iter().find_map(|k| self.vars.get(k.as_str())).map(String::as_str)
+        let names = candidates(key);
+        if !self.file_keys.is_empty()
+            && let Some(v) = names.iter().filter(|k| !self.file_keys.contains(k.as_str())).find_map(|k| self.vars.get(k.as_str()))
+        {
+            return Some(v.as_str());
+        }
+        names.iter().find_map(|k| self.vars.get(k.as_str())).map(String::as_str)
     }
 
     /// Only exactly this name, without aliases (diagnostics, tests).
@@ -365,6 +376,24 @@ pub const OWN_SETTINGS: &[OwnSetting] = &[
     ),
     own("PAPERRUST_INTEGRITY_THREADS", false, "Integritätsprüfung: parallele Leser (Standard 0 = automatisch, höchstens 4)"),
     own("PAPERRUST_INTEGRITY_REPORT_KEEP", false, "Integritätsprüfung: aufbewahrte JSON-Berichte (Standard 10, 0 = keine)"),
+    own("PAPERRUST_COOKIE_SECURE", false, "Cookies der Anmelde- und Kontoseiten nur über HTTPS (Standard false)"),
+    own("PAPERRUST_SOCIALACCOUNT_ALLOW_INSECURE_HTTP", false, "SSO-Anbieter ohne HTTPS zulassen (Standard false)"),
+    own("PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT", false, "SMTP-Empfang an Netzadressen ohne TLS zulassen (Standard off)"),
+    own("PAPERRUST_SCAN_MAX_TOTAL_MB", false, "Scanner: Speicher aller laufenden Scanaufträge in MB (Standard 2 × Grenze je Auftrag)"),
+    own("PAPERRUST_PDFTOOL_MAX_PARALLEL", false, "gleichzeitige Läufe des PDF-Werkzeugs (Standard automatisch, höchstens 8)"),
+    own("PAPERRUST_CONSUMER_UNOWNED_PUBLIC_ONLY", false, "Dokumente ohne Besitzer nur mit besitzerlosen Objekten abgleichen (Standard no)"),
+    own("PAPERRUST_OCR_MAX_TIFF_DECODE_MB", false, "Speichergrenze für alle Seiten einer TIFF-Datei in MB (Standard 2048, 0 = keine)"),
+    own("PAPERRUST_UPLOAD_MAX_BYTES", false, "größter Upload (Dokument oder neue Version) in Bytes (Standard 2 GiB, 0 = keine)"),
+    own("PAPERRUST_UPLOAD_PARALLEL", false, "gleichzeitig angenommene Uploads, je für neue Dokumente und neue Versionen (Standard 4)"),
+    own("PAPERRUST_BULK_DOWNLOAD_MAX_BYTES", false, "größte Summe der Dateien eines Sammel-Downloads in Bytes (Standard 8 GiB, 0 = keine)"),
+    own("PAPERRUST_BULK_DOWNLOAD_MAX_PARALLEL", false, "gleichzeitige Sammel-Downloads (Standard 2)"),
+    own("PAPERRUST_MIN_FREE_BYTES", false, "freier Speicher, unter dem Uploads (507) und Verarbeitung pausieren, in Bytes (Standard 1 GiB, 0 = aus)"),
+    own("PAPERRUST_SETTINGS_PASSPHRASE", false, "Passphrase für `manage settings export`/`import` (nur Kommandozeile)"),
+    own("PAPERRUST_OLD_SECRET_KEY", false, "früherer SECRET_KEY für `manage settings rekey` (nur Kommandozeile)"),
+    own("PAPERRUST_MAX_CONNECTIONS", false, "gleichzeitig offene Verbindungen des Servers (Standard 2048, mindestens 16)"),
+    own("PAPERRUST_MAX_CONNECTIONS_PER_IP", false, "gleichzeitig offene Verbindungen je Adresse (Standard 128, 0 = aus; Loopback und vertraute Proxys ausgenommen)"),
+    own("PAPERRUST_MAX_REQUESTS_IN_FLIGHT", false, "gleichzeitig bearbeitete Anfragen, darüber 503 (Standard 512, mindestens 16)"),
+    own("PAPERRUST_BODY_MIN_RATE", false, "Mindestrate für Anfragekörper in Bytes/s nach der ersten Minute (Standard 16384, 0 = aus)"),
 ];
 
 /// Is `name` an own setting ([`OWN_SETTINGS`])?
@@ -416,11 +445,34 @@ pub fn classifier_model_file(get: impl FnOnce(&str) -> Option<String>, data_dir:
 }
 
 /// `std::env::var(key).ok()` with PaperRust's name rules ([`candidates`]); if the name is missing
-/// from the process environment, a value saved in the UI applies ([`set_live_overlay`]).
+/// from the process environment, a value saved in the UI applies ([`set_live_overlay`]), and
+/// after that the configuration file (`paperrust.conf`/`paperless.conf`, [`file_layer`]) –
+/// the same precedence as [`Env::from_process`]: environment > database > file.
 pub fn var(key: &str) -> Option<String> {
-    lookup(|k| std::env::var(k).ok(), key).or_else(|| {
-        let ov = live_overlay()?;
-        lookup(|k| ov.get(k).cloned(), key)
+    var_from(|k| std::env::var(k).ok(), live_overlay().as_deref(), file_layer(), key)
+}
+
+/// [`var`] over explicit layers (pure; tests).
+pub fn var_from(
+    process: impl Fn(&str) -> Option<String>,
+    overlay: Option<&BTreeMap<String, String>>,
+    file: &BTreeMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    lookup(&process, key)
+        .or_else(|| overlay.and_then(|ov| lookup(|k| ov.get(k).cloned(), key)))
+        .or_else(|| lookup(|k| file.get(k).cloned(), key))
+}
+
+/// Values of the configuration file of this process (names that are not set in the process
+/// environment), read once. Before, [`var`] and [`vars_live`] ignored the file, so a key the
+/// settings page showed as "from the configuration file" had no effect on readers that use
+/// them (Lean proof Core.lean, finding C4).
+pub fn file_layer() -> &'static BTreeMap<String, String> {
+    static FILE: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let env = Env::from_process_raw();
+        env.file_keys.iter().filter_map(|k| env.vars.get(k).map(|v| (k.clone(), v.clone()))).collect()
     })
 }
 
@@ -437,12 +489,27 @@ pub fn live_overlay() -> Option<std::sync::Arc<BTreeMap<String, String>>> {
     pl_envlive::get()
 }
 
-/// `std::env::vars()` plus overlay (for readers with their own variable map).
+/// `std::env::vars()` plus overlay plus configuration file (for readers with their own variable
+/// map); precedence like [`var`].
 pub fn vars_live() -> std::collections::HashMap<String, String> {
-    let mut m: std::collections::HashMap<String, String> = std::env::vars().collect();
-    if let Some(ov) = live_overlay() {
-        for (k, v) in ov.iter() {
-            if !candidates(k).iter().any(|n| m.contains_key(n)) {
+    vars_from(std::env::vars().collect(), live_overlay().as_deref(), file_layer())
+}
+
+/// [`vars_live`] over explicit layers (pure; tests).
+pub fn vars_from(
+    process: std::collections::HashMap<String, String>,
+    overlay: Option<&BTreeMap<String, String>>,
+    file: &BTreeMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let mut m = process;
+    for layer in overlay.into_iter().chain(std::iter::once(file)) {
+        for (k, v) in layer {
+            // `PAPERRUST_X` of a lower layer must not shadow `PAPERLESS_X` of a higher one
+            // (readers of the map look for the primary name first).
+            let upstream_set = k
+                .strip_prefix(PREFIX)
+                .is_some_and(|rest| !is_own_setting(k) && m.contains_key(&format!("{UPSTREAM_PREFIX}{rest}")));
+            if !upstream_set && !candidates(k).iter().any(|n| m.contains_key(n)) {
                 m.insert(k.clone(), v.clone());
             }
         }
@@ -1837,6 +1904,48 @@ mod tests {
         assert_eq!(vars_live().get("PAPERLESS_ZZ_OV_GLOBAL").map(String::as_str), Some("g"));
         set_live_overlay(BTreeMap::new());
         assert_eq!(var("PAPERLESS_ZZ_OV_GLOBAL"), None);
+    }
+
+    /// Lean proof Core.lean, finding C3: the process environment wins over the configuration file
+    /// also when the two use different names of the same setting.
+    #[test]
+    fn process_wins_over_file_across_alias_names() {
+        let p = Path::new("/etc/paperrust.conf");
+        let env = Env::from_pairs_with_file(
+            [("PAPERLESS_ZZ_MIX_A", "proc"), ("PAPERLESS_RS_ZZ_MIX_B", "proc")],
+            p,
+            [("PAPERRUST_ZZ_MIX_A", "file"), ("PAPERRUST_ZZ_MIX_B", "file"), ("PAPERRUST_ZZ_MIX_C", "file"), ("PAPERLESS_ZZ_MIX_C", "f2")],
+        );
+        assert_eq!(env.get("PAPERLESS_ZZ_MIX_A"), Some("proc"));
+        assert_eq!(env.get("PAPERRUST_ZZ_MIX_B"), Some("proc"));
+        // only file names: the primary name still comes first
+        assert_eq!(env.get("PAPERLESS_ZZ_MIX_C"), Some("file"));
+        // a database value stays below the process environment and above the file
+        let ov: BTreeMap<String, String> =
+            [("PAPERLESS_ZZ_MIX_A", "db"), ("PAPERLESS_ZZ_MIX_C", "db")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let env = env.with_overlay(&ov);
+        assert_eq!(env.get("PAPERLESS_ZZ_MIX_A"), Some("proc"));
+        assert_eq!(env.get("PAPERLESS_ZZ_MIX_C"), Some("db"));
+    }
+
+    /// Lean proof Core.lean, finding C4: `var`/`vars_live` read the configuration file as the
+    /// lowest layer (environment > database > file).
+    #[test]
+    fn var_reads_the_file_layer_last() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let file = map(&[("PAPERRUST_ZZ_F_A", "file"), ("PAPERLESS_ZZ_F_B", "file"), ("PAPERLESS_ZZ_F_C", "file")]);
+        let overlay = map(&[("PAPERLESS_ZZ_F_B", "db")]);
+        let process = map(&[("PAPERLESS_ZZ_F_C", "proc")]);
+        let get = |key: &str| var_from(|k| process.get(k).cloned(), Some(&overlay), &file, key);
+        assert_eq!(get("PAPERLESS_ZZ_F_A").as_deref(), Some("file"));
+        assert_eq!(get("PAPERLESS_ZZ_F_B").as_deref(), Some("db"));
+        assert_eq!(get("PAPERLESS_ZZ_F_C").as_deref(), Some("proc"));
+        assert_eq!(get("PAPERLESS_ZZ_F_D"), None);
+        let all = vars_from(process.clone().into_iter().collect(), Some(&overlay), &file);
+        assert_eq!(all.get("PAPERRUST_ZZ_F_A").map(String::as_str), Some("file"));
+        assert_eq!(all.get("PAPERLESS_ZZ_F_B").map(String::as_str), Some("db"));
+        assert_eq!(all.get("PAPERLESS_ZZ_F_C").map(String::as_str), Some("proc"));
+        assert_eq!(all.len(), 3);
     }
 
     /// docs/SETTINGS.md §2.1: origin per name (process vs. configuration file), process wins.

@@ -1,4 +1,5 @@
 // Document calls of the workspace (v1, like the classic UI: same permissions, audit log, workflows).
+import { withPrefix } from '../../lib/script-prefix'
 import { api } from '../../api/client'
 import { getCookie } from '../../api/v1'
 
@@ -12,7 +13,7 @@ export function bulkEdit(documents: number[], method: BulkMethod, parameters: Re
 /** POST /api/documents/bulk_download/ → download ZIP */
 export async function bulkDownload(documents: number[], content: 'archive' | 'originals' | 'both' = 'archive') {
   const csrf = getCookie('csrftoken')
-  const res = await fetch('/api/documents/bulk_download/', {
+  const res = await fetch(withPrefix('/api/documents/bulk_download/'), {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json; version=10', ...(csrf ? { 'X-CSRFToken': csrf } : {}) },

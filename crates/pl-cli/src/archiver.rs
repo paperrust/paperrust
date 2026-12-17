@@ -60,7 +60,9 @@ pub async fn command(argv: Vec<String>) -> CliResult {
                 if outcome == pl_consumer::reprocess::ReprocessOutcome::Updated {
                     state.after_update(id).await;
                 }
-                Ok(())
+                // PR-330: "no parser" and a failed parse/save count as failures of the command
+                // (upstream only logs them and exits 0).
+                outcome.into_result()
             }
         },
         |id, r: Result<(), String>| {

@@ -123,7 +123,7 @@ pub fn graph_nodes(applied: &[String]) -> Vec<String> {
 async fn applied_migrations(db: &PgPool) -> std::result::Result<Vec<String>, sqlx::Error> {
     let q = Query::select().column(a("app")).column(a("name")).from(a("django_migrations")).order_by(a("id"), Order::Asc).to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     rows.iter().map(|r| Ok(format!("{}.{}", r.try_get::<String, _>("app")?, r.try_get::<String, _>("name")?))).collect()
 }
 
@@ -200,7 +200,7 @@ async fn queue_stats(db: &PgPool) -> std::result::Result<QueueStats, sqlx::Error
               WHERE datname = current_database() AND query ILIKE 'LISTEN%paperrust_task_queue%') AS listeners \
          FROM paperrust_task_queue"
     );
-    let r = sqlx::query(&sql).fetch_one(db).await?;
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*sql)).fetch_one(db).await?;
     Ok(QueueStats {
         queued: r.try_get("queued")?,
         running: r.try_get("running")?,
@@ -366,7 +366,9 @@ fn nonempty(v: Option<String>) -> Option<String> {
 /// `index_status`, `index_last_modified`, `index_error`.
 fn index_status(index_dir: &Path, tz: &chrono_tz::Tz) -> (Value, Value, Value) {
     let ok = index_dir.join("meta.json").is_file();
+    // Modification time first: the probe below may leave a short-lived lock file behind.
     let newest = if ok { sysinfo::newest_file_mtime_ns(index_dir) } else { Err(std::io::Error::other("index missing")) };
+    let newest = newest.and_then(|ns| probe_index(index_dir).map(|()| ns));
     match newest {
         Ok(ns) => {
             let last = ns.and_then(sysinfo::fromtimestamp_local).map(|n| sysinfo::make_aware(n, *tz)).map(|d| {
@@ -383,6 +385,19 @@ fn index_status(index_dir: &Path, tz: &chrono_tz::Tz) -> (Value, Value, Value) {
             (json!(ERROR), Value::Null, json!("Error opening index, check logs for more detail."))
         }
     }
+}
+
+/// Audit PR-309: "meta.json exists" is not "the index can be read". Open the index the way the
+/// search backend does (`tantivy::Index::open_in_dir`, then a reader, which opens every segment
+/// listed in `meta.json`): an unreadable `meta.json` or a missing/damaged segment file is an
+/// error. Read-only – no writer, nothing in the index is changed or repaired (tantivy takes its
+/// usual short-lived meta lock file while the reader loads, as every search does).
+fn probe_index(index_dir: &Path) -> std::io::Result<()> {
+    let index = tantivy::Index::open_in_dir(index_dir).map_err(std::io::Error::other)?;
+    let reader: tantivy::IndexReader =
+        index.reader_builder().reload_policy(tantivy::ReloadPolicy::Manual).try_into().map_err(std::io::Error::other)?;
+    drop(reader);
+    Ok(())
 }
 
 /// Classifier file: (present, modification time).
@@ -735,6 +750,59 @@ pub async fn get(State(state): State<AppState>, _ctx: RequestContext, auth: Auth
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit PR-309: only an index that really opens is reported as OK; an unreadable
+    /// `meta.json` or a missing segment file is an error, and the probe changes no index file.
+    #[test]
+    fn index_status_needs_an_index_that_opens() {
+        use tantivy::schema::{STORED, Schema, TEXT};
+        let tz = chrono_tz::UTC;
+        let dir = tempfile::tempdir().unwrap();
+        // no index at all
+        assert_eq!(index_status(dir.path(), &tz).0, json!(ERROR));
+        {
+            let mut sb = Schema::builder();
+            let title = sb.add_text_field("title", TEXT | STORED);
+            let index = tantivy::Index::create_in_dir(dir.path(), sb.build()).unwrap();
+            let mut w: tantivy::IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
+            w.add_document(tantivy::doc!(title => "hello")).unwrap();
+            w.commit().unwrap();
+            w.wait_merging_threads().unwrap();
+        }
+        let files = |d: &Path| {
+            let mut v: Vec<(String, u64)> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len()))
+                .filter(|(n, _)| !n.ends_with(".lock"))
+                .collect();
+            v.sort();
+            v
+        };
+        let before = files(dir.path());
+        let (status, last, error) = index_status(dir.path(), &tz);
+        assert_eq!((status, error), (json!(OK), Value::Null));
+        assert!(last.is_string());
+        assert_eq!(files(dir.path()), before, "the status probe must not change the index");
+
+        // a required segment file is gone
+        let meta = std::fs::read(dir.path().join("meta.json")).unwrap();
+        let segment = before.iter().map(|(n, _)| n.clone()).find(|n| n.ends_with(".term") || n.ends_with(".idx")).expect("segment file");
+        let saved = std::fs::read(dir.path().join(&segment)).unwrap();
+        std::fs::remove_file(dir.path().join(&segment)).unwrap();
+        let (status, last, error) = index_status(dir.path(), &tz);
+        assert_eq!(status, json!(ERROR), "missing {segment}");
+        assert_eq!(last, Value::Null);
+        assert!(error.is_string());
+        std::fs::write(dir.path().join(&segment), saved).unwrap();
+        assert_eq!(index_status(dir.path(), &tz).0, json!(OK));
+
+        // meta.json present but unreadable
+        std::fs::write(dir.path().join("meta.json"), b"{ not json").unwrap();
+        assert_eq!(index_status(dir.path(), &tz).0, json!(ERROR));
+        std::fs::write(dir.path().join("meta.json"), meta).unwrap();
+        assert_eq!(index_status(dir.path(), &tz).0, json!(OK));
+    }
 
     /// C3: status checks the model that PaperRust loads, not PAPERLESS_MODEL_FILE.
     #[test]

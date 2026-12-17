@@ -144,14 +144,14 @@ fn row_to_user(r: &sqlx::postgres::PgRow) -> Result<User, sqlx::Error> {
 /// second one from the pool (BEFUNDE B2).
 pub async fn load_user_by_id<'e, E: sqlx::PgExecutor<'e>>(db: E, id: i64) -> Result<Option<User>, sqlx::Error> {
     let sql = format!("{USER_SELECT} WHERE u.id = $1");
-    let row = sqlx::query(&sql).bind(id).fetch_optional(db).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(id).fetch_optional(db).await?;
     row.as_ref().map(row_to_user).transpose()
 }
 
 /// `User.objects.get_by_natural_key(username)` (exact match).
 pub async fn load_user_by_username(db: &PgPool, username: &str) -> Result<Option<User>, sqlx::Error> {
     let sql = format!("{USER_SELECT} WHERE u.username = $1");
-    let row = sqlx::query(&sql).bind(username).fetch_optional(db).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(username).fetch_optional(db).await?;
     row.as_ref().map(row_to_user).transpose()
 }
 
@@ -159,7 +159,7 @@ pub async fn load_user_by_username(db: &PgPool, username: &str) -> Result<Option
 /// stored username `.lower()` equals `username.lower()`; exactly one → that user, else `None`.
 pub async fn load_user_by_username_iexact(db: &PgPool, username: &str) -> Result<Option<User>, sqlx::Error> {
     let sql = format!("{USER_SELECT} WHERE UPPER(u.username::text) = UPPER($1)");
-    let rows = sqlx::query(&sql).bind(username).fetch_all(db).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(username).fetch_all(db).await?;
     let wanted = username.to_lowercase();
     let mut matches = Vec::new();
     for r in &rows {
@@ -174,7 +174,7 @@ pub async fn load_user_by_username_iexact(db: &PgPool, username: &str) -> Result
 /// `Token.objects.select_related("user").get(key=key)` → the token's user.
 pub async fn load_user_by_token(db: &PgPool, key: &str) -> Result<Option<User>, sqlx::Error> {
     let sql = format!("{USER_SELECT}{BY_TOKEN}");
-    let row = sqlx::query(&sql).bind(key).fetch_optional(db).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(key).fetch_optional(db).await?;
     row.as_ref().map(row_to_user).transpose()
 }
 
@@ -186,9 +186,9 @@ const BY_TOKEN: &str = " WHERE u.id = (SELECT t.user_id FROM authtoken_token t W
 /// connection do not pay for it. Reads nothing, writes nothing.
 pub async fn warm_up(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     let sql = format!("{USER_SELECT}{BY_TOKEN}");
-    sqlx::query(&sql).bind("").fetch_optional(&mut *conn).await?;
+    sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind("").fetch_optional(&mut *conn).await?;
     let sql = format!("{USER_SELECT} WHERE u.id = $1");
-    sqlx::query(&sql).bind(-1i64).fetch_optional(&mut *conn).await?;
+    sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(-1i64).fetch_optional(&mut *conn).await?;
     Ok(())
 }
 
@@ -204,6 +204,18 @@ pub async fn update_password(db: &PgPool, user_id: i64, encoded: &str) -> Result
     sqlx::query("UPDATE auth_user SET password = $1 WHERE id = $2").bind(encoded).bind(user_id).execute(db).await?;
     Ok(())
 }
+
+/// [`update_password`] for the hash upgrade after a login (PR-019): the new hash replaces **only** the
+/// hash that was just verified (`verified`). If the password was changed in the meantime (reset,
+/// profile, admin), nothing is written and `false` is returned, so an upgrade computed from the old
+/// password can never undo a concurrent password change.
+pub async fn update_password_if_unchanged(db: &PgPool, user_id: i64, verified: &str, encoded: &str) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(UPGRADE_PASSWORD_SQL).bind(encoded).bind(user_id).bind(verified).execute(db).await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Statement of [`update_password_if_unchanged`] (compare-and-set on the stored hash).
+const UPGRADE_PASSWORD_SQL: &str = "UPDATE auth_user SET password = $1 WHERE id = $2 AND password = $3";
 
 /// `RemoteUserBackend.authenticate`: `User.objects.get_or_create(username=...)`.
 /// A created user has `password=''`, all flags false except `is_active`, `date_joined=now()`.
@@ -226,7 +238,7 @@ pub async fn get_or_create_user(db: &PgPool, username: &str) -> Result<Option<Us
 /// `User.objects.filter(is_staff=True).first()` (ordered by pk).
 pub async fn first_staff_user(db: &PgPool) -> Result<Option<User>, sqlx::Error> {
     let sql = format!("{USER_SELECT} WHERE u.is_staff ORDER BY u.id LIMIT 1");
-    let row = sqlx::query(&sql).fetch_optional(db).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql)).fetch_optional(db).await?;
     row.as_ref().map(row_to_user).transpose()
 }
 
@@ -265,6 +277,12 @@ mod tests {
         u.is_active = false;
         assert!(!u.has_perm("documents.view_document"), "inactive superuser has nothing");
         assert!(u.all_permissions_sorted().is_empty());
+    }
+
+    /// PR-019: the hash upgrade is a compare-and-set on the verified hash, never a plain overwrite.
+    #[test]
+    fn hash_upgrade_is_compare_and_set() {
+        assert!(UPGRADE_PASSWORD_SQL.contains("AND password = $3"), "{UPGRADE_PASSWORD_SQL}");
     }
 
     #[test]

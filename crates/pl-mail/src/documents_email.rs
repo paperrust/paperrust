@@ -29,6 +29,37 @@ use crate::effects::smtp::{self, EmailAttachment, EmailSettings};
 
 const MSG_ERROR: &str = "Error emailing documents, check logs for more detail.";
 
+/// PaperRust (audit 2026-12 A): most recipients of one e-mail. Upstream has no limit.
+pub const MAX_RECIPIENTS: usize = 20;
+/// PaperRust (audit 2026-12 A): largest sum of attachment sizes of one e-mail (25 MiB), checked
+/// from the file metadata before anything is read. Also used by the workflow e-mail action.
+pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+/// PaperRust (audit 2026-12 A): e-mails with documents per user and hour (shared cache, same
+/// throttle as the `login` scope of `/api/token/`).
+pub const EMAIL_RATE: pl_auth_api::throttle::Rate = pl_auth_api::throttle::Rate { num_requests: 10, duration: 3600.0 };
+
+/// Cache key of the per-user e-mail throttle.
+pub fn email_throttle_key(user_id: i64) -> String {
+    format!("throttle_paperrust_email_documents_{user_id}")
+}
+
+/// 400 text when the attachments exceed [`MAX_ATTACHMENT_BYTES`].
+pub fn attachments_too_large_message(limit: u64) -> String {
+    format!("The selected documents are too large to send by e-mail (limit {limit} bytes). Select fewer documents.")
+}
+
+/// Sum of the attachment sizes from the file metadata (nothing is read). A missing file counts
+/// as 0 here; building the message reports it.
+pub async fn attachment_bytes(atts: &[EmailAttachment]) -> u64 {
+    let mut total = 0u64;
+    for a in atts {
+        if let Ok(m) = tokio::fs::metadata(&a.path).await {
+            total = total.saturating_add(m.len());
+        }
+    }
+    total
+}
+
 /// Validated data of `EmailSerializer`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmailRequest {
@@ -82,6 +113,10 @@ pub fn is_valid_email(value: &str) -> bool {
 /// `EmailSerializer.validate_addresses`.
 pub fn validate_addresses(addresses: &str) -> Result<String, Value> {
     let list: Vec<&str> = addresses.split(',').map(|a| a.trim()).collect();
+    // PaperRust (audit 2026-12 A): bounded recipient list; upstream has no limit.
+    if list.len() > MAX_RECIPIENTS {
+        return Err(json!([format!("Too many email addresses (at most {MAX_RECIPIENTS}).")]));
+    }
     for a in &list {
         if !is_valid_email(a) {
             return Err(json!([format!("Invalid email address: {a}")]));
@@ -186,7 +221,7 @@ async fn has_unpermitted(db: &sqlx::PgPool, user: &pl_authz::User, ids: &[i64]) 
         .limit(1)
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    Ok(sqlx::query_with(&sql, values).fetch_optional(db).await?.is_some())
+    Ok(sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await?.is_some())
 }
 
 /// Attachments in `Document.objects.filter(pk__in=...)` order (Meta ordering `-created`).
@@ -218,13 +253,32 @@ pub async fn email_documents(state: &AppState, user: &pl_authz::User, data: &Val
     if has_unpermitted(db, user, &req.documents).await? {
         return Err(ApiError::django_text(StatusCode::FORBIDDEN, "Insufficient permissions"));
     }
+    // PaperRust (audit 2026-12 A): at most EMAIL_RATE e-mails per user (429 beyond).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    pl_auth_api::throttle::allow_cached(&state.cache(), &email_throttle_key(user.id), EMAIL_RATE, now).await?.map_err(ApiError::throttled)?;
     let docs = pl_files::db::load_docs_ordered(db, &req.documents).await?;
     let addresses: Vec<String> = req.addresses.split(',').map(|a| a.trim().to_string()).collect();
     // SMTP live from the web UI (docs/SETTINGS.md WP4b).
     let settings = EmailSettings::from_core(&state.live_config());
+    let att = match attachments(Ctx::new(state), &docs, req.use_archive_version).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!(target: "paperless.api", "An error occurred emailing documents: {e}");
+            return Err(send_failed());
+        }
+    };
+    // PaperRust (audit 2026-12 A): size from the metadata before anything is read.
+    let total = attachment_bytes(&att).await;
+    if total > MAX_ATTACHMENT_BYTES {
+        tracing::warn!(target: "paperless.api", total, limit = MAX_ATTACHMENT_BYTES, "email of documents refused: attachments too large");
+        return Err(ApiError::django_text(StatusCode::BAD_REQUEST, attachments_too_large_message(MAX_ATTACHMENT_BYTES)));
+    }
     let sent = async {
-        let att = attachments(Ctx::new(state), &docs, req.use_archive_version).await?;
-        let mail = smtp::build_message(&settings, &req.subject, &req.message, &addresses, &att)?;
+        // The files are read and encoded off the async threads.
+        let (s, subject, message, to) = (settings.clone(), req.subject.clone(), req.message.clone(), addresses.clone());
+        let mail = tokio::task::spawn_blocking(move || smtp::build_message(&s, &subject, &message, &to, &att))
+            .await
+            .map_err(|e| e.to_string())??;
         smtp::send(&settings, &mail).await.map_err(|e| e.to_string())
     }
     .await;
@@ -368,6 +422,31 @@ mod tests {
     fn form_pk_overrides_documents() {
         let v = form_data_with_pk(b"documents=9&addresses=a%40b.de&subject=s&subject=t", "5");
         assert_eq!(v, json!({"documents": ["5"], "addresses": "a@b.de", "subject": "t"}));
+    }
+
+    /// Audit 2026-12 A: more than MAX_RECIPIENTS addresses are refused before anything is sent.
+    #[test]
+    fn recipients_are_capped() {
+        let ok: Vec<String> = (0..MAX_RECIPIENTS).map(|i| format!("u{i}@example.org")).collect();
+        assert!(validate_addresses(&ok.join(",")).is_ok());
+        let too_many: Vec<String> = (0..=MAX_RECIPIENTS).map(|i| format!("u{i}@example.org")).collect();
+        assert_eq!(validate_addresses(&too_many.join(",")), Err(json!(["Too many email addresses (at most 20)."])));
+        assert_eq!(email_throttle_key(7), "throttle_paperrust_email_documents_7");
+        assert_eq!((EMAIL_RATE.num_requests, EMAIL_RATE.duration), (10, 3600.0));
+    }
+
+    /// Audit 2026-12 A: attachment sizes come from the metadata; over the cap is a 400.
+    #[tokio::test]
+    async fn attachment_size_from_metadata() {
+        let dir = std::env::temp_dir().join(format!("plmail-att-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.pdf");
+        std::fs::write(&p, vec![0u8; 1000]).unwrap();
+        let a = EmailAttachment { path: p.clone(), mime_type: "application/pdf".into(), friendly_name: "a.pdf".into() };
+        let missing = EmailAttachment { path: dir.join("gone.pdf"), ..a.clone() };
+        assert_eq!(attachment_bytes(&[a.clone(), a, missing]).await, 2000);
+        assert!(attachments_too_large_message(MAX_ATTACHMENT_BYTES).contains("26214400"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// B-313: sending without SMTP is not a server error (upstream 500).

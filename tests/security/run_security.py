@@ -4,7 +4,8 @@
     TARGET=django python tests/security/run_security.py
     TARGET=rust   python tests/security/run_security.py [-k pattern] [--no-ratelimit]
 
-Exit: 0 green, 1 failures/errors, 2 target unreachable or no users.
+Exit: 0 green, 1 failures/errors, 2 target unreachable or no users, 3 not accountable (no case
+selected, no case passed, or cases skipped because the target became unreachable during the run).
 """
 
 from __future__ import annotations
@@ -86,10 +87,26 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     stamp = started.strftime("%Y-%m-%d_%H%M%S") + f"-{common.TARGET}"
     counts = {k: sum(1 for r in res.records if r["outcome"] == k) for k in ("pass", "fail", "error", "skip")}
+    # A green exit needs actual coverage: an empty selection (misspelt -k), a run in which nothing
+    # passed, or cases skipped because the target went away after the pre-check are "not accountable"
+    # (exit 3), never green.
+    outage = [r for r in res.records if r["outcome"] == "skip" and "unreachable" in r["info"]]
+    if not res.wasSuccessful():
+        status, rc = "failed", 1
+    elif not res.records:
+        status, rc = "not accountable: no test case selected" + (f" (-k {args.k})" if args.k else ""), 3
+    elif outage:
+        status, rc = f"not accountable: {len(outage)} case(s) skipped because the target became unreachable", 3
+    elif counts["pass"] == 0:
+        status, rc = "not accountable: no case passed (all selected cases were skipped)", 3
+    else:
+        status, rc = "green", 0
     doc = {"target": common.TARGET, "url": common.BASE_URL, "started": started.isoformat(),
-           "users_source": common.USERS.source, "counts": counts, "records": res.records}
+           "users_source": common.USERS.source, "status": status, "exit": rc, "selection": args.k or [],
+           "counts": counts, "records": res.records}
     (out / f"{stamp}.json").write_text(json.dumps(doc, indent=1), encoding="utf-8")
     lines = [f"# Sicherheits-Suite {stamp}", "", f"Ziel: `{common.TARGET}` {common.BASE_URL}", "",
+             f"Status: **{status}**" + (f" (Auswahl -k {args.k})" if args.k else ""), "",
              "| pass | fail | error | skip |", "|---:|---:|---:|---:|",
              f"| {counts['pass']} | {counts['fail']} | {counts['error']} | {counts['skip']} |", ""]
     for r in res.records:
@@ -100,10 +117,12 @@ def main() -> int:
     if skips:
         lines += ["", "## Übersprungen", ""] + [f"- `{r['test']}`: {r['info']}" for r in skips]
     with (out / "history.jsonl").open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"stamp": stamp, **counts}) + "\n")
+        f.write(json.dumps({"stamp": stamp, **counts, "status": status}) + "\n")
     (out / f"{stamp}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"report: {out / (stamp + '.md')}")
-    return 0 if res.wasSuccessful() else 1
+    if rc == 3:
+        print(f"ERROR: {status}", file=sys.stderr)
+    return rc
 
 
 if __name__ == "__main__":

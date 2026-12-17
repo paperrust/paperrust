@@ -210,7 +210,7 @@ zusammen neu starten (ein alter Worker erhöht `fence_token` nicht).
 ### B3. Ablauf
 
 1. **Einreihen**: `record_pending` (wie `before_task_publish`) → `INSERT … ON CONFLICT (task_id) DO NOTHING`
-   → NOTIFY. `eta` = `opts.eta` oder `now + countdown`; `expires` absolut.
+   → NOTIFY. `eta` = `opts.eta` oder `now + countdown`; `expires` absolut. Übergroße `countdown`-/`expires`-/Retry-Werte laufen nicht über: der Zeitpunkt wird auf das größte darstellbare Datum begrenzt (Lean-Befund Q-F3). `Backoff::new` hebt `initial` auf mindestens 10 ms und `max` auf mindestens `initial` (Q-F4).
 2. **Beanspruchen**: `WITH next AS (SELECT id … WHERE state='queued' AND eta<=now AND queue=ANY AND task_name=ANY ORDER BY priority, eta, id LIMIT n FOR UPDATE SKIP LOCKED) UPDATE … SET state='running', locked_by, locked_until=now+visibility, attempts=attempts+1,
    fence_token=fence_token+1`. Der lokale Lease-Beginn (`Job::claimed_at`) wird zusammen mit diesem
    `now` genommen, vor dem Senden.
@@ -250,13 +250,25 @@ zusammen neu starten (ein alter Worker erhöht `fence_token` nicht).
    Heartbeat), unabhängig von Heartbeat-Versuchen (TLA+-Befund F1: vorher nur nach einem Versuch
    geprüft, bei sofort fehlschlagenden Heartbeats erst bei 100 %), oder wenn der Heartbeat „verloren“
    meldet. Garantie: höchstens
-   ein Worker führt einen Job gleichzeitig aus, solange die Uhren der Worker-Rechner nicht mehr als
-   20 % der Lease auseinanderliegen; „genau einmal“ gilt für Zustand und PaperlessTask, Handler
+   ein Worker führt einen Job gleichzeitig aus; „genau einmal“ gilt für Zustand und PaperlessTask, Handler
    müssen bei Neuzustellung nach Absturz idempotent sein (wie mit Celery-acks_late).
+   **Zeitquelle (Audit PR-115, 2026-11-29):** Das Lease-Ende (`locked_until`) schreiben Beanspruchen,
+   `mark_started` und Heartbeat aus der **Datenbankuhr** (`clock_timestamp()`), und der Aufräumer
+   vergleicht mit derselben Uhr. Der Worker misst seinen Anteil (80 %) mit einer monotonen Uhr ab dem
+   Absenden der Anweisung; das Lease-Ende in der Datenbank liegt damit nie vor dem, was der Worker
+   annimmt. Ein Versatz zwischen den Wanduhren der Worker-Rechner spielt keine Rolle mehr (vorher:
+   gebundenes `Utc::now()` des aufrufenden Rechners, Exklusivität nur bei Versatz < 20 % der Lease).
+   Die 20 % Reserve decken jetzt nur noch unterschiedlich schnell laufende Uhren und Pausen ab.
+   `eta` bleibt auf der Uhr des Aufrufers. Die TLA+-Modelle (`verification/task-queue/`) beschreiben
+   noch den alten Stand und müssen neu geprüft werden.
 9. **Herunterfahren** (`watch`-Signal): keine neuen Jobs; laufende bekommen
    `PAPERRUST_QUEUE_SHUTDOWN_GRACE`; danach Abbruch + `release` (sofort wieder verfügbar,
    `attempts-1`).
 10. **Aufräumen**: erledigte Zeilen nach `PAPERRUST_QUEUE_RESULT_EXPIRES` löschen (PaperlessTask bleibt).
+    Zeilen einer Gruppe/eines Chords bleiben, solange die Gruppe nicht fertig ist (Audit PR-114): der
+    Chord-Abschluss liest die Ergebnisse **aller** Mitglieder aus diesen Zeilen; vorher bekam der Body
+    weniger Ergebnisse, wenn ein Mitglied länger als die Aufbewahrung brauchte. Tests:
+    `pg::tests::purge_spares_members_of_unfinished_groups`, DB (`#[ignore]`): `purge_keeps_results_of_open_chords`.
 11. **DB-Fehler der Schleifen** (W18, E2E-Befund 2026-11-08: fehlende `paperrust_task_queue` nach
     `DROP/CREATE DATABASE` unter laufendem Server → ~1000 Logzeilen/s): Schlägt Reap/Purge/Claim fehl,
     wartet der Worker per exponentiellem Backoff (`backoff::Backoff`, 0,5 s → 1 → 2 … → 30 s, Reset beim
@@ -279,7 +291,7 @@ zusammen neu starten (ein alter Worker erhöht `fence_token` nicht).
 | `PAPERLESS_WORKER_TIMEOUT` | 1800 | Zeitlimit (s) |
 | `PAPERLESS_TIME_ZONE` | UTC | Beat-Zeitzone |
 | `PAPERRUST_QUEUE_NAMES` | `celery` | Liste |
-| `PAPERRUST_QUEUE_VISIBILITY_TIMEOUT` | 60 | Lease (s) |
+| `PAPERRUST_QUEUE_VISIBILITY_TIMEOUT` | 60 | Lease (s); mindestens 1 (kleinere Werte brechen den Start ab: darunter stimmen Selbstabbruch bei 80 % und Heartbeat-Abstand nicht mehr, Lean-Befund Q-F2) |
 | `PAPERRUST_QUEUE_MAX_DELIVERIES` | 3 | **in allen Prozessen gleich setzen** |
 | `PAPERRUST_QUEUE_POLL_INTERVAL` | 1 | s (zusätzlich LISTEN) |
 | `PAPERRUST_QUEUE_SHUTDOWN_GRACE` | 30 | s |
@@ -350,6 +362,10 @@ zusammen neu starten (ein alter Worker erhöht `fence_token` nicht).
    sind erlaubt (Zeilensperre), Celery verlangt genau einen Beat-Prozess. Sommerzeit: Wanduhr-
    Semantik wie Celery (Lücke → Offset vor Umstellung, mehrdeutig → erste Zeit); exotische Fälle
    (Lauf genau in der wiederholten Stunde mit `fold=1`) nicht gegen Celery geprüft.
+   Der nächste Lauf liegt immer **nach** `last_run_at` (Lean-Befund Q-F1, 2026-12-11): steht
+   `last_run_at` im zweiten Durchgang der wiederholten Stunde, zählt der zweite Zeitpunkt der
+   nächsten passenden Wanduhr-Minute (vorher: der erste, schon vergangene – der Eintrag war dann
+   nach jedem Lauf sofort wieder fällig).
    `celery.backend_cleanup` (nur ohne Auto-Expire-Backend) entfällt.
 10. **Ereignisse**: In-Prozess-Bus verwirft bei vollem Puffer (1024) die ältesten Meldungen für
     langsame Empfänger (upstream Channels/Redis verhält sich bei Überlauf anders); NOTIFY-Nutzlast > 8000 Byte wird verworfen.
@@ -398,6 +414,51 @@ zusammen neu starten (ein alter Worker erhöht `fence_token` nicht).
     hat, wird nicht ausgeführt und nichts geschrieben; der Aufräumer stellt ihn neu zu (höchstens
     einmal gleichzeitig, mindestens einmal insgesamt). Celery kennt keine Lease.
 
+18. **Obergrenze für Zeitangaben** (2026-11-27): `PAPERRUST_QUEUE_VISIBILITY_TIMEOUT`,
+    `…_POLL_INTERVAL`, `…_SHUTDOWN_GRACE`, `…_RESULT_EXPIRES` und `PAPERLESS_WORKER_TIMEOUT` dürfen
+    höchstens 31 536 000 s (1 Jahr, `config::MAX_DURATION_SECS`) sein; größere Werte brechen den Start
+    mit „<KEY> must be at most 31536000 seconds (1 year)“ ab (vorher: Panik in
+    `Duration::from_secs_f64` bzw. Überlauf von `Instant`). Im Worker werden Sekunden über
+    `secs_or` begrenzt (riesiges `time_limit` einer Aufgabe → 1 Jahr statt sofortigem Abbruch) und
+    `Instant`-Rechnungen mit `checked_add` (Überlauf → Fence sofort, sichere Seite); „sofort
+    aufräumen“ ist ein Merker statt `now − reap_every`. upstream (`get_int_from_env`) hat keine Grenze.
+    Tests: `config::tests::duration_settings_are_bounded`, `worker::tests::huge_durations_are_capped_and_never_panic`.
+19. **Beat zeichnet einen Lauf nur mit erfolgreichem Einreihen auf** (2026-11-27,
+    `BeatStore::run_due`): Celery (`Scheduler.reserve` vor `apply_async`, `apply_entry` loggt Sendefehler
+    nur) verliert den Lauf bei Sendefehler oder Absturz dazwischen; bis 2026-11-27 tat PaperRust das
+    ebenso (`reserve` committete `last_run_at`/`total_run_count` vor dem Einreihen). Jetzt: Fälligkeit
+    prüfen (Zeilensperre `FOR UPDATE`), einreihen und `last_run_at`/`total_run_count` schreiben in
+    **einer** Transaktion (`TaskQueue::enqueue_in_conn`, von `PgQueue` umgesetzt). Scheitert das
+    Einreihen, wird zurückgerollt: nichts aufgezeichnet, der nächste Durchlauf (Backoff von `Beat::run`,
+    der Fehler zählt als Zustandsfehler) versucht es erneut. Kann eine Warteschlange nicht in der
+    Transaktion einreihen, wird unter gehaltener Sperre separat eingereiht (Absturz zwischen beiden
+    Commits → Lauf doppelt, nie verloren). `MemoryBeatStore` merkt den Lauf ebenfalls erst nach
+    erfolgreichem Einreihen. `reserve` bleibt für Tests/Kompatibilität. Tests:
+    `beat::tests::failed_enqueue_is_retried_not_lost`, DB (`#[ignore]`): `beat_records_run_only_with_enqueue`.
+
+20. **Einreihen, außer dieselbe Aufgabe wartet schon** (Audit PR-205, 2026-11-29):
+    `TaskQueue::enqueue_unless_waiting(task, kwargs, opts) -> Option<task_id>` (neu, zusätzlich).
+    `PgQueue`: eine Transaktion mit Advisory-Sperre je `(queue, task, args, kwargs)`, dann Prüfung auf
+    eine wartende gleiche Aufgabe (`queued`, `attempts = 0`, fällig, ohne Ablauf/Widerruf), dann
+    Einreihen – über Prozesse hinweg atomar. `None` = es wartet schon eine. Andere Backends
+    (Standardimplementierung) reihen immer ein. Celery kennt das nicht. Tests:
+    `pg::tests::waiting_twin_only_matches_not_started_tasks`, DB (`#[ignore]`): `enqueue_unless_waiting_is_atomic`.
+21. **Abbruchmarke für ausgelagerte Arbeit** (Audit PR-419, 2026-11-29): Bricht der Worker einen
+    Handler ab (Zeitlimit, Widerruf, verlorene Lease, Herunterfahren), läuft Arbeit in
+    `spawn_blocking` weiter (wie bei Celery ein Thread). Neu: `worker::current_cancellation()` liefert
+    im Handler eine Marke (`Cancellation::is_cancelled()`), die der Worker setzt, **bevor** er den
+    Endzustand schreibt oder die Aufgabe freigibt. Ausgelagerte Arbeit nimmt die Marke mit und prüft
+    sie unmittelbar vor dem Veröffentlichen (z. B. vor dem Ersetzen der Modelldatei). Die Prüfung im
+    Klassifikator-Training liegt in pl-server (noch offen). Test: `worker::tests::cancellation_reaches_detached_work`.
+22. **Statusmeldungen aus jedem Prozess** (Audit PR-426, 2026-11-29): `EventBus` hat zwei Sichten –
+    `subscribe()` (alles, für WebSockets) und `subscribe_local()` (nur im eigenen Prozess entstandene
+    Meldungen). `relay_notifications` speist empfangene Meldungen mit `send_relayed` ein (nicht in die
+    lokale Sicht). `events::forward_local_events(pool, bus, shutdown)` leitet die lokale Sicht per
+    `pg_notify` weiter und kennzeichnet die Nachricht mit der Prozesskennung (`_origin`); das eigene
+    Relay verwirft sie. So kann auch ein kombinierter Web+Worker-Prozess weiterleiten, ohne Schleife
+    und ohne Doppelzustellung. Der Aufruf in pl-server (`serve --worker`) ist noch offen. Test:
+    `events::tests::relayed_messages_are_not_forwarded_again`.
+
 ## Ergänzung 2026-11-18: Wartungsaufgaben (A1)
 
 `maintenance::cleanup_expired_share_link_bundles(pool, SHARE_LINK_BUNDLE_DIR)` =
@@ -408,6 +469,26 @@ Fehler → Warnung `Failed to delete expired share link bundle <id>: …`), am E
 `Deleted <n> expired share link bundle(s)`. Registriert in pl-server `register_document_handlers`;
 damit läuft auch der Beat-Eintrag (`SHARE_LINK_BUNDLE_CLEANUP_CRON`). DB-Test `#[ignore]` (braucht eine
 beschreibbare paperless-DB, `PAPERRUST_TEST_DATABASE_URL`).
+
+*Known difference (2026-11-27):* upstream ignoriert Löschfehler der ZIP-Datei und löscht die Zeile trotzdem;
+so konnte ein abgelaufenes ZIP mit Dokumentinhalten ohne Verweis liegen bleiben. PaperRust löscht die Zeile
+nur, wenn die Datei weg ist (gelöscht, nicht vorhanden oder außerhalb des Bündelordners); sonst Warnung
+`Failed to delete the file of expired share link bundle <id>, keeping it for the next run: …` und das Bündel
+bleibt für den nächsten Lauf. Schlusszeile `Deleted <n> of <m> expired share link bundle(s)`, Rückgabe = wirklich
+gelöschte Bündel. Test: `maintenance::tests::remove_file_reports_failure`.
+
+*Known difference (Audit PR-411, 2026-11-29):* „Datei weg“ gilt nur, wenn das feststeht. Lässt sich der
+Bündelordner nicht auflösen (Netzlaufwerk weg, Volume nicht eingebunden, keine Rechte – auch ein
+fehlender Ordner) oder die Existenz der Datei nicht feststellen, bleibt das Bündel mit derselben Warnung
+für den nächsten Lauf (vorher: als gelöscht gewertet, Zeile weg, ZIP blieb nach Rückkehr des Speichers
+ohne Verweis liegen). Bündel ohne `file_path` brauchen den Ordner nicht. Test:
+`maintenance::tests::unreachable_bundle_dir_keeps_the_bundle_for_the_next_run`.
+
+*Known difference (Audit PR-412, 2026-11-29):* je Bündel eine Transaktion, die zuerst die Bündelzeile sperrt
+(`FOR UPDATE`) und `file_path`/Ablauf unter der Sperre liest, dann die Datei entfernt, dann die Zeilen löscht.
+Das Schreiben des Erstellungsauftrags (`build_share_link_bundle`, `UPDATE` derselben Zeile) ist damit mit
+der Bereinigung geordnet. Damit kein neu installiertes ZIP ohne Zeile zurückbleibt, muss der
+Erstellungsauftrag bei „0 Zeilen geändert“ sein ZIP wieder entfernen (pl-fields-views, noch offen).
 
 ## Last-Befunde B2/B7 (2026-11-18)
 

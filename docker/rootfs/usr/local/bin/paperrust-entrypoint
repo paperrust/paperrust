@@ -129,6 +129,16 @@ if [[ -z "$dbhost" && -z "$conf_file" ]]; then
 	exit 1
 fi
 
+# Fail closed on template placeholders: a stack that was started without setting its own secrets
+# (docker/nas/*, docker-compose.env, store templates) must not come up with publicly known values.
+for n in SECRET_KEY ADMIN_PASSWORD DBPASS; do
+	if pr_is_placeholder "$(pr_env "$n")"; then
+		pr_log "FEHLER: PAPERRUST_$n enthält noch den Platzhalter aus der Vorlage."
+		pr_log "Einen eigenen, geheimen Wert setzen (z. B. \`openssl rand -base64 48\`) und neu starten."
+		exit 1
+	fi
+done
+
 if is_true "${PAPERLESS_TIKA_ENABLED:-no}"; then
 	pr_log "Hinweis: Tika/Gotenberg werden nicht gebraucht – Office/Mail-Text liest PaperRust selbst"
 	pr_log "         (ohne PDF-Abbild; PAPERLESS_TIKA_* wird ignoriert)."
@@ -170,9 +180,24 @@ if is_true "${PAPERRUST_INIT:-yes}"; then
 		dbport="$(pr_env DBPORT)"
 		dbport="${dbport:-5432}"
 		limit="${PAPERRUST_INIT_DB_TIMEOUT:-300}"
+		# Host and port are data: check their form here and hand them to the probe shell as
+		# arguments, never as part of its program text.
+		if ! pr_valid_host "$dbhost"; then
+			pr_log "FEHLER: PAPERRUST_DBHOST hat keine gültige Form (erlaubt: Hostname, IPv4- oder IPv6-Adresse)."
+			exit 1
+		fi
+		if ! pr_valid_port "$dbport"; then
+			pr_log "FEHLER: PAPERRUST_DBPORT ist keine Portnummer (1-65535)."
+			exit 1
+		fi
+		if [[ ! "$limit" =~ ^[0-9]{1,6}$ ]]; then
+			pr_log "FEHLER: PAPERRUST_INIT_DB_TIMEOUT ist keine Zahl (Sekunden)."
+			exit 1
+		fi
 		pr_log "warte auf PostgreSQL $dbhost:$dbport (höchstens ${limit}s)"
 		start=$SECONDS
-		until timeout 3 bash -c ">/dev/tcp/$dbhost/$dbport" 2>/dev/null; do
+		# shellcheck disable=SC2016
+		until timeout 3 bash -c '>"/dev/tcp/$1/$2"' paperrust-db-probe "$dbhost" "$dbport" 2>/dev/null; do
 			if ((SECONDS - start >= limit)); then
 				pr_log "FEHLER: PostgreSQL unter $dbhost:$dbport nach ${limit}s nicht erreichbar"
 				exit 1
@@ -191,8 +216,15 @@ if is_true "${PAPERRUST_INIT:-yes}"; then
 	/usr/local/bin/paperrust manage check || pr_log "WARNUNG: Systemprüfung meldet Fehler (siehe oben)"
 
 	# upstream: init-superuser
+	# An empty PAPERRUST_ADMIN_PASSWORD (template value left blank) must never create an account:
+	# without a password no administrator is created at all.
 	if [[ -n "$(pr_env ADMIN_USER)" ]]; then
-		/usr/local/bin/paperrust manage manage_superuser
+		if [[ -n "$(pr_env ADMIN_PASSWORD)" ]]; then
+			/usr/local/bin/paperrust manage manage_superuser
+		else
+			pr_log "Hinweis: PAPERRUST_ADMIN_PASSWORD ist leer – es wird kein Administrator angelegt."
+			pr_log "         Passwort setzen und neu starten, oder: paperrust manage createsuperuser"
+		fi
 	fi
 
 	# upstream: init-search-index (Neuaufbau nur, wenn der Index fehlt; bestehende paperless-ngx-Indizes

@@ -6,8 +6,8 @@
 //! rest_framework/authtoken/serializers.py (AuthTokenSerializer.validate),
 //! allauth 65.20.1 mfa/totp/internal/auth.py (TOTP.validate_code, _mark_code_used).
 
-use crate::http::{FieldInput, FieldOpts, HResult, get_value, parse_data, remote_addr, server_error};
-use crate::{db, django_cache, throttle, totp};
+use crate::http::{FieldInput, FieldOpts, HResult, get_value, parse_data, server_error};
+use crate::{db, django_cache, mfa_budget, throttle, totp};
 use axum::body::Bytes;
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
@@ -42,29 +42,52 @@ pub async fn check_login_throttle(state: &AppState, parts: &Parts, user_id: Opti
     let Some(rate) = throttle::login_rate(&cfg) else {
         return Err(ApiError::internal("invalid PAPERRUST_TOKEN_THROTTLE_RATE"));
     };
+    // Audit 2026-12 finding A: anonymous clients are identified by the trusted-proxy aware
+    // client IP (always a parsed address or the TCP peer), not by the raw X-Forwarded-For string.
     let ident = match user_id {
         Some(id) => id.to_string(),
-        None => {
-            let xff = parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-            throttle::get_ident(xff, remote_addr(parts).as_deref())
-        }
+        None => client_ident(state, parts),
     };
     let key = format!("throttle_login_{ident}");
     let outcome = throttle::allow_cached(&state.cache(), &key, rate, now_f64()).await?;
     outcome.map_err(ApiError::throttled)
 }
 
-/// Cache key of the throttle per username (lowercased, hex, at most 64 characters of name).
-pub fn username_throttle_key(username: &str) -> String {
-    let lower = username.trim().to_lowercase();
-    let hex: String = lower.chars().take(64).collect::<String>().bytes().map(|b| format!("{b:02x}")).collect();
-    format!("throttle_login_user_{hex}")
+/// Trusted-proxy aware client address of the request (`"None"` without a peer).
+pub fn client_ident(state: &AppState, parts: &Parts) -> String {
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    throttle::client_ident(&parts.headers, peer, &state.config().trusted_proxies)
 }
 
+/// Normalized username for throttle keys: trimmed, lowercased, hex, at most 64 characters.
+fn username_hex(username: &str) -> String {
+    let lower = username.trim().to_lowercase();
+    lower.chars().take(64).collect::<String>().bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Cache key of the throttle per username (lowercased, hex, at most 64 characters of name).
+pub fn username_throttle_key(username: &str) -> String {
+    format!("throttle_login_user_{}", username_hex(username))
+}
+
+/// Cache key of the failures of one client address for one username (DoS audit 2026-12).
+pub fn username_pair_key(client: &str, username: &str) -> String {
+    let client: String = client.chars().take(64).collect::<String>().bytes().map(|b| format!("{b:02x}")).collect();
+    format!("throttle_login_pair_{client}_{}", username_hex(username))
+}
+
+/// While the per-username limit is reached: failures one client address may have for that name
+/// (its own, within the rate's window) and still get its password checked (DoS audit 2026-12).
+pub const LOCKED_PAIR_MAX: usize = 2;
+
 /// PaperRust (security review 2026-11-19 F3): in addition to the upstream throttle per client address,
-/// a throttle per **username** with the same rate. The address comes from `X-Forwarded-For` and
-/// is freely choosable; without this second limit, password and then the TOTP code could be
-/// guessed without limit. Counts every attempt (like DRF), i.e. password + code together too.
+/// a throttle per **username** with the same rate. An attacker with many source addresses would
+/// otherwise get a fresh per-address budget each time; without this second limit, password and
+/// then the TOTP code could be guessed without limit. Counts every attempt (like DRF), i.e. password + code together too.
+///
+/// DoS audit 2026-12: `/api/token/` no longer uses this (it lets anybody lock a known name out);
+/// it uses the failure-only [`username_limit_reached`] / [`record_login_failure`]. Kept for
+/// callers in other crates until they switch.
 pub async fn check_username_throttle(state: &AppState, username: &str) -> Result<(), ApiError> {
     let cfg = state.live_config();
     let Some(rate) = throttle::login_rate(&cfg) else {
@@ -72,6 +95,47 @@ pub async fn check_username_throttle(state: &AppState, username: &str) -> Result
     };
     let outcome = throttle::allow_cached(&state.cache(), &username_throttle_key(username), rate, now_f64()).await?;
     outcome.map_err(ApiError::throttled)
+}
+
+/// Is the failure limit of `username` reached? `Some(wait)` = reached (nothing is written).
+pub async fn username_limit_reached(state: &AppState, username: &str) -> Result<Option<Option<f64>>, ApiError> {
+    let rate = login_rate_or_error(state)?;
+    throttle::peek_cached(&state.cache(), &username_throttle_key(username), rate, now_f64()).await
+}
+
+/// Has this client address used up its own failures for a locked `username`?
+pub async fn pair_limit_reached(state: &AppState, client: &str, username: &str) -> Result<bool, ApiError> {
+    let rate = login_rate_or_error(state)?;
+    let pair = throttle::Rate { num_requests: LOCKED_PAIR_MAX, duration: rate.duration };
+    Ok(throttle::peek_cached(&state.cache(), &username_pair_key(client, username), pair, now_f64()).await?.is_some())
+}
+
+/// Count a failed password for `username` (per name, and per address + name).
+pub async fn record_login_failure(state: &AppState, client: &str, username: &str) -> Result<(), ApiError> {
+    let rate = login_rate_or_error(state)?;
+    let now = now_f64();
+    throttle::record_cached(&state.cache(), &username_throttle_key(username), rate, now).await?;
+    let pair = throttle::Rate { num_requests: LOCKED_PAIR_MAX, duration: rate.duration };
+    throttle::record_cached(&state.cache(), &username_pair_key(client, username), pair, now).await
+}
+
+/// A correct password on a locked name: clear its failure history (per-address histories stay).
+pub async fn clear_username_failures(state: &AppState, username: &str) -> Result<(), ApiError> {
+    state.cache().delete(&username_throttle_key(username)).await.map(|_| ())
+}
+
+fn login_rate_or_error(state: &AppState) -> Result<throttle::Rate, ApiError> {
+    throttle::login_rate(&state.live_config()).ok_or_else(|| ApiError::internal("invalid PAPERRUST_TOKEN_THROTTLE_RATE"))
+}
+
+/// What to do before the password check while the per-username limit may be reached
+/// (DoS audit 2026-12). `locked`: `Some(wait)` when the name's limit is reached; `pair_used_up`:
+/// this address has no own failures left for the name.
+pub fn username_gate(locked: Option<Option<f64>>, pair_used_up: bool) -> Result<(), Option<f64>> {
+    match locked {
+        Some(wait) if pair_used_up => Err(wait),
+        _ => Ok(()),
+    }
 }
 
 pub async fn obtain_token(State(state): State<AppState>, req: Request) -> Response {
@@ -109,7 +173,14 @@ async fn obtain_token_inner(state: AppState, req: Request) -> HResult<Response> 
     let (Some(username), Some(password)) = (username, password) else {
         return Err(ApiError::non_field_error("Must include \"username\" and \"password\".").into());
     };
-    check_username_throttle(&state, &username).await?;
+    // PaperRust (security review 2026-11-19 F3, DoS audit 2026-12): per-username limit that
+    // counts failed passwords only. While it is reached, an address without own failures for the
+    // name (fewer than LOCKED_PAIR_MAX) still gets its password checked, so nobody can lock the
+    // owner out by repeating the name; the per-address throttle above stays a hard limit.
+    let client = client_ident(&state, &parts);
+    let locked = username_limit_reached(&state, &username).await?;
+    let pair_used_up = locked.is_some() && pair_limit_reached(&state, &client, &username).await?;
+    username_gate(locked, pair_used_up).map_err(ApiError::throttled)?;
 
     let authz = parts.extensions.get::<Authz>().cloned().ok_or_else(|| server_error("pl_authz::Authz missing in request extensions"))?;
     // S7: client IP (ipware over headers + TCP peer) in the failed-login log
@@ -118,8 +189,16 @@ async fn obtain_token_inner(state: AppState, req: Request) -> HResult<Response> 
         ..Default::default()
     };
     let Some(user) = authz.authenticate_credentials_from(&username, &password, &parts.headers, &meta).await? else {
+        record_login_failure(&state, &client, &username).await?;
+        if let Some(wait) = locked {
+            // locked name, wrong password: answered as the blocked name was before
+            return Err(ApiError::throttled(wait).into());
+        }
         return Err(ApiError::non_field_error("Unable to log in with provided credentials.").into());
     };
+    if locked.is_some() {
+        clear_username_failures(&state, &username).await?;
+    }
 
     let db = state.db();
     if pl_authz::user::is_mfa_enabled(db, user.id).await? {
@@ -132,11 +211,17 @@ async fn obtain_token_inner(state: AppState, req: Request) -> HResult<Response> 
             .into_iter()
             .next()
             .ok_or_else(|| server_error("Authenticator matching query does not exist."))?;
+        // Audit 2026-12 finding B: one budget of second-factor attempts per user, shared with
+        // the device API and the login page, counted before the code is compared.
+        if let Err(wait) = mfa_budget::consume(&state.cache(), user.id).await? {
+            return Err(ApiError::throttled(wait).into());
+        }
         let secret = totp_auth.data.get("secret").and_then(Value::as_str).unwrap_or("");
         let valid = totp::validate_totp_code(secret, &code).map_err(|_| server_error("binascii.Error: invalid TOTP secret"))?;
         if !(valid && mark_code_used(&state, user.id, &code).await?) {
             return Err(ApiError::non_field_error("Invalid MFA code").into());
         }
+        mfa_budget::clear(&state.cache(), user.id).await?;
     }
 
     let key = db::get_or_create_token(db, user.id).await?;
@@ -205,6 +290,19 @@ mod username_throttle_tests {
             h = throttle::decide(h, rate, 1000.0 + f64::from(i)).unwrap();
         }
         assert!(throttle::decide(h, rate, 1006.0).is_err());
+    }
+
+    /// DoS audit 2026-12: a locked name still admits a password check from an address with own
+    /// failures left; only an address that used them up is throttled. Pair keys are normalized
+    /// like the name and kept apart per address.
+    #[test]
+    fn locked_name_admits_fresh_address() {
+        assert_eq!(username_gate(None, false), Ok(()));
+        assert_eq!(username_gate(Some(Some(12.0)), false), Ok(()), "locked name, fresh address: checked");
+        assert_eq!(username_gate(Some(Some(12.0)), true), Err(Some(12.0)), "own failures used up: 429");
+        assert_eq!(username_pair_key("192.0.2.1", "Admin"), username_pair_key("192.0.2.1", " admin "));
+        assert_ne!(username_pair_key("192.0.2.1", "admin"), username_pair_key("192.0.2.2", "admin"));
+        assert!(username_pair_key(&"9".repeat(500), &"x".repeat(500)).len() <= "throttle_login_pair__".len() + 256);
     }
 }
 

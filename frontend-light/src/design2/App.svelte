@@ -209,7 +209,7 @@
   {@const P = loaded.palette}<P />
 {/if}
 {#if ui.helpOpen && loaded.help}
-  {@const H = loaded.help}<H />
+  {@const H = loaded.help}<H inWorkspace={current === 'workspace'} />
 {/if}
 {#if tour.active && loaded.tour}
   {@const R = loaded.tour}<R />

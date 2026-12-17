@@ -127,8 +127,8 @@ mod tests {
         const DB: &str = "pl_cli_tagtree_export_test";
         let admin_url = "postgres://paperless:paperless@127.0.0.1:54329/postgres";
         let mut admin = PgConnection::connect(admin_url).await.expect("admin");
-        sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&mut admin).await.expect("drop");
-        sqlx::raw_sql(&format!("CREATE DATABASE {DB} TEMPLATE paperless_snapshot")).execute(&mut admin).await.expect("create");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&mut admin).await.expect("drop");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {DB} TEMPLATE paperless_snapshot"))).execute(&mut admin).await.expect("create");
         let mut c = PgConnection::connect(&format!("postgres://paperless:paperless@127.0.0.1:54329/{DB}")).await.expect("db");
 
         let d = crate::export::descriptor::get();
@@ -136,7 +136,7 @@ mod tests {
         let model = &d.models[TAG_MODEL];
         // simple protocol (text), like the exporter (FETCH via a cursor)
         async fn records(c: &mut PgConnection, model: &crate::export::descriptor::Model, sql: &str) -> Vec<Map<String, Value>> {
-            let rows = sqlx::raw_sql(sql).fetch_all(&mut *c).await.expect("query");
+            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).fetch_all(&mut *c).await.expect("query");
             let mut out = Vec::new();
             for r in &rows {
                 out.push(crate::export::exporter::build_record(c, model, r).await.expect("record"));
@@ -163,7 +163,7 @@ mod tests {
             assert_eq!(ka, kb, "field order of tag {}", a["pk"]);
         }
         c.close().await.ok();
-        sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&mut admin).await.expect("drop");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&mut admin).await.expect("drop");
     }
 
     #[test]

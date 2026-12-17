@@ -35,6 +35,9 @@ pub enum AuthError {
     Internal { message: String },
     /// PaperRust (tests/chaos C1): the database is not reachable – 503 with a clear message.
     Unavailable { message: String },
+    /// PaperRust (DoS audit 2026-12): overloaded for this request (no password-hashing slot,
+    /// pool timeout, statement timeout) – 503 with `Retry-After`, the database is not marked down.
+    Busy,
 }
 
 impl AuthError {
@@ -65,7 +68,7 @@ impl AuthError {
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
             Self::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::Unavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unavailable { .. } | Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -77,6 +80,7 @@ impl AuthError {
             Self::MethodNotAllowed { method } => format!("Method \"{method}\" not allowed."),
             Self::Internal { .. } => "A server error occurred.".into(),
             Self::Unavailable { .. } => pl_core::dbconn::DB_UNAVAILABLE_DETAIL.into(),
+            Self::Busy => pl_core::overload::BUSY_DETAIL.into(),
         }
     }
 
@@ -115,6 +119,9 @@ impl IntoResponse for AuthError {
         if matches!(self, Self::Unavailable { .. }) {
             resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static(pl_core::dbconn::DB_UNAVAILABLE_RETRY_AFTER));
         }
+        if matches!(self, Self::Busy) {
+            resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static(pl_core::overload::BUSY_RETRY_AFTER));
+        }
         if let Some(w) = self.www_authenticate()
             && let Ok(v) = HeaderValue::from_str(w)
         {
@@ -124,9 +131,22 @@ impl IntoResponse for AuthError {
     }
 }
 
+impl From<crate::hashers::HashError> for AuthError {
+    fn from(e: crate::hashers::HashError) -> Self {
+        match e {
+            crate::hashers::HashError::Busy => Self::Busy,
+            crate::hashers::HashError::Failed(m) => Self::Internal { message: m },
+        }
+    }
+}
+
 impl From<sqlx::Error> for AuthError {
     fn from(e: sqlx::Error) -> Self {
         pl_core::dbconn::note_error(&e);
+        if pl_core::dbconn::is_overload(&e) {
+            tracing::warn!(target: "paperless.auth", error = %e, "database overloaded for this request");
+            return Self::Busy;
+        }
         if pl_core::dbconn::is_unavailable(&e) {
             return Self::Unavailable { message: e.to_string() };
         }

@@ -9,7 +9,7 @@ use tantivy::{DateTime, Index, IndexWriter, TantivyDocument, Term};
 
 use crate::backend::{SearchBackend, SearchSettings};
 use crate::query_simple::{extract_cjk_text, normalize_search_text};
-use crate::schema::{SCHEMA_VERSION, SETTINGS_FILE, build_schema};
+use crate::schema::{SCHEMA_FINGERPRINT, SCHEMA_VERSION, SETTINGS_FILE, build_schema};
 use crate::tokenizer::{autocomplete_tokens, register_tokenizers};
 
 #[derive(Debug, Clone, Default)]
@@ -155,7 +155,7 @@ pub fn write_docs(dir: &Path, language: Option<&str>, docs: &[TestDoc]) {
         serde_json::json!({
             "schema_version": SCHEMA_VERSION,
             "language": language,
-            "schema_fingerprint": "test",
+            "schema_fingerprint": SCHEMA_FINGERPRINT,
         })
         .to_string(),
     )

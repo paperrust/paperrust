@@ -50,7 +50,7 @@ fn cf_value(a: &ActionDef, field: i64) -> Value {
 async fn name_of(conn: &mut PgConnection, table: &str, id: Option<i64>) -> Result<Option<ObjRef>, sqlx::Error> {
     let Some(id) = id else { return Ok(None) };
     let sql = format!("SELECT name FROM {table} WHERE id = $1");
-    let n: Option<String> = sqlx::query_scalar(&sql).bind(id as i32).fetch_optional(&mut *conn).await?;
+    let n: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(id as i32).fetch_optional(&mut *conn).await?;
     Ok(n.map(|name| ObjRef { id, name }))
 }
 
@@ -220,7 +220,15 @@ async fn run_branch(
                 ACTION_EMAIL => effects.email_in(conn, &action_input(actx, doc)).await,
                 ACTION_WEBHOOK => effects.webhook_in(conn, &action_input(actx, doc)).await,
                 // W1: runs in the background and waits for the saved document.
-                ACTION_PASSWORD_REMOVAL => effects.password_removal(&actx),
+                // Audit PR-402: the action starts a background job that creates a decrypted
+                // version. Start it only once the transaction of this workflow run has committed
+                // (`txscope::after_commit`): a failed or retried attempt starts nothing, the
+                // committed run starts it exactly once. Callers without a transaction scope
+                // (other crates passing their own transaction) get the old immediate call.
+                ACTION_PASSWORD_REMOVAL => {
+                    let effects = effects.clone();
+                    crate::txscope::after_commit(move || effects.password_removal(&actx));
+                }
                 ACTION_MOVE_TO_TRASH => trash = true,
                 ACTION_REMOTE_OCR => tracing::debug!(
                     target: "paperless.handlers",
@@ -406,7 +414,7 @@ async fn removal(conn: &mut PgConnection, ctx: &LogCtx, media: &MediaCfg, action
                   WHERE p.codename = $3 AND c.app_label = 'documents' AND c.model = 'document') \
                  AND content_type_id = (SELECT id FROM django_content_type WHERE app_label = 'documents' AND model = 'document')"
             );
-            sqlx::query(&sql).bind(doc.id.to_string()).bind(&ids32).bind(codename).execute(&mut *conn).await?;
+            sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc.id.to_string()).bind(&ids32).bind(codename).execute(&mut *conn).await?;
         }
     }
     if action.remove_all_custom_fields {

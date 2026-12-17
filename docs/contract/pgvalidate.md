@@ -343,7 +343,18 @@ die Puffer in 7.2.3 sinken trotzdem von 3,0 Mio. auf 22 000).
 (`results/pgvalidate/fix/dbtime/summary.txt`.)
 
 **Bewertung:** M1/M3 Faktor 7–230 (alice/bob App-Start-Tags 220 s / 152 s → 1,2–1,7 s; Standardliste
-mit selection_data admin 170 s → 5,3 s); alle Objektlisten und `+sel`-Listen jetzt schneller als Django.
+mit selection_data admin 170 s → 5,3 s). Wanduhr der Objektlisten gegen Django (Median ms, je Rolle; die
+DB-Arbeit steht getrennt in 7.2.3): die meisten Zeilen liegen unter Django, **aber nicht alle** (PR-410).
+Über Django bleiben im Hauptlauf (`results/pgvalidate/fix/main/table.md`, 27 Objektlisten-Zeilen)
+`document_types.manage` alice (1 708 gegen 1 564), `correspondents.listAll` bob (3 111 gegen 2 490) und
+`correspondents.manage` bob (2 710 gegen 2 094); im M1b-Nachlauf (`results/pgvalidate/fix/restrict/table.md`,
+27 Zeilen) `document_types.listAll` alice (7 416 gegen 5 580), `tags.manage.filter` alice (7 471 gegen 3 191)
+und `correspondents.manage` alice (3 456 gegen 2 938); admin liegt in beiden Läufen in allen
+Objektlisten-Zeilen unter Django. Im M2-Nachlauf (`results/pgvalidate/fix/dedupe/table.md`, 9 Zeilen) liegen
+alle Zeilen unter Django, `tags.manage.filter` ist dort aber langsamer als der vorherige Rust-Stand (admin
+849 → 920, alice 1 504 → 4 895, bob 1 478 → 4 531), obwohl die Puffer sinken (7.2.3); auch im M1b-Nachlauf
+sind 11 von 27 Zeilen langsamer als der Rust-Stand davor. Die Läufe hatten Fremdlast (7.2.2), ein Wert je
+Zeile ist ein Median aus 3 Messungen.
 M5/M6 −40 … −84 % DB-Arbeit, Wanduhr admin 2,3–3,9×, Nicht-Admins im Rauschen (dort dominiert die
 Rechte-Unterabfrage). M7 −33 % DB-Arbeit für Nicht-Admins, ein Roundtrip weniger. M4: ein Roundtrip
 und 0,8–1,3 Mio. Puffer weniger, aber **Wanduhr ohne messbaren Gewinn**: die Seitenabfrage selbst

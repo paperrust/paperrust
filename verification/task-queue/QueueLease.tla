@@ -5,8 +5,14 @@
 (*                                                                         *)
 (* Question: can one task be EXECUTED by two job runners at the same time? *)
 (* docs/contract/pl-queue.md B3.8 promises "at most one worker executes a  *)
-(* job at a time, as long as the clocks of the worker hosts differ by no   *)
-(* more than 20 % of the lease".                                           *)
+(* job at a time". Since audit PR-115 the lease end (locked_until) is       *)
+(* written from and compared with the DATABASE clock (clock_timestamp());  *)
+(* each worker measures its own share of the lease (80 %) on a monotonic   *)
+(* clock that starts when it SENDS the statement. Offsets between worker   *)
+(* host clocks no longer matter (SkewB is only read by the old-code switch *)
+(* UseDbClock = FALSE). What the 20 % reserve still has to cover is the    *)
+(* database clock being stepped FORWARD while a lease is outstanding       *)
+(* (DbJump), clocks running at different speed, and pauses.                *)
 (*                                                                         *)
 (* One task row of paperrust_task_queue, several job runners (each runner *)
 (* stands for a worker process: its select loop - claim + reaper - and one *)
@@ -24,7 +30,13 @@ EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
     Runners,        \* job runners = worker processes, e.g. {"a", "b"}
-    SkewB,          \* how far host "b"'s Utc::now() is ahead of the others (units)
+    SkewB,          \* how far host "b"'s Utc::now() is ahead of the others (units); only used by
+                    \*   the old code (UseDbClock = FALSE) - the code's lease statements read no host clock
+    DbJump,         \* how far the database clock may be stepped forward in total while leases are
+                    \*   outstanding (units; NTP step / manual change on the DB host)
+    UseDbClock,     \* locked_until written from and compared with clock_timestamp() (audit PR-115,
+                    \*   pg.rs claim / extend_lease / reap_expired_leases); FALSE = old code: Utc::now()
+                    \*   of the calling worker host
     V,              \* lease = visibility_timeout_secs (15 units)
     HB,             \* heartbeat period after a success = visibility/3 (worker.rs LeaseTiming.every)
     HbRetry,        \* next attempt after a failed one = visibility/15 (LeaseTiming.retry)
@@ -60,13 +72,20 @@ VARIABLES
     stepDue,    \* latest time the pending DB round trip returns (bounded delay)
     outcome,    \* handler result: ok | fail | retry
     exec,       \* the handler future of this runner is running (side effects happen)
-    terminal    \* ghost: number of committed terminal writes
+    terminal,   \* ghost: number of committed terminal writes
+    dbAhead     \* how far the database clock has been stepped forward so far (0..DbJump)
 
-vars == <<now, q, inc, crashes, pc, job, claimedAt, lastOk, nextTick, hbDue, stepDue, outcome, exec, terminal>>
+vars == <<now, q, inc, crashes, pc, job, claimedAt, lastOk, nextTick, hbDue, stepDue, outcome, exec, terminal, dbAhead>>
 
 Me(r) == <<r, inc[r]>>
 Skew(r) == IF r = "b" THEN SkewB ELSE 0
-Clock(r) == now + Skew(r)                 \* Utc::now() on r's host
+\* The clock that judges a lease as expired (reap_expired_leases): `locked_until < clock_timestamp()`
+\* on the database server; old code: `locked_until < $1` with $1 = Utc::now() of the reaping host.
+LeaseClock(r) == IF UseDbClock THEN now + dbAhead ELSE now + Skew(r)
+\* locked_until written by a lease statement of runner r that was SENT at `sent` and EXECUTES now:
+\* `clock_timestamp() + visibility` = execution time on the database clock; old code: `$1 + visibility`
+\* with $1 = Utc::now() of r's host taken when the statement was sent.
+LeaseEnd(r, sent) == IF UseDbClock THEN now + dbAhead + V ELSE sent + Skew(r) + V
 
 \* The fencing WHERE clause shared by extend_lease (heartbeat, mark_started)/finish_row/retry/release
 \* (pg.rs): id = $ AND fence_token = $tok AND ((state='running' AND locked_by=$me) OR state='queued')
@@ -89,23 +108,28 @@ Init ==
     /\ outcome = [r \in Runners |-> "ok"]
     /\ exec = [r \in Runners |-> FALSE]
     /\ terminal = 0
+    /\ dbAhead = 0
 
 (* ---------------- claim: pg.rs PgQueue::claim ------------------------- *)
 \* WITH next AS (SELECT id ... WHERE state='queued' ... FOR UPDATE SKIP LOCKED)
-\* UPDATE ... SET state='running', locked_by=$5, locked_until=$1+visibility, attempts=attempts+1,
-\* fence_token=fence_token+1. One statement; with the row lock it is atomic on the row.
-\* `$1 = Utc::now()` and `claimed_at = Instant::now()` are taken together before the query is sent,
-\* so the local lease start (claimed_at, first last_ok) equals the lease start written to the row.
+\* UPDATE ... SET state='running', locked_by=$5, locked_until=clock_timestamp()+visibility,
+\* attempts=attempts+1, fence_token=fence_token+1. One statement; with the row lock it is atomic on
+\* the row. `claimed_at = Instant::now()` (`sent`) is taken BEFORE the query is sent; the statement
+\* executes d units later (0..MaxDelay: pool wait, network, row locks) and writes the lease end from
+\* the database clock at that moment. So the worker's view of the lease (claimed_at, first last_ok)
+\* starts d units before the lease written to the row - never after it (audit PR-115).
 ClaimAtomic(r) ==
     /\ UseClaimLock
     /\ pc[r] = "idle" /\ q.state = "queued"
-    /\ q' = [q EXCEPT !.state = "running", !.attempts = q.attempts + 1, !.tok = q.tok + 1,
-                      !.owner = Me(r), !.until = Clock(r) + V]
+    /\ \E d \in 0..MaxDelay :
+         /\ d <= now
+         /\ q' = [q EXCEPT !.state = "running", !.attempts = q.attempts + 1, !.tok = q.tok + 1,
+                           !.owner = Me(r), !.until = LeaseEnd(r, now - d)]
+         /\ claimedAt' = [claimedAt EXCEPT ![r] = now - d]
+         /\ lastOk' = [lastOk EXCEPT ![r] = now - d]     \* `let mut last_ok = job.claimed_at`
+         /\ stepDue' = [stepDue EXCEPT ![r] = now - d + MaxDelay]   \* whole round trip <= MaxDelay
     /\ job' = [job EXCEPT ![r] = [att |-> q.attempts + 1, tok |-> q.tok + 1, own |-> Me(r), retries |-> q.retries]]
-    /\ claimedAt' = [claimedAt EXCEPT ![r] = now]
-    /\ lastOk' = [lastOk EXCEPT ![r] = now]          \* `let mut last_ok = job.claimed_at`
     /\ pc' = [pc EXCEPT ![r] = "claimed"]
-    /\ stepDue' = [stepDue EXCEPT ![r] = now + MaxDelay]
     /\ UNCHANGED <<now, inc, crashes, nextTick, hbDue, outcome, exec, terminal>>
 
 \* Broken variant: no FOR UPDATE in the CTE. The SELECT sees the committed 'queued' row, the
@@ -120,7 +144,7 @@ ClaimSelect(r) ==
 ClaimUpdate(r) ==
     /\ pc[r] = "csel"
     /\ q' = [q EXCEPT !.state = "running", !.attempts = q.attempts + 1, !.tok = q.tok + 1,
-                      !.owner = Me(r), !.until = Clock(r) + V]
+                      !.owner = Me(r), !.until = LeaseEnd(r, now)]
     /\ job' = [job EXCEPT ![r] = [att |-> q.attempts + 1, tok |-> q.tok + 1, own |-> Me(r), retries |-> q.retries]]
     /\ claimedAt' = [claimedAt EXCEPT ![r] = now]
     /\ lastOk' = [lastOk EXCEPT ![r] = now]
@@ -128,7 +152,8 @@ ClaimUpdate(r) ==
     /\ stepDue' = [stepDue EXCEPT ![r] = now + MaxDelay]
     /\ UNCHANGED <<now, inc, crashes, nextTick, hbDue, outcome, exec, terminal>>
 
-\* The claim query returns (the JobRunner is spawned).
+\* The claim query returns, the JobRunner is spawned and run_inner takes `let sent = Instant::now()`
+\* for mark_started (= this moment = stepDue - MaxDelay while pc = "marking").
 ClaimReturn(r) ==
     /\ pc[r] = "claimed"
     /\ pc' = [pc EXCEPT ![r] = "marking"]
@@ -138,6 +163,8 @@ ClaimReturn(r) ==
 \* worker.rs run_inner after the revoke/expiry checks (F2 fix): `timing.valid(last_ok)` checked, then
 \* `timeout(budget, mark_started)`: ONE transaction = fenced lease extension (extend_lease, row lock)
 \* + PaperlessTask 'started'. Ok -> last_ok = sent, spawn the handler, next_hb = sent + every.
+\* The transaction executes up to MaxDelay after `sent` and writes locked_until from the database
+\* clock at that moment (LeaseEnd), while last_ok is the earlier send time.
 \* Heartbeat::Lost -> not executed, nothing written. (Terminate needs a revoke: not in this model.)
 Spawn(r, nt) ==
     /\ exec' = [exec EXCEPT ![r] = TRUE]
@@ -151,12 +178,13 @@ NotExecuted(r) ==
     /\ UNCHANGED <<exec, nextTick>>
 
 MarkStartedOk(r) ==
+    LET sent == stepDue[r] - MaxDelay IN        \* set by ClaimReturn
     /\ pc[r] = "marking"
     /\ now - lastOk[r] < Fence                  \* lease provable before start (else MarkStartedLate)
     /\ IF Fenced(r)
-       THEN /\ q' = [q EXCEPT !.state = "running", !.owner = job[r].own, !.until = Clock(r) + V]
-            /\ lastOk' = [lastOk EXCEPT ![r] = now]
-            /\ Spawn(r, now + HB)
+       THEN /\ q' = [q EXCEPT !.state = "running", !.owner = job[r].own, !.until = LeaseEnd(r, sent)]
+            /\ lastOk' = [lastOk EXCEPT ![r] = sent]
+            /\ Spawn(r, sent + HB)
        ELSE /\ UNCHANGED <<q, lastOk>>
             /\ NotExecuted(r)
     /\ UNCHANGED <<now, inc, crashes, job, claimedAt, hbDue, outcome, terminal>>
@@ -216,13 +244,15 @@ SelfFenceTimer(r) ==
     /\ Abort(r)
     /\ UNCHANGED <<now, q, inc, crashes, job, claimedAt, lastOk, stepDue, outcome, terminal>>
 
-\* `sleep_until(next_hb)` arm with the DB reachable: heartbeat UPDATE (fenced) returns at once.
-\* Ok -> last_ok = sent, locked_until = now + visibility; no row -> Heartbeat::Lost -> abort.
+\* `sleep_until(next_hb)` arm with the DB reachable: heartbeat UPDATE (fenced) returns at once
+\* (send time = execution time: the tight case - a slower successful heartbeat writes a LATER
+\* database lease end while last_ok stays the send time).
+\* Ok -> last_ok = sent, locked_until = clock_timestamp() + visibility; no row -> Heartbeat::Lost -> abort.
 HbReachable(r) ==
     /\ pc[r] = "running" /\ now >= nextTick[r]
     /\ now - lastOk[r] < Fence                    \* budget > 0, else timeout(0) (see HbNoBudget)
     /\ IF Fenced(r) \/ ~UseHbFence
-       THEN /\ q' = [q EXCEPT !.state = "running", !.owner = job[r].own, !.until = Clock(r) + V]
+       THEN /\ q' = [q EXCEPT !.state = "running", !.owner = job[r].own, !.until = LeaseEnd(r, now)]
             /\ AfterHeartbeat(r, TRUE)
        ELSE /\ UNCHANGED q
             /\ Abort(r) /\ UNCHANGED lastOk
@@ -253,11 +283,12 @@ HbStartHang(r) ==
     /\ hbDue' = [hbDue EXCEPT ![r] = lastOk[r] + Fence]
     /\ UNCHANGED <<now, q, inc, crashes, job, claimedAt, lastOk, nextTick, stepDue, outcome, exec, terminal>>
 
-\* The hanging UPDATE may still reach the DB and commit (the worker sees only the timeout).
+\* The hanging UPDATE may still reach the DB and commit (the worker sees only the timeout); it
+\* writes the lease end from the database clock at the moment it executes.
 HbLateApply(r) ==
     /\ pc[r] = "hb"
     /\ Fenced(r) \/ ~UseHbFence
-    /\ q' = [q EXCEPT !.state = "running", !.owner = job[r].own, !.until = Clock(r) + V]
+    /\ q' = [q EXCEPT !.state = "running", !.owner = job[r].own, !.until = LeaseEnd(r, now)]
     /\ UNCHANGED <<now, inc, crashes, pc, job, claimedAt, lastOk, nextTick, hbDue, stepDue, outcome, exec, terminal>>
 
 HbTimeout(r) ==
@@ -284,10 +315,11 @@ Finish(r) ==
 
 (* ---------------- reaper: pg.rs PgQueue::reap_expired_leases ---------- *)
 \* Runs in every worker loop every visibility/2 with an arbitrary phase -> may run at any time.
-\* Compares locked_until with ITS OWN Utc::now().
+\* `locked_until < clock_timestamp()`: judged on the database clock, the one that wrote it (old
+\* code: the reaping host's own Utc::now()). The requeue's `eta = $1` (host clock) is not modelled.
 Reap(r) ==
     /\ pc[r] /= "dead"
-    /\ q.state = "running" /\ q.until < Clock(r)
+    /\ q.state = "running" /\ q.until < LeaseClock(r)
     /\ IF q.attempts < MaxDeliveries
        THEN q' = [q EXCEPT !.state = "queued", !.owner = None] /\ UNCHANGED terminal
        ELSE q' = [q EXCEPT !.state = "failed", !.owner = None] /\ terminal' = terminal + 1
@@ -329,13 +361,26 @@ Tick ==
     /\ now' = now + 1
     /\ UNCHANGED <<q, inc, crashes, pc, job, claimedAt, lastOk, nextTick, hbDue, stepDue, outcome, exec, terminal>>
 
+\* The database server's clock is stepped forward by one unit (several steps at one moment = a
+\* bigger jump), at most DbJump in total. Every outstanding lease then ends that much earlier in
+\* real time; no worker notices. Pruning: only while a lease is outstanding (otherwise the next
+\* lease is written with the new clock and nothing differs). A step BACK only makes leases last
+\* longer (slower takeover, not modelled).
+DbClockJump ==
+    /\ UseDbClock /\ dbAhead < DbJump
+    /\ q.state = "running"
+    /\ dbAhead' = dbAhead + 1
+    /\ UNCHANGED <<now, q, inc, crashes, pc, job, claimedAt, lastOk, nextTick, hbDue, stepDue, outcome, exec, terminal>>
+
 Next ==
-    \/ Tick
-    \/ \E r \in Runners :
-         \/ ClaimAtomic(r) \/ ClaimSelect(r) \/ ClaimUpdate(r) \/ ClaimReturn(r)
-         \/ MarkStartedOk(r) \/ MarkStartedErr(r) \/ MarkStartedLate(r) \/ HandlerDone(r) \/ SelfFenceTimer(r)
-         \/ HbReachable(r) \/ HbError(r) \/ HbNoBudget(r) \/ HbStartHang(r) \/ HbLateApply(r) \/ HbTimeout(r)
-         \/ Finish(r) \/ Reap(r) \/ Crash(r) \/ Restart(r)
+    \/ DbClockJump
+    \/ /\ UNCHANGED dbAhead
+       /\ \/ Tick
+          \/ \E r \in Runners :
+               \/ ClaimAtomic(r) \/ ClaimSelect(r) \/ ClaimUpdate(r) \/ ClaimReturn(r)
+               \/ MarkStartedOk(r) \/ MarkStartedErr(r) \/ MarkStartedLate(r) \/ HandlerDone(r) \/ SelfFenceTimer(r)
+               \/ HbReachable(r) \/ HbError(r) \/ HbNoBudget(r) \/ HbStartHang(r) \/ HbLateApply(r) \/ HbTimeout(r)
+               \/ Finish(r) \/ Reap(r) \/ Crash(r) \/ Restart(r)
 
 Spec == Init /\ [][Next]_vars
 
@@ -351,4 +396,5 @@ TypeOK ==
     /\ q.state \in {"queued", "running"} \cup Terminal
     /\ pc \in [Runners -> {"idle", "csel", "claimed", "marking", "running", "hb", "finish", "dead"}]
     /\ exec \in [Runners -> BOOLEAN]
+    /\ dbAhead \in 0..DbJump
 =============================================================================

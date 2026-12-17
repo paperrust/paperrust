@@ -31,6 +31,54 @@
    "case": "w2.sl.*",
    "kind": "value",
    "path": ".*\\.slug"
+  },
+  {
+   "name": "w2-sharelink-missing-document-400",
+   "reason": "Audit PR-150 (2026-11-29), bewusst: POST /api/share_links/ ohne document. upstream scheitert erst am INSERT (IntegrityError) und antwortet mit der Django-500-Seite; PaperRust weist vor jedem Schreibzugriff ab: 400 {\"document\":[\"This field is required.\"]}. Gilt nur für diesen Schritt und nur bei genau diesem Statuspaar. Blind eingetragen (kein Paritätslauf seit der Änderung).",
+   "ref": "docs/contract/pl-fields-views.md#known-differences--offene-punkte (2. 500-Fälle, Ausnahme Share-Link ohne document)",
+   "case": "w2.sl.create.validation@*",
+   "kind": [
+    "status",
+    "header",
+    "body-kind",
+    "body",
+    "missing",
+    "extra",
+    "value",
+    "type",
+    "length",
+    "key-order"
+   ],
+   "path": "step0:.*",
+   "status": {
+    "a": 500,
+    "b": 400
+   },
+   "target": "b"
+  },
+  {
+   "name": "w2-sharelink-missing-document-no-burned-id",
+   "reason": "Audit PR-150 (2026-11-29), Folge von w2-sharelink-missing-document-400: upstream verbraucht beim gescheiterten INSERT eine id der Identity-Sequenz, PaperRust nicht mehr (bis 2026-11-29 wurde nextval nachgebildet). Die danach angelegten Links haben deshalb bei PaperRust eine um 1 kleinere id – in den Antworten der Folgeschritte und in der SQL-Zustandsprüfung. Nur das Feld id; alle anderen Spalten werden weiter verglichen. Blind eingetragen.",
+   "ref": "docs/contract/pl-fields-views.md#known-differences--offene-punkte (2. 500-Fälle, Ausnahme Share-Link ohne document)",
+   "case": "w2.sl.create.validation@*",
+   "kind": [
+    "value"
+   ],
+   "path": "step[1-9]\\d*:\\$(\\[\\d+\\])?\\.id",
+   "status": "same",
+   "target": "b"
+  },
+  {
+   "name": "w2-audit-actor-attributed",
+   "reason": "Audit PR-374 (2026-11-29, bewusst anders als upstream): PaperRust trägt den angemeldeten Nutzer bei jeder Anmeldeart als Akteur ein; die W2-Fälle melden sich mit Token an, dort schreibt django-auditlog actor_id/actor_email = NULL. Nur diese zwei Spalten der SQL-Zustandsprüfung von auditlog_logentry und nur, wenn die Django-Seite NULL hat; alle anderen Spalten (auch remote_addr: Loopback ohne X-Forwarded-*, von PR-305 nicht berührt) werden weiter verglichen. Blind eingetragen (kein Referenzlauf seit der Änderung).",
+   "ref": "docs/contract/pl-fields-views.md#known-differences--offene-punkte (19. Audit: Akteur und Herkunft)",
+   "case": "w2.cf.*",
+   "kind": [
+    "value"
+   ],
+   "path": "step\\d+:\\$\\[\\d+\\]\\.actor_(id|email)",
+   "a": null,
+   "target": "b"
   }
  ]
 }

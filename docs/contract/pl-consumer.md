@@ -358,6 +358,12 @@ Worker-Aufgaben sofort (Autocommit).
 vollständig (wie pl-documents-write `files.rs`, hier ohne dessen Abhängigkeit): Original + Archiv,
 Kollision `_01`, „schon verschoben“ per Prüfsumme, Längengrenze 1024, `validate_move` (Wurzel,
 Quelle fehlt, Ziel existiert), Rollback, leere Ordner löschen, Versionen der Wurzel nachziehen.
+*Known difference (2026-11-27):* Scheitert das Festschreiben (Commit der Transaktion bzw. des
+Sicherungspunkts) nach dem Verschieben, werden Original/Archiv an den alten Pfad zurückverschoben
+(`finish_move`/`undo_moves`; die Zeile nennt weiter die alten Namen). Gelingt das Zurückverschieben nicht,
+Error-Log mit beiden Pfaden. upstream (Autocommit, `on_commit` nicht genutzt) loggt nur. Test:
+`files::tests::failed_commit_moves_files_back`. Grenze: rollt eine äußere Aufrufer-Transaktion nach
+erfolgreichem Sicherungspunkt zurück, wird nicht zurückverschoben.
 `Consumer::update_filename_and_move_files` (Einlese-Fall mit Aufräumliste) ist jetzt `pub`.
 
 ### Bausteine (neu in `Consumer`)
@@ -555,6 +561,31 @@ Quelle fehlt, Ziel existiert), Rollback, leere Ordner löschen, Versionen der Wu
     sequential re-upload → `Duplicate`, two identical originals at once → one stored, one duplicate;
     fails without the fix). Formal model: `verification/parallel-ingest` (`Shrink`/`RecordSource`,
     `Broken_shrink_no_source`).
+26. **Incomplete search text is noted** (2026-11-27; PaperRust-only, upstream has no parser limits).
+    When a parser limit (`pl_parsers::Limits`: PDF pages, time, text size; MSG property stream size) cut
+    the extracted text short, ingestion adds one system note (`documents_note`, `user_id = NULL`,
+    `format = 'plain'` if the column exists) starting with `Search text incomplete:` plus
+    `Truncation::message()` (several joined by `; `), in the store transaction (`system_note::set_truncation`;
+    same rule as the pl-ai "KI-Abschrift" note: one per document, updated instead of duplicated).
+    Reprocessing (`update_document_content_maybe_archive_file`) sets it again, or soft-deletes it when the
+    new text is complete. `ParsedOutput::truncation` carries the text. The truncation always comes from
+    the pass that produced the stored text (2026-11-28; before, the Tesseract path guessed it from the
+    born-digital check and pl-ocr re-read the PDF with default limits):
+    - Tesseract parser (`RasterisedDocumentParser`): `pl_ocr::ParseOutcome::truncated`. `NativeParsing`
+      builds the pl-ocr backend with its configured `limits` (`NativeOcrmypdf::with_limits`), so pl-ocr's
+      own PDF text pass (original or archive PDF) honours them and reports the limit that cut the text it
+      returns; text from the OCR sidecar is never cut. Also for the second recognition of the OCR
+      language automatic. `should_produce_archive` only decides (no remembered state).
+    - Remote OCR, local text of a born-digital PDF (`remote::RemoteDocumentParser::run`,
+      `extract_pdf_text_report`) → `ParsedDocument::truncated`.
+    - All registry parsers (Office, HTML, mail, Outlook MSG, text): `pl_parsers::ParsedDocument::truncated`
+      → `ParsedDocument::truncation_message()` (pl-parsers keeps the text read up to `max_text_chars` and
+      reports `Truncation::Text`; MSG reports oversized property streams). The former MSG special path
+      (`NativeParsing::parse_msg`) is gone, MSG goes through `MsgDocumentParser::parse` like the others.
+    Tests (no DB): `native::tests::rasterised_truncation_comes_from_pl_ocr_with_configured_limits`,
+    `native::tests::registry_parser_truncation_becomes_the_note`,
+    `system_note::tests::note_starts_with_marker_and_keeps_message`; the note SQL itself:
+    `tests/system_note_db.rs` (reference DB).
 
 ## Tests
 
@@ -637,6 +668,19 @@ Quelle: tests/stress/BEFUNDE.md.
   Abbruch davor lag), Suchindex nachziehen, Erfolg mit dieser Dokument-id melden. Das
   Nach-Einlese-Skript läuft dabei nicht erneut (unbekannt, ob es schon lief).
   *Known difference:* upstream (Celery `acks_late`) hätte dieselbe Lücke und meldet „File not found“.
+  *Nachtrag 2026-11-27:* Der Pfad der Aufgabe kann inzwischen eine **neue** Datei gleichen Namens
+  enthalten (Eingangsordner). Gelöscht wird nur, wenn die SHA-256-Prüfsumme der Datei gleich
+  `documents_document.checksum` des gespeicherten Dokuments ist (bzw. gleich der Quell-Prüfsumme in
+  `paperrust_source_checksum` bei verkleinerten Originalen). Sonst – oder wenn die Prüfsumme nicht
+  lesbar ist – bleibt die Datei liegen (Info-Log) und wird vom Watcher als neues Dokument eingelesen.
+  Grenzfall: hat ein Vor-Einlese-Skript die Arbeitskopie verändert, bleibt auch das echte Original
+  liegen und wird erneut eingelesen (Duplikatprüfung greift dann nicht). Test:
+  `consumer::tests::redelivered_original_deleted_only_on_matching_checksum`.
+- **Vermerkte Dateien eines ungewissen Speicherversuchs (`.pending-<task>.json`,
+  `resolve_pending_files`):** gezählt und als entfernt protokolliert werden nur wirklich gelöschte
+  Dateien. Scheitert das Löschen (außer „nicht vorhanden“) oder die Prüfung, ob ein Dokument auf die
+  Datei verweist (DB-Fehler), bleibt der Pfad im Vermerk für die nächste Zustellung; der Vermerk wird
+  nur gelöscht, wenn nichts mehr offen ist. Test: `consumer::tests::pending_files_only_real_deletions_counted`.
 - **B8:** `add_to_index`: auch ein Fehler des Index (nicht nur belegte Sperre) reiht
   `index_document` ein (belegte Sperre: countdown 60 wie upstream; Fehler: countdown 5), statt die Änderung nur zu protokollieren. Scheitert auch das
   Einreihen (Datenbank weg, tests/chaos c1, Gesamtprüfung 2026-11-18), versucht ein Hintergrund-Task
@@ -665,3 +709,149 @@ Quelle: tests/stress/BEFUNDE.md.
   Dienstes bleiben endgültige Fehler.
 - Nachweis: `python tests/chaos/chaos.py c1 c4`, Unit-Tests `consumer::tests::transient_failure_texts`,
   `task::tests::transient_backoff`.
+
+## Audit-Befunde 2.0 (2026-11-29) – bewusste Abweichungen von upstream
+
+- **PR-014 Links im Eingangsordner:** Der Watcher nimmt nur reguläre Dateien, deren echter Ort im
+  Eingangsordner liegt (`watcher::is_consumable_file`: kein symbolischer Link, kein Weg über einen
+  verlinkten Ordner nach außen). `ConsumerPreflightPlugin` lehnt für die Quelle „Eingangsordner“ einen
+  Link ab (`file_not_found`, Log „not a regular file“). upstream folgt Links (`is_file()`), liest das
+  Ziel ein und löscht es. Rest: zwischen Prüfung und Kopie bleibt ein kleines Zeitfenster (kein
+  `O_NOFOLLOW` in der Standardbibliothek); gelöscht wird ein fremdes Ziel dabei nie (siehe PR-208).
+- **PR-208 Original löschen:** Nach dem Speichern wird der Eingangspfad nur gelöscht, wenn dort noch
+  die übernommene reguläre Datei liegt (Größe/Zeit wie beim Anlegen der Arbeitskopie und Prüfsumme der
+  Vorprüfung; `consumer::consumed_original_action`). Sonst bleibt die Datei (Warnung im Log). Der
+  Watcher erkennt eine ersetzte, schon eingereihte Datei an Größe/Zeit und reiht sie erneut ein.
+  upstream löscht den Pfad ungeprüft. Kosten: die Eingangsdatei wird am Ende ein zweites Mal gehasht.
+- **PR-015/PR-016 Doppelseiten-Scan:** Eine Zwischenablage je Quellordner
+  (`SCRATCH_DIR/double-sided-staging-<16 Hex des Ordnerpfads>.pdf`, `consumer::collate_staging_path`)
+  statt einer einzigen. Übernahme der ersten Hälfte per Umbenennen in den Arbeitsordner der Aufgabe,
+  Ablegen per Hardlink ohne Ersetzen – zwei Aufgaben benutzen oder überschreiben nie dieselbe Hälfte.
+  Das zusammengeführte PDF entsteht im Arbeitsordner und wird erst dann veröffentlicht; erst danach
+  werden beide Eingaben gelöscht (auch das TIFF-Original). Bei jedem Fehler bleibt die zweite Hälfte im
+  Eingangsordner und die erste geht zurück in die Zwischenablage (Wartezeit läuft weiter; ist sie
+  inzwischen neu belegt: daneben als `…-failed-<id>.pdf`). upstream löscht bei einem Fehler beide.
+- **PR-018 Barcode-Trennung:** Mit Aufgaben-ID liegen die Teile in
+  `SCRATCH_DIR/paperless-barcode-split-<Aufgaben-ID>/`, die Teil-Aufgaben bekommen feste IDs
+  (`task::derived_task_id`). Eine erneut zugestellte Trennung überspringt Teile, deren Aufgabe schon
+  bekannt ist (Warteschlange oder `documents_paperlesstask`); erneutes Einreihen derselben ID ändert
+  nichts. Scheitert das Einreihen eines Teils, wird dessen Spooldatei entfernt. Der Spoolordner eines
+  Teils wird nach dessen Verarbeitung aufgeräumt (`cleanup_upload_spool`). Grenze: Ist die Teil-Aufgabe
+  aus beiden Tabellen schon gelöscht (Aufbewahrungsfrist), wird der Teil erneut eingereiht.
+- **PR-017 Nacharbeit nach erneuter Zustellung:** Die nach dem Commit einzureihenden Aufgaben
+  (KI-Vorschläge, nachzuholende Workflow-Läufe) stehen in derselben Transaktion im Aufgaben-Header
+  `paperrust_post_tasks` und werden mit festen IDs eingereiht (kein Doppel). Das Post-Consume-Skript
+  vermerkt Start und Ende (`paperrust_post_script`); eine erneut zugestellte Aufgabe holt ein nie
+  gestartetes Skript nach, wiederholt ein beendetes nicht und scheitert sichtbar
+  (`post_consume_script_error`), wenn es gestartet, aber nicht als beendet vermerkt ist. Nicht
+  nachholbar (Warnung im Log): im Speicher registrierte Abschluss-Empfänger („Passwort entfernen“) und
+  die KI-Abschrift des abgebrochenen Laufs.
+- **PR-227 Schreibfehler im Arbeitsordner:** Platte voll / kein Schreibrecht beim Anlegen des
+  Arbeitsordners, der Arbeitskopie oder der Spoolkopien sowie „kein Platz“-Meldungen aus Parser/OCR/
+  Vorschaubild (`is_disk_full_text`) gelten wie Medien-Schreibfehler als vorübergehend
+  (`is_infrastructure_text`): Eingabe bleibt, Aufgabe wird wiederholt.
+- **PR-228:** `write_atomic` entfernt die `.part`-Datei auch, wenn schon das Kopieren scheitert.
+- **PR-279/PR-392 Besitzer bei automatischer Zuordnung:** Barcode-Tags eines Dokuments mit Besitzer
+  werden nur unter dessen eigenen und besitzerlosen Tags gesucht (eigene zuerst), nie unter privaten
+  Tags anderer (`db::TagScope::Owner`); neu angelegte Tags bleiben besitzerlos wie upstream. Für
+  Eingänge **ohne** Besitzer gilt weiter das upstream-Verhalten (alle Tags/Kandidaten/Inbox-Tags;
+  bei Namensgleichheit jetzt das besitzerlose Tag zuerst). Mit
+  `PAPERRUST_CONSUMER_UNOWNED_PUBLIC_ONLY=1` werden für besitzerlose Eingänge nur besitzerlose
+  Inbox-Tags, Zuordnungskandidaten und Barcode-/Unterordner-Tags verwendet. Standard aus, weil sonst in
+  üblichen Ein-Benutzer-Installationen (Tags gehören dem Benutzer, Eingangsordner ohne Besitzer) die
+  automatische Zuordnung ausfiele – Entscheidung über den Standard offen.
+- **PR-329 Neuverarbeitung, Dateien:** Neues Archiv/Vorschaubild ersetzen die alten erst zusammen mit
+  dem Commit: die Vorgänger werden beiseitegelegt (`.<name>.<id>.bak`) und bei einem Fehler vor oder
+  einem bestätigten Scheitern des Commits zurückgelegt (`reprocess::MediaSwaps`); die Mediensperre
+  wird bis dahin gehalten. Bei unklarem Commit-Ausgang wird die Zeile nachgelesen
+  (`row_is_new_state`); ist die Datenbank nicht erreichbar, bleiben beide Fassungen liegen und der
+  Pfad der Sicherung steht im Log.
+- **PR-331 Neuverarbeitung, `modified`:** Ändert sich Text oder Archiv-Prüfsumme, wird `modified` in
+  derselben Transaktion gesetzt (upstream nur im Barcode-Zweig).
+- **PR-330:** `ReprocessOutcome::into_result()`/`kind()` liefern das Ergebnis als Job-Ergebnis
+  (`Updated` = Erfolg, `NoParser`/`Failed` = Fehler). `document_archiver` (pl-cli) wertet es aus
+  (Exit-Code ≠ 0); der Worker noch nicht (pl-server; upstream meldet Erfolg).
+
+### Follow-up round (2026-11-29, cross requests)
+
+- **PR-222 new version, acting user:** `create_version` checks, after the root row is locked and on
+  the same transaction, that the user who queued the version (`metadata.actor_id`: upload of a new
+  version, redact/shrink/convert, PDF bulk methods) still exists, still has
+  `documents.change_document` (never for an inactive account) and may still change the root
+  (`pl_authz::objects::permitted_document_ids(user, "change_document")`: unowned, owner, or shared
+  with change rights; superuser: all). Otherwise the task fails with
+  `consumer::MSG_VERSION_ACTOR_DENIED` and nothing is stored. Jobs without `actor_id` (system) are
+  unchanged. upstream attaches the version without this check.
+- **PR-269 storage-location hook:** changing an existing (empty or hook-set) field instance writes
+  the same audit entry as the API (`customfieldinstance`, action update, `value_text: [old, new]`,
+  `asn_location::location_repr`) in the hook's transaction; no entry when the value is unchanged.
+- **PR-325/PR-326/PR-327 AI transcript:** with a vision service that announces
+  `VisionOcr::records_in_tx()`, the transcript and the "KI-Abschrift" label are written by
+  `VisionOcr::record_tx` **inside** the transaction that stores the document text
+  (`Consumer::record_vision_tx`): in `store_all` as the last statement before the commit (only when a
+  transcript exists; a new document has nothing to retire), in the reprocessing after the document
+  UPDATE and before `MEDIA_LOCK` – there also with `None`, so a run without AI text retires the
+  transcript and label of an earlier run. An error aborts the transaction (ingestion/reprocessing
+  fails, no text without its record). A service without `records_in_tx` keeps the old behaviour
+  (`record` after the commit). Until pl-server implements `record_tx` (CROSS-REQUEST), the old path
+  is the one in use.
+- **PR-123 links below the media root:** the readers that pass document content on –
+  reprocessing (`reprocess.rs`) and the document file of workflow e-mail/webhook actions on existing
+  documents (`workflows.rs`) – use `files::source_path_for_read`: a stored name that leaves
+  `ORIGINALS_DIR` through a symlink/junction below it is treated like an unsafe name (file "missing").
+  A media root linked as a whole keeps working. Check and open are two steps (small window).
+
+### Runde drei (2026-11-29, Folgeaufträge) – bewusste Abweichungen von upstream
+
+- **PR-262 Upload in einen Ordner (`consumer::assign_folder`):** Die Ordnerrechte des Hochladenden werden
+  beim Speichern erneut gelesen, nicht nur beim Annehmen des Uploads. Hochladender = `actor_id`, sonst
+  `owner_id` der eingereihten Vorgaben (vor Workflow-Überschreibungen festgehalten, `State::uploader`).
+  Bedingung wie `pl_api_v2::folders::check_upload_target`: Benutzer aktiv, `documents.view_document` und
+  `documents.change_document`, Ordner für ihn sichtbar (Bit 1) und änderbar (Bit 2) – Besitzer,
+  besitzerloser Ordner oder Freigabe an ihn/eine seiner Gruppen; Superuser: jeder vorhandene Ordner.
+  Sonst bleibt das Dokument „Unsortiert“ (Warnung im Log), das Einlesen scheitert nicht. Umsetzung ohne
+  neue Sperre: der Benutzer wird ohne Zeilensperre gelesen (`pl_authz::user::load_user_by_id`), die
+  Ordnerbedingung steht im `WHERE` der einen bestehenden Anweisung (`INSERT … SELECT … FOR KEY SHARE`),
+  die weiterhin nur die Ordnerzeile sperrt. Grenze: Eine Rechteänderung, die gleichzeitig mit dem
+  Speichern gebucht wird, kann noch nicht gesehen werden (die API sperrt dafür Benutzer und Gruppen mit
+  `FOR SHARE`; hier bewusst nicht, um Sperrreihenfolge und formales Modell nicht zu ändern). Aufträge
+  ohne Benutzer (heute keine mit `folder_id`) werden wie bisher nur auf Existenz des Ordners geprüft.
+  Test `consumer::tests::folder_filing_rechecks_the_uploader` (Regel und SQL-Form; nicht gegen eine
+  Datenbank ausgeführt).
+- **PR-267 Manueller Workflow-Lauf (`manual.rs`):** Neues kwarg `actor_id` (Ganzzahl, fehlt/`null` =
+  Systemlauf) in `parse_kwargs_ext`/`ManualKwargs`. `Consumer::run_workflows_for_documents_by(…,
+  actor_id)` trägt den Benutzer als Akteur der Audit-Einträge ein (upstream: Celery-Aufgabe ohne Akteur)
+  und wendet nichts an, wenn der Benutzer nicht mehr existiert oder inaktiv ist
+  (`ManualRunReport::refused`, Warnung im Log). `run_workflows_for_documents` und `…_as` bleiben
+  unverändert (kein Akteur). Der Worker (pl-server) ruft noch `…_as` auf – bis er auf `…_by` umstellt,
+  wirkt nur seine eigene Prüfung (`manual_run_gate`), der Akteur im Audit fehlt. Test
+  `manual::tests::kwargs_actor_and_refusal`.
+
+### Known differences (addendum 2026-12-11, verification/lean Consumer C-1)
+
+- **ASN above the column range:** `AsnCheckPlugin` upstream accepts `0 ..= 4,294,967,295`; the column
+  (`integer`) holds at most `2,147,483,647`. `asn_check` (`consumer.rs`, `asn_out_of_range`) now refuses
+  an ASN above `2,147,483,647` with the same status (`asn_range`) and the log text
+  "... is out of range [0, 2,147,483,647]"; for an ASN outside upstream's own range the upstream text
+  with `4,294,967,295` is unchanged. Before, such an ASN passed the check, was reported free by
+  `db::find_asn` and failed only when the document was stored (after parsing and OCR), because the
+  write narrowed it to a negative number. Proof: `verification/lean/PaperRustProof/Consumer.lean`
+  (C1, C2). Test `consumer::tests::asn_range_ends_at_the_storable_maximum`.
+
+### Known differences (addendum 2026-12-11, security audit 2026-12 D/E)
+
+- **Free-space check at task start** (`diskspace.rs`, `task.rs`): `consume_file` checks once, before
+  anything is written, that `SCRATCH_DIR` and `MEDIA_ROOT` keep `PAPERRUST_MIN_FREE_BYTES` (default
+  1 GiB, `0` = off, read live). Below it the task is retried like a transient failure (15/30/60 s,
+  `exception_type` `InsufficientStorage`, text without path) and after the last retry fails with the
+  file kept. upstream: no check, a full disk fails in the middle of the work. Tests
+  `diskspace::tests::*`, `task::tests::low_space_is_retryable_then_final`.
+- **Orphaned spools are swept** (`consumer.rs` `sweep_stale_spools`, called by `scratch_sweeper`
+  hourly when the worker passes a pool): upload spools (`tmp` + 8 of `[a-z0-9_]`), mail spool folders
+  (`paperless-mail-` + 8 hex) and mail `.eml` files (`paperless-mail-` + 8 hex + `.eml`) directly in
+  `SCRATCH_DIR` are removed when they are older than the task time limit **and** at least
+  `SPOOL_MIN_AGE` = 7 days, are not links, and no `queued`/`running` task in `paperrust_task_queue`
+  names them (`strpos(kwargs::text, name)`). The 7-day floor keeps files that a task gave up on
+  ("the file was kept on the server") for the operator. Without the queue table or on a database
+  error nothing is removed. Same name rules as the working-folder sweep (only own patterns, entry
+  type not followed). Test `consumer::tests::stale_spool_candidates_follow_the_rules`.

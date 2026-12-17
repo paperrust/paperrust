@@ -109,14 +109,22 @@ clients) – kept for env/volume descriptions.
 - CasaOS has no secret generator. The compose file overrides the entrypoint with a short `bash -c` that creates a
   random `data/.paperrust_secret_key` on first start (owned by PUID/PGID, no trailing newline) and passes it via
   `PAPERRUST_SECRET_KEY_FILE`, then `exec`s the normal entrypoint. Simulated locally (64 chars, created once).
+  The admin-password and database-password generation added later was only syntax-checked (`bash -n`), **not run**.
   A cleaner long-term fix is in the report (image generates the key itself).
-- Default login `admin` / `casaos` (CasaOS convention, shown in `tips.before_install`); DB password `paperrust` (DB has
-  no published port). The admin password is only used when the user is created, so changing it in the UI sticks.
+- **No default credentials** (audit PR-045). The same wrapper creates, on the first start of a new installation,
+  `data/initial-admin-password.txt` (random, owner PUID/PGID, mode 0600) and passes it via
+  `PAPERRUST_ADMIN_PASSWORD_FILE`; `tips.before_install` tells the user where to read it. An explicit
+  `PAPERRUST_ADMIN_PASSWORD` wins; an empty one is unset, so no administrator is ever created without a password.
+  The `paperrust-db` service has its own wrapper that creates `secrets/db_password` (random) and exports it as
+  `POSTGRES_PASSWORD`; `paperrust` reads the same file via `PAPERRUST_DBPASS_FILE`. A database that the template up to
+  0.1.2 already created keeps its old password (`paperrust`, DB has no published port); such installations also keep
+  their existing administrator, so the release notes ask to change a still-default admin password.
 - Bind mounts under `/DATA/AppData/$AppID/…`; `$PUID`, `$PGID`, `$TZ` are filled in by CasaOS.
 
 **Test before submitting** (CasaOS 0.4.x and ZimaOS, ideally amd64 + arm64, e.g. Raspberry Pi 4/5): App Store →
-custom install → import the compose file; install without edits → app opens on port 8000, `admin`/`casaos` works; the
-key file exists; upload a PDF and a scan, OCR text appears; restart the app and the device, data stays; "update"
+custom install → import the compose file; install without edits → app opens on port 8000, `admin` with the password
+from `data/initial-admin-password.txt` works and `admin`/`casaos` does not; the key file and `secrets/db_password` exist;
+update from the 0.1.2 template (existing `pgdata`) still connects to the database; upload a PDF and a scan, OCR text appears; restart the app and the device, data stays; "update"
 with a newer tag keeps data; uninstall/reinstall with existing `/DATA/AppData/paperrust` reuses data and key.
 
 **Updates:** one PR per release that changes in `Apps/PaperRust/docker-compose.yml`: `image:` tag, `x-casaos.version`,
@@ -138,6 +146,10 @@ the PR still needs a human review at IceWhale.
    or `crane`; reads only). It replaces the `@sha256:000…` placeholders with the **multi-arch index digests** of
    `ghcr.io/paperrust/paperrust:0.1.2` and `postgres:17`, refuses images without `linux/amd64` + `linux/arm64`, and sets
    `version`. Review the diff.
+   Then run the package gate `bash packaging/stores/umbrel/check-package.sh` (offline): it refuses any image that is
+   not pinned as `name:tag@sha256:<digest>`, the all-zero placeholder digests, and a tag that differs from `version`.
+   **The tree in this repository still carries the placeholders, so the gate fails until a release is pinned** – the
+   folder is not installable before that.
 2. Fork `getumbrel/umbrel-apps`, branch `add-paperrust`, copy `packaging/stores/umbrel/paperrust/` to `paperrust/`
    (including the `data/*/.gitkeep` files). Do **not** commit icons or gallery images.
 3. In the fork: `npm ci && npm run lint:apps -- paperrust --check-images` and `git diff --check`; fix errors, explain
@@ -227,6 +239,13 @@ at most 3 short notes.
   `EnvironmentFile`), data in `/opt/paperrust_data/` (outside the deploy dir, so `CLEAN_INSTALL=1` updates keep it).
 - Setup: `paperrust manage migrate`, `manage manage_superuser` (admin password via `random_password`, appended to
   `~/paperrust.creds`, the file `setup_postgresql_db` already writes), `manage document_index reindex`.
+- **Own service user** (audit PR-046): the install script creates the system user `paperrust` (no login shell), gives
+  it `/opt/paperrust_data` (0750) and read access to `/etc/paperrust.conf` (`root:paperrust`, 0640); `manage migrate`,
+  `manage_superuser`, the reindex and the service run as that user (`runuser -u paperrust --`, `User=paperrust`,
+  `NoNewPrivileges=true`). `/opt/paperrust` (program files) stays root-owned and read-only for the service. The update
+  path converts an installation made by the earlier root variant. **This deliberately departs from the reviewer rule
+  "no service user (runs as root)" quoted above** – decide before submitting whether to argue for it or revert; a
+  document parser running as container root was rated high risk in the audit. Not yet run on a Proxmox host.
 - Service `paperrust.service`: `paperrust serve --worker`, `PAPERRUST_BIND=0.0.0.0:8000`, `RestartForceExitStatus=75`
   + `PAPERRUST_RESTART_SUPERVISED=1` (restart from the UI) as in `docs/user/installation.md#standalone`.
 - Update: `check_for_gh_release` → stop → clean deploy → `paperrust manage migrate` (serve itself never migrates) → start.

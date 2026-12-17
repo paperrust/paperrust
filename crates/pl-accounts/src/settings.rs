@@ -56,7 +56,16 @@ pub struct Settings {
     /// Product name in page titles and mails (`pl_core::Config::product_name`, otherwise `PaperRust`).
     pub site_name: String,
     pub auto_login_username: Option<String>,
+    /// Remote-user backend and middleware are installed (frontend switch **or** API switch).
     pub enable_http_remote_user: bool,
+    /// `PAPERLESS_ENABLE_HTTP_REMOTE_USER_API`: only then the header also counts on `/api/` paths.
+    pub enable_http_remote_user_api: bool,
+    /// `PAPERRUST_COOKIE_SECURE` (PaperRust, default off): session, CSRF and message cookies get
+    /// the `Secure` attribute, so browsers send them over HTTPS only.
+    pub cookie_secure: bool,
+    /// `PAPERRUST_SOCIALACCOUNT_ALLOW_INSECURE_HTTP` (PaperRust, default off): allow plain-HTTP
+    /// provider endpoints (discovery, token, userinfo/profile) on hosts other than loopback.
+    pub social_allow_insecure_http: bool,
     pub http_remote_user_header_name: String,
     pub email_host: String,
     pub email_port: u16,
@@ -123,6 +132,9 @@ impl Settings {
             site_name: c.product_name.clone().unwrap_or_else(|| pl_core::brand::PRODUCT_NAME.to_string()),
             auto_login_username: c.auto_login_username.clone(),
             enable_http_remote_user: c.enable_http_remote_user || c.enable_http_remote_user_api,
+            enable_http_remote_user_api: c.enable_http_remote_user_api,
+            cookie_secure: env.bool("PAPERRUST_COOKIE_SECURE", "false").unwrap_or(false),
+            social_allow_insecure_http: env.bool("PAPERRUST_SOCIALACCOUNT_ALLOW_INSECURE_HTTP", "false").unwrap_or(false),
             http_remote_user_header_name: c.http_remote_user_header_name.clone(),
             email_host: c.email_host.clone(),
             email_port: u16::try_from(c.email_port).unwrap_or(25),
@@ -153,11 +165,54 @@ impl Settings {
     pub fn has_remote_user_backend(&self) -> bool {
         self.enable_http_remote_user
     }
+
+    /// `HttpRemoteUserMiddleware.__call__` (src/paperless/auth.py@v3.4.2): the middleware is
+    /// installed with either switch, but on a path containing `/api/` it only evaluates the
+    /// header when the API switch (`PaperlessRemoteUserAuthentication`) is on.
+    pub fn remote_user_applies(&self, path: &str) -> bool {
+        self.enable_http_remote_user && (self.enable_http_remote_user_api || !path.contains("/api/"))
+    }
+
+    /// Suffix for every `Set-Cookie` value written by the account pages.
+    pub fn cookie_secure_attr(&self) -> &'static str {
+        if self.cookie_secure { "; Secure" } else { "" }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use pl_core::config::Env;
+
+    fn settings(pairs: &[(&str, &str)]) -> super::Settings {
+        let mut all = vec![("PAPERLESS_SECRET_KEY".to_string(), "unit-test-only-secret-key-0123456789abcdef".to_string())];
+        all.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        super::Settings::from_core(&pl_core::Config::from_env_map(Env::from_pairs(all)).expect("config"))
+    }
+
+    /// PR-036: the frontend switch alone must not authenticate on `/api/` paths (upstream
+    /// `HttpRemoteUserMiddleware`); the API switch covers both path groups.
+    #[test]
+    fn remote_user_switches_per_path_group() {
+        let off = settings(&[]);
+        assert!(!off.remote_user_applies("/accounts/login/"));
+        assert!(!off.remote_user_applies("/api/auth/login/"));
+        let frontend = settings(&[("PAPERLESS_ENABLE_HTTP_REMOTE_USER", "true")]);
+        assert!(frontend.has_remote_user_backend());
+        assert!(frontend.remote_user_applies("/accounts/login/"));
+        assert!(!frontend.remote_user_applies("/api/auth/login/"));
+        assert!(!frontend.remote_user_applies("/paperless/api/auth/logout/"));
+        let api = settings(&[("PAPERLESS_ENABLE_HTTP_REMOTE_USER_API", "true")]);
+        assert!(api.has_remote_user_backend());
+        assert!(api.remote_user_applies("/api/auth/login/"));
+        assert!(api.remote_user_applies("/accounts/login/"));
+    }
+
+    /// PR-363: `Secure` only when the operator switched it on.
+    #[test]
+    fn cookie_secure_switch() {
+        assert_eq!(settings(&[]).cookie_secure_attr(), "");
+        assert_eq!(settings(&[("PAPERRUST_COOKIE_SECURE", "true")]).cookie_secure_attr(), "; Secure");
+    }
 
     /// upstream fix cb3513c6f: default `["mfa"]`, set values comma-separated.
     #[test]

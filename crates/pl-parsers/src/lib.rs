@@ -112,6 +112,17 @@ pub struct ParsedDocument {
     /// Path to a generated PDF version. This crate generates no PDFs → always `None`,
     /// unless a [`registry::PdfConverter`] is plugged in.
     pub archive_path: Option<PathBuf>,
+    /// PaperRust: limits that cut `text` short while the part read so far was kept (empty =
+    /// complete text). The consumer turns them into a document note ([`Self::truncation_message`]).
+    pub truncated: Vec<limits::Truncation>,
+}
+
+impl ParsedDocument {
+    /// One description of all truncations (`Truncation::message`, joined by `; `), `None` when
+    /// the text is complete.
+    pub fn truncation_message(&self) -> Option<String> {
+        limits::Truncation::join(&self.truncated)
+    }
 }
 
 /// Parser interface (upstream `ParserProtocol`). Stateless: `parse` returns the result
@@ -141,10 +152,54 @@ pub trait DocumentParser: Send + Sync {
 }
 
 /// Reads a file respecting `limits.max_file_size`.
+///
+/// The file is opened once; size check and read use that handle, and the read itself stops at
+/// the limit plus one probe byte (PR-092). A file that is replaced or keeps growing between the
+/// check and the read therefore ends in `LimitExceeded` instead of an oversized buffer.
 pub(crate) fn read_limited(path: &Path, limits: &Limits) -> Result<Vec<u8>> {
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > limits.max_file_size {
-        return Err(ParseError::LimitExceeded(format!("file size {} > {}", meta.len(), limits.max_file_size)));
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let too_large = |n: u64| ParseError::LimitExceeded(format!("file size {} > {}", n, limits.max_file_size));
+    if len > limits.max_file_size {
+        return Err(too_large(len));
     }
-    Ok(std::fs::read(path)?)
+    let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0).saturating_add(1));
+    file.take(limits.max_file_size.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limits.max_file_size {
+        return Err(too_large(buf.len() as u64));
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limits::Truncation;
+
+    /// PR-092: the read is bounded by the limit itself, not only by the size seen before it.
+    #[test]
+    fn read_limited_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.bin");
+        std::fs::write(&p, b"0123456789").unwrap();
+        let exact = Limits { max_file_size: 10, ..Limits::default() };
+        assert_eq!(read_limited(&p, &exact).unwrap(), b"0123456789");
+        let small = Limits { max_file_size: 9, ..Limits::default() };
+        assert!(matches!(read_limited(&p, &small), Err(ParseError::LimitExceeded(_))));
+        assert!(read_limited(&dir.path().join("missing"), &exact).is_err());
+    }
+
+    #[test]
+    fn truncations_join_into_one_message() {
+        let mut d = ParsedDocument::default();
+        assert_eq!(d.truncation_message(), None);
+        d.truncated = vec![
+            Truncation::MsgProperty { stream: "/__substg1.0_1000001F".into(), size: 10, limit: 4 },
+            Truncation::PdfPages { read: 1, total: 2, limit: 1 },
+        ];
+        let m = d.truncation_message().unwrap();
+        assert!(m.starts_with("MSG property /__substg1.0_1000001F is 10 bytes"), "{m}");
+        assert!(m.contains("; Text extraction stopped at the page limit (1)"), "{m}");
+    }
 }

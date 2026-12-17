@@ -57,7 +57,7 @@ fn ids(v: &Value) -> Vec<i64> {
 
 async fn fetch_ids(db: &PgPool, q: sea_query::SelectStatement) -> Vec<i64> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows: Vec<(i32,)> = sqlx::query_as_with(&sql, values).fetch_all(db).await.unwrap();
+    let rows: Vec<(i32,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await.unwrap();
     let mut v: Vec<i64> = rows.into_iter().map(|(i,)| i as i64).collect();
     v.sort_unstable();
     v

@@ -3,7 +3,9 @@
 #
 # Start by hand (Actions → Release → Run workflow): version (e.g. 0.1.2) and the id of the Extended
 # run whose desktop packages to publish (its commit becomes the tag). Release notes come from
-# docs/RELEASE-NOTES-<version>.en.md. The Docker image is published separately (release-image.yml).
+# docs/RELEASE-NOTES-<version>.en.md. The Docker image is published separately (release-image.yml);
+# start that workflow on the new tag afterwards, it adds the image to the release notes.
+# A version with a suffix (0.2.0-rc.1) is published as a pre-release and not marked as latest.
 name: Release
 
 on:
@@ -46,6 +48,8 @@ jobs:
       RUN_ID: ${{ inputs.extended_run_id }}
       MAC_RUN_ID: ${{ inputs.macos_run_id }}
       BSD_RUN_ID: ${{ inputs.freebsd_run_id }}
+      IMAGE: ${{ vars.PAPERRUST_IMAGE }}
+      DRAFT: ${{ inputs.draft }}
     steps:
       - name: Check inputs and the Extended run
         id: run
@@ -71,6 +75,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ steps.run.outputs.sha }}
+      - name: An existing tag must point at the build commit
+        env:
+          SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          # `gh release create --target` only places a NEW tag. A tag that exists already (without a
+          # release) would be reused as it is, so it has to be the commit the packages were built from.
+          # ls-remote lists an annotated tag twice: the tag object and, as "<ref>^{}", its commit.
+          refs=$(git ls-remote --tags origin "refs/tags/v$VERSION*")
+          tagsha=$(awk -v t="refs/tags/v$VERSION" '$2 == t"^{}" {p=$1} $2 == t {d=$1} END {print (p != "" ? p : d)}' <<<"$refs")
+          if [ -z "$tagsha" ]; then echo "tag v$VERSION does not exist yet, it will be created at $SHA"; exit 0; fi
+          echo "tag v$VERSION -> $tagsha"
+          [ "$tagsha" = "$SHA" ] || { echo "tag v$VERSION points at $tagsha, not at the build commit $SHA"; exit 1; }
       - name: Version in Cargo.toml matches
         run: |
           v=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
@@ -106,6 +122,10 @@ jobs:
           for need in windows-x64-setup.exe windows-x64.msi windows-x64.zip linux-x86_64.tar.gz linux-x86_64.deb linux-x86_64.rpm; do
             test -f "PaperRust-$VERSION-$need" || { echo "missing PaperRust-$VERSION-$need"; exit 1; }
           done
+          # A green macOS run always has the Apple Silicon package (Intel is best effort there).
+          if [ -n "$MAC_RUN_ID" ]; then
+            test -f "PaperRust-$VERSION-macos-aarch64.dmg" || { echo "missing PaperRust-$VERSION-macos-aarch64.dmg"; exit 1; }
+          fi
           sha256sum * >SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Linux packages need at most glibc 2.36
@@ -124,19 +144,50 @@ jobs:
           ## Downloads
 
           - Windows: \`PaperRust-$VERSION-windows-x64-setup.exe\` (installer, per user), \`.msi\` (per machine), \`.zip\` (portable)
-          - Linux x86_64: \`.deb\`, \`.rpm\`, \`.tar.gz\` (portable); glibc 2.36+ (Debian 12, Ubuntu 22.04 and newer)
-          - Docker: \`ghcr.io/paperrust/paperrust:$VERSION\` (amd64, arm64)
-          - Checksums: \`SHA256SUMS.txt\`. Packages are not code-signed yet.
+          - Linux x86_64: \`.deb\`, \`.rpm\`, \`.tar.gz\` (portable); glibc 2.36+ (Debian 12, Ubuntu 24.04 and newer)
           EOF
-          if ls out/PaperRust-"$VERSION"-macos-*.dmg >/dev/null 2>&1; then
-            echo "- macOS (preview, unsigned, macOS 15+): \`PaperRust-$VERSION-macos-aarch64.dmg\` (Apple Silicon), \`-macos-x86_64.dmg\` (Intel), \`.tar.gz\` (portable). First start: \`xattr -dr com.apple.quarantine /Applications/PaperRust.app\`" >>notes.md
+          # Everything below is listed only when the file (or image) really exists.
+          mac_item() { # $1 arch, $2 label
+            local dmg="PaperRust-$VERSION-macos-$1.dmg" tgz="PaperRust-$VERSION-macos-$1.tar.gz" s
+            if [ ! -f "out/$dmg" ]; then return 0; fi
+            s="\`$dmg\` ($2)"
+            if [ -f "out/$tgz" ]; then s="$s, \`$tgz\` (portable)"; fi
+            echo "$s"
+          }
+          mac=$({ mac_item aarch64 "Apple Silicon"; mac_item x86_64 Intel; } | paste -sd ';' - | sed 's/;/; /g')
+          if [ -n "$mac" ]; then
+            echo "- macOS (preview, unsigned, macOS 15+): $mac. First start: \`xattr -dr com.apple.quarantine /Applications/PaperRust.app\`" >>notes.md
           fi
           if ls out/paperrust-*.pkg >/dev/null 2>&1; then
-            echo "- FreeBSD 14 amd64 (server): \`$(cd out && ls paperrust-*.pkg)\` (\`pkg add\`), \`PaperRust-$VERSION-freebsd-x86_64.tar.gz\`; see packaging/freebsd/README.md" >>notes.md
+            bsd="\`$(cd out && ls paperrust-*.pkg | paste -sd ' ' -)\` (\`pkg add\`)"
+            if [ -f "out/PaperRust-$VERSION-freebsd-x86_64.tar.gz" ]; then bsd="$bsd, \`PaperRust-$VERSION-freebsd-x86_64.tar.gz\`"; fi
+            echo "- FreeBSD 14 amd64 (server): $bsd; see packaging/freebsd/README.md" >>notes.md
           fi
+          # Docker: only an image that is in the registry now, with the architectures of its manifest.
+          # Normally the image is built after the release (release-image.yml), which then adds this
+          # line to the release notes itself after verifying the manifest.
+          if [ -n "$IMAGE" ] && raw=$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" 2>/dev/null); then
+            archs=$(jq -r '[.manifests[]? | select(.platform.os == "linux") | .platform.architecture] | unique | join(", ")' <<<"$raw")
+            if [ -n "$archs" ]; then echo "- Docker: \`$IMAGE:$VERSION\` ($archs)" >>notes.md; fi
+          else
+            echo "no image ${IMAGE:-<PAPERRUST_IMAGE unset>}:$VERSION in the registry: no Docker line"
+          fi
+          echo "- Checksums: \`SHA256SUMS.txt\`. Packages are not code-signed yet." >>notes.md
+          cat notes.md
       - name: Create release (as github-actions[bot])
+        env:
+          SHA: ${{ steps.run.outputs.sha }}
         run: |
-          draft=()
-          if [ "${{ inputs.draft }}" = true ]; then draft=(--draft); fi
-          gh release create "v$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "${{ steps.run.outputs.sha }}" \
-            --title "PaperRust $VERSION" --notes-file notes.md --latest "${draft[@]}"
+          flags=(--latest)
+          # A version with a suffix (0.2.0-rc.1) is a pre-release and never becomes "latest".
+          case "$VERSION" in *-*) flags=(--prerelease --latest=false) ;; esac
+          if [ "$DRAFT" = true ]; then flags+=(--draft); fi
+          gh release create "v$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+            --title "PaperRust $VERSION" --notes-file notes.md "${flags[@]}"
+          gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,targetCommitish || true
+          # A draft has no tag yet (GitHub creates it at $SHA when the draft is published).
+          if [ "$DRAFT" != true ]; then
+            refs=$(git ls-remote --tags origin "refs/tags/v$VERSION*")
+            tagsha=$(awk -v t="refs/tags/v$VERSION" '$2 == t"^{}" {p=$1} $2 == t {d=$1} END {print (p != "" ? p : d)}' <<<"$refs")
+            [ "$tagsha" = "$SHA" ] || { echo "tag v$VERSION is at '$tagsha' after the release, expected $SHA"; exit 1; }
+          fi

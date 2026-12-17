@@ -239,7 +239,7 @@ async fn delete_inner(
         return Err(ApiError::ForbiddenText("Insufficient permissions"));
     }
     drop(conn);
-    let meta = RequestMeta::from_request(headers, peer);
+    let meta = RequestMeta::for_state(state, headers, peer);
     // bulk_edit.delete catches every exception itself and always returns "OK"
     crate::tasks::bulk_delete_logged(state, &ids, request_log(state, user, session, &meta)).await;
     Ok(ok_result())
@@ -535,12 +535,71 @@ async fn merge_as_versions_inner(
         return Err(ApiError::ForbiddenText("Insufficient permissions"));
     }
     drop(conn);
-    let meta = RequestMeta::from_request(headers, peer);
+    let meta = RequestMeta::for_state(state, headers, peer);
     let _ = label_given; // `version_label=None` and missing behave the same in merge_as_versions
-    match merge_as_versions(state, &explicit_actor(state, user.id, &meta), &ids, root_id, version_label.as_deref()).await {
+    let log = explicit_actor(state, user.id, &meta);
+    match merge_as_versions_as(state, &log, Some((user.id, needs)), &ids, root_id, version_label.as_deref()).await {
         Ok(()) => Ok(ok_result()),
-        Err(e) => Err(failed("document merge as versions", e)),
+        // audit PR-255: the hierarchy or the permissions changed while this request waited for
+        // the row locks – same answers as the checks before the transaction
+        Err(MergeError::Invalid(m)) => Err(ApiError::Validation(drf::non_field(m))),
+        Err(MergeError::Forbidden) => Err(ApiError::ForbiddenText("Insufficient permissions")),
+        Err(MergeError::Other(e)) => Err(failed("document merge as versions", e)),
     }
+}
+
+/// Why [`merge_as_versions_as`] did not merge.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MergeError {
+    /// The selection is no longer valid under the row locks (validator text).
+    Invalid(&'static str),
+    /// The acting user lost the needed permissions meanwhile.
+    Forbidden,
+    Other(String),
+}
+
+impl std::fmt::Display for MergeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MergeError::Invalid(m) => f.write_str(m),
+            MergeError::Forbidden => f.write_str("Insufficient permissions"),
+            MergeError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for MergeError {
+    fn from(e: String) -> Self {
+        MergeError::Other(e)
+    }
+}
+
+/// Audit PR-255: the version hierarchy as it is NOW, checked after all selected rows are locked.
+///
+/// The validation before the transaction saw a state that a concurrent merge may have changed
+/// while this one waited for the row locks: with two opposite merges (`A ← B` and `B ← A`) the
+/// second one would otherwise make `A` a version of `B` although `B` just became a version of
+/// `A` – a cycle. `locked` are the selected, non-deleted rows read under the lock;
+/// `sources_with_versions` the selected sources that are the root of any version (trash included).
+pub(crate) fn check_merge_hierarchy(
+    locked: &HashMap<i64, pl_consumer::db::DocRow>,
+    doc_ids: &[i64],
+    root_document_id: i64,
+    sources_with_versions: &[i64],
+) -> Result<(), MergeError> {
+    // a selected document vanished (trashed) meanwhile: as before
+    for id in doc_ids {
+        if !locked.contains_key(id) {
+            return Err(MergeError::Other(format!("KeyError: {id}")));
+        }
+    }
+    if doc_ids.iter().filter_map(|id| locked.get(id)).any(|d| d.root_document_id.is_some()) {
+        return Err(MergeError::Invalid("Only top-level documents can be merged as versions."));
+    }
+    if doc_ids.iter().any(|id| *id != root_document_id && sources_with_versions.contains(id)) {
+        return Err(MergeError::Invalid("Documents with existing versions cannot be merged into another document."));
+    }
+    Ok(())
 }
 
 /// `bulk_edit.merge_as_versions(doc_ids, root_document_id=…, version_label=…, user=…)`.
@@ -551,21 +610,28 @@ pub async fn merge_as_versions(
     root_document_id: i64,
     version_label: Option<&str>,
 ) -> Result<(), String> {
+    merge_as_versions_as(state, log, None, doc_ids, root_document_id, version_label).await.map_err(|e| e.to_string())
+}
+
+/// [`merge_as_versions`]; `acting` = user id and needed permissions of the request, re-checked
+/// inside the transaction after the rows are locked (`None`: system call without a user).
+pub(crate) async fn merge_as_versions_as(
+    state: &AppState,
+    log: &LogCtx,
+    acting: Option<(i64, OperationNeeds)>,
+    doc_ids: &[i64],
+    root_document_id: i64,
+    version_label: Option<&str>,
+) -> Result<(), MergeError> {
     let pool = state.db();
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let ids32: Vec<i32> = doc_ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
     // select_for_update().filter(id__in=…).order_by("id"). Since data model stage 1
     // (docs/DATAMODEL-V2.md §6) documents_document is a view with outer joins, on which
     // FOR UPDATE does not work → lock the rows of the native table.
-    let native: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace           WHERE n.nspname = current_schema() AND c.relname = 'paperrust_document' AND c.relkind = 'r')",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
-    let table = if native { "paperrust_document" } else { "documents_document" };
+    let table = pl_authz::grants::document_lock_table(&mut tx).await.map_err(|e| e.to_string())?;
     let locked: Vec<i32> =
-        sqlx::query_scalar(&format!("SELECT id FROM {table} WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR UPDATE"))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {table} WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR UPDATE")))
             .bind(&ids32)
             .fetch_all(&mut *tx)
             .await
@@ -577,8 +643,26 @@ pub async fn merge_as_versions(
         }
     }
     let source_ids: Vec<i64> = doc_ids.iter().copied().filter(|i| *i != root_document_id).collect();
+    // Audit PR-255: re-validate under the locks (root/version relations as stored now, then the
+    // permissions of the acting user as stored now).
+    let sources32: Vec<i32> = source_ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
+    let sources_with_versions: Vec<i64> =
+        sqlx::query_scalar::<_, i32>("SELECT DISTINCT root_document_id FROM documents_document WHERE root_document_id = ANY($1)")
+            .bind(&sources32)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(i64::from)
+            .collect();
+    check_merge_hierarchy(&by_id, doc_ids, root_document_id, &sources_with_versions)?;
+    if let Some((user_id, needs)) = acting
+        && !crate::perms::has_document_permissions_now(&mut tx, user_id, doc_ids, needs).await.map_err(|e| format!("{e:?}"))?
+    {
+        return Err(MergeError::Forbidden);
+    }
     let Some(root) = by_id.get(&root_document_id).cloned() else {
-        return Err(format!("KeyError: {root_document_id}"));
+        return Err(format!("KeyError: {root_document_id}").into());
     };
     let max_index: Option<i32> = sqlx::query_scalar("SELECT MAX(version_index) FROM documents_document WHERE root_document_id = $1")
         .bind(root_document_id as i32)
@@ -678,6 +762,65 @@ pub async fn merge_as_versions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn doc(id: i64, root: Option<i64>) -> pl_consumer::db::DocRow {
+        let now = chrono::Utc::now();
+        pl_consumer::db::DocRow {
+            id,
+            title: String::new(),
+            content: String::new(),
+            mime_type: "application/pdf".into(),
+            checksum: String::new(),
+            archive_checksum: None,
+            page_count: None,
+            created: now.date_naive(),
+            modified: now,
+            added: now,
+            filename: None,
+            archive_filename: None,
+            original_filename: None,
+            archive_serial_number: None,
+            correspondent_id: None,
+            document_type_id: None,
+            storage_path_id: None,
+            owner_id: None,
+            root_document_id: root,
+            version_label: None,
+            version_index: None,
+            deleted_at: None,
+            restored_at: None,
+            transaction_id: None,
+        }
+    }
+
+    /// Audit PR-255: two opposite merges of documents 1 and 2. The first (`1 ← 2`) commits while
+    /// the second (`2 ← 1`) waits for the row locks; under the locks the second one sees that 2
+    /// is a version now and that its source 1 has a version – it must not build `1 → 2 → 1`.
+    #[test]
+    fn opposite_merge_is_refused_under_the_locks() {
+        let ids = [1, 2];
+        // state both validations saw before their transactions: two top-level documents
+        let before: HashMap<i64, _> = [(1, doc(1, None)), (2, doc(2, None))].into_iter().collect();
+        assert_eq!(check_merge_hierarchy(&before, &ids, 1, &[]), Ok(()));
+        assert_eq!(check_merge_hierarchy(&before, &ids, 2, &[]), Ok(()));
+        // state the second one reads under the locks, after `1 ← 2` committed
+        let after: HashMap<i64, _> = [(1, doc(1, None)), (2, doc(2, Some(1)))].into_iter().collect();
+        assert_eq!(
+            check_merge_hierarchy(&after, &ids, 2, &[1]),
+            Err(MergeError::Invalid("Only top-level documents can be merged as versions."))
+        );
+        // a source that got a version meanwhile (third document merged into it)
+        let third: HashMap<i64, _> = [(1, doc(1, None)), (2, doc(2, None))].into_iter().collect();
+        assert_eq!(
+            check_merge_hierarchy(&third, &ids, 2, &[1]),
+            Err(MergeError::Invalid("Documents with existing versions cannot be merged into another document."))
+        );
+        // versions of the ROOT are fine
+        assert_eq!(check_merge_hierarchy(&third, &ids, 2, &[2]), Ok(()));
+        // a selected document trashed meanwhile
+        let gone: HashMap<i64, _> = [(1, doc(1, None))].into_iter().collect();
+        assert_eq!(check_merge_hierarchy(&gone, &ids, 1, &[]), Err(MergeError::Other("KeyError: 2".into())));
+    }
 
     #[test]
     fn char_field_like_drf() {

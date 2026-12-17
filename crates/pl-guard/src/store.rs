@@ -10,8 +10,12 @@ use sqlx::{PgPool, Row};
 /// Migration (name, SQL) for `paperrust manage migrate`.
 pub const MIGRATION: (&str, &str) = ("pl_guard.0001_paperrust_guard", include_str!("../migrations/0001_paperrust_guard.sql"));
 
+/// Checksum cache: change time + verification time (audit finding PR-161).
+pub const MIGRATION_0002: (&str, &str) =
+    ("pl_guard.0002_paperrust_backup_filecache_verify", include_str!("../migrations/0002_paperrust_backup_filecache_verify.sql"));
+
 pub mod migrations {
-    pub const ALL: &[(&str, &str)] = &[super::MIGRATION];
+    pub const ALL: &[(&str, &str)] = &[super::MIGRATION, super::MIGRATION_0002];
 }
 
 static READY: AtomicBool = AtomicBool::new(false);
@@ -40,8 +44,10 @@ fn statements(sql: &str) -> Vec<String> {
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('paperrust_guard'))").execute(&mut *tx).await?;
-    for stmt in statements(MIGRATION.1) {
-        sqlx::query(&stmt).execute(&mut *tx).await?;
+    for (_, sql) in migrations::ALL {
+        for stmt in statements(sql) {
+            sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&mut *tx).await?;
+        }
     }
     tx.commit().await?;
     READY.store(true, Ordering::Relaxed);
@@ -170,7 +176,7 @@ pub async fn recent_weight(pool: &PgPool, minutes: i64) -> Result<i64, sqlx::Err
     let v: Option<i64> = sqlx::query_scalar(
         "SELECT sum(weight)::bigint FROM paperrust_guard_finding WHERE event_id IS NULL AND created > now() - make_interval(mins => $1::int)",
     )
-    .bind(minutes as i32)
+    .bind(i32::try_from(minutes).unwrap_or(i32::MAX))
     .fetch_one(pool)
     .await?;
     Ok(v.unwrap_or(0))
@@ -192,7 +198,7 @@ pub async fn create_event(pool: &PgPool, minutes: i64, summary: &str) -> Result<
         "UPDATE paperrust_guard_finding SET event_id = $1 WHERE event_id IS NULL AND created > now() - make_interval(mins => $2::int)",
     )
     .bind(id)
-    .bind(minutes as i32)
+    .bind(i32::try_from(minutes).unwrap_or(i32::MAX))
     .execute(&mut *tx)
     .await?;
     refresh_event_count(&mut tx, id).await?;
@@ -357,13 +363,13 @@ const RUN_COLS: &str = "id, started, finished, status, trig, target, snapshot, f
 pub async fn list_runs(pool: &PgPool, limit: i64) -> Result<Vec<BackupRun>, sqlx::Error> {
     ensure(pool).await?;
     let rows =
-        sqlx::query(&format!("SELECT {RUN_COLS} FROM paperrust_backup_run ORDER BY id DESC LIMIT $1")).bind(limit).fetch_all(pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {RUN_COLS} FROM paperrust_backup_run ORDER BY id DESC LIMIT $1"))).bind(limit).fetch_all(pool).await?;
     rows.iter().map(run_row).collect()
 }
 
 pub async fn last_success(pool: &PgPool) -> Result<Option<BackupRun>, sqlx::Error> {
     ensure(pool).await?;
-    let r = sqlx::query(&format!("SELECT {RUN_COLS} FROM paperrust_backup_run WHERE status = 'ok' ORDER BY id DESC LIMIT 1"))
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {RUN_COLS} FROM paperrust_backup_run WHERE status = 'ok' ORDER BY id DESC LIMIT 1")))
         .fetch_optional(pool)
         .await?;
     r.as_ref().map(run_row).transpose()

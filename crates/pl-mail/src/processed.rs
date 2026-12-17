@@ -122,7 +122,7 @@ async fn list(State(st): State<AppState>, info: ReqInfo, user: MailUser) -> ApiR
     let cond = format!("($1::int IS NULL OR p.rule_id = $1) AND ($2::text IS NULL OR p.status = $2) AND {vis}");
     let count_sql = format!("SELECT COUNT(*) FROM paperless_mail_processedmail p WHERE {cond}");
     let count: (i64,) =
-        crate::util::bind_vis(sqlx::query_as(&count_sql).bind(rule).bind(&status), &user, binds, PROCESSED_MAIL, ct).fetch_one(db).await?;
+        crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*count_sql)).bind(rule).bind(&status), &user, binds, PROCESSED_MAIL, ct).fetch_one(db).await?;
     let page = listing::paginate(&info, count.0)?;
     let order = order_by(info.param("ordering"));
     let sql = format!(
@@ -131,11 +131,11 @@ async fn list(State(st): State<AppState>, info: ReqInfo, user: MailUser) -> ApiR
         page.offset()
     );
     let rows: Vec<ProcessedRow> =
-        crate::util::bind_vis(sqlx::query_as(&sql).bind(rule).bind(&status), &user, binds, PROCESSED_MAIL, ct).fetch_all(db).await?;
+        crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(rule).bind(&status), &user, binds, PROCESSED_MAIL, ct).fetch_all(db).await?;
     let all_ids = if info.api_version < 10 {
         let sql = format!("SELECT p.id FROM paperless_mail_processedmail p WHERE {cond} ORDER BY {order}");
         let ids: Vec<(i32,)> =
-            crate::util::bind_vis(sqlx::query_as(&sql).bind(rule).bind(&status), &user, binds, PROCESSED_MAIL, ct).fetch_all(db).await?;
+            crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(rule).bind(&status), &user, binds, PROCESSED_MAIL, ct).fetch_all(db).await?;
         Some(ids.into_iter().map(|r| r.0).collect())
     } else {
         None
@@ -157,7 +157,7 @@ async fn retrieve(State(st): State<AppState>, info: ReqInfo, user: MailUser, Pat
         "SELECT {COLS} FROM paperless_mail_processedmail p WHERE p.id = $1 \
          AND ($2::int IS NULL OR p.rule_id = $2) AND ($3::text IS NULL OR p.status = $3)"
     );
-    let row: Option<ProcessedRow> = sqlx::query_as(&sql).bind(pk).bind(rule).bind(&status).fetch_optional(db).await?;
+    let row: Option<ProcessedRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(pk).bind(rule).bind(&status).fetch_optional(db).await?;
     let Some(row) = row.filter(|_| visible.contains(&pk)) else {
         return Err(ApiError::not_found_model(PROCESSED_MAIL.object_name));
     };

@@ -11,7 +11,10 @@
 //!
 //! The body is **not** buffered by the gate (`body::Gate::streaming`): the file part is written
 //! to `SCRATCH_DIR/tmpXXXXXXXX/` while it arrives (no 2.5 MiB limit for the file, like Django's
-//! upload spooling); non-file fields are limited to `DATA_UPLOAD_MAX_MEMORY_SIZE` like Django.
+//! upload spooling); non-file fields are limited to `DATA_UPLOAD_MAX_MEMORY_SIZE` and
+//! `DATA_UPLOAD_MAX_NUMBER_FIELDS` like Django. PaperRust limits (audit PR-237): the file content
+//! of one request to `PAPERRUST_UPLOAD_MAX_BYTES` (413) and the uploads spooling at the same time
+//! to `PAPERRUST_UPLOAD_PARALLEL` (others wait, then 503).
 //! The task `documents.tasks.consume_file` goes through the `TaskQueue` in `AppState`
 //! (PaperRust queue).
 
@@ -43,6 +46,10 @@ pub const STREAMING_ROUTES: &[&str] = &[ROUTE_ID, "documents.update_version", "c
 pub const DATA_UPLOAD_MAX_NUMBER_FILES: usize = 100;
 /// `Document.ARCHIVE_SERIAL_NUMBER_MAX`.
 pub const ASN_MAX: i128 = 0xFFFF_FFFF;
+/// Largest ASN the `integer` column can hold. upstream's validator bound [`ASN_MAX`] is twice as
+/// large; a value in between passed the form and failed later in the consume task
+/// (verification/lean Consumer C-1). The form refuses it at once (Known difference in the contract).
+pub const ASN_MAX_STORABLE: i128 = i32::MAX as i128;
 /// DRF `IntegerField.MAX_STRING_LENGTH`.
 const MAX_STRING_LENGTH: usize = 1000;
 /// `settings.CONSUMER_PDF_RECOVERABLE_MIME_TYPES`.
@@ -154,22 +161,65 @@ impl Drop for SpoolDir {
 enum ReadError {
     /// DRF `ParseError("Multipart form parse error - …")`.
     Parse(String),
-    /// Django `SuspiciousOperation` (`RequestDataTooBig`, `TooManyFilesSent`) → 400 page.
+    /// Django `SuspiciousOperation` (`RequestDataTooBig`, `TooManyFilesSent`,
+    /// `TooManyFieldsSent`) → 400 page.
     Suspicious(&'static str),
     Io(std::io::Error),
+    /// More file bytes than the operator's limit allows (audit PR-237).
+    TooLarge(u64),
+}
+
+/// Django `DATA_UPLOAD_MAX_NUMBER_FIELDS` (default, not overridden by paperless): most non-file
+/// parts of one form (audit PR-240).
+pub const DATA_UPLOAD_MAX_NUMBER_FIELDS: usize = 1000;
+
+/// How long an upload waits for a free spool slot before it is refused with 503 (audit PR-237).
+const SPOOL_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Audit PR-237: uploads that may write to the scratch directory at the same time
+/// (`PAPERRUST_UPLOAD_PARALLEL`, same setting and default as `documents.update_version` in
+/// pl-documents-write; each route has its own slots). With the per-request byte limit
+/// (`PAPERRUST_UPLOAD_MAX_BYTES`) this bounds the scratch space uploads in transfer can occupy.
+fn spool_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(pl_documents_write::versions::upload_parallel(pl_core::config::var)))
+}
+
+/// 413 with the limit (same wording as `documents.update_version`).
+fn too_large(limit: u64) -> ApiError {
+    ApiError::with_detail(StatusCode::PAYLOAD_TOO_LARGE, format!("The uploaded file is too large (limit {limit} bytes)."))
+}
+
+/// 507 with a JSON `detail` when the server keeps too little free disk space (audit 2026-12 D).
+fn low_space(low: &pl_consumer::diskspace::LowSpace) -> ApiError {
+    ApiError::with_detail(StatusCode::INSUFFICIENT_STORAGE, low.public_message())
+}
+
+/// A declared request size that cannot fit: the file limit plus what the non-file fields and the
+/// multipart framing may add. Lets an oversized upload be refused before it is transferred.
+fn declared_too_large(content_length: Option<u64>, max_file_bytes: Option<u64>) -> bool {
+    match (content_length, max_file_bytes) {
+        (Some(len), Some(max)) => len > max.saturating_add(2 * pl_core::body::DATA_UPLOAD_MAX_MEMORY_SIZE as u64),
+        _ => false,
+    }
 }
 
 /// Django `MultiPartParser.sanitize_file_name` – shared with pl-documents-write
 /// (security review final W-N4).
 pub use pl_core::safepath::sanitize_file_name;
 
-/// Read the multipart body: fields into memory (Django limit), file parts to disk.
-async fn read_multipart(mut mp: Multipart, spool: &SpoolDir) -> Result<FormData, ReadError> {
+/// Read the multipart body: fields into memory (Django limits: bytes and number of fields), file
+/// parts to disk (at most `max_file_bytes` for all file parts of the request together, audit
+/// PR-237; `None` = no limit).
+async fn read_multipart(mut mp: Multipart, spool: &SpoolDir, max_file_bytes: Option<u64>) -> Result<FormData, ReadError> {
     use tokio::io::AsyncWriteExt;
     let limit = pl_core::body::DATA_UPLOAD_MAX_MEMORY_SIZE;
     let mut data = FormData { html: true, ..Default::default() };
     let mut field_bytes = 0usize;
+    let mut num_fields = 0usize;
     let mut num_files = 0usize;
+    // file bytes received by this request so far (dropped and replaced parts included)
+    let mut spooled = 0u64;
     let mut seq = 0usize;
     let parse = |e: axum::extract::multipart::MultipartError| ReadError::Parse(e.body_text());
     while let Some(mut field) = mp.next_field().await.map_err(parse)? {
@@ -180,7 +230,16 @@ async fn read_multipart(mut mp: Multipart, spool: &SpoolDir) -> Result<FormData,
         };
         match field.file_name().map(str::to_string) {
             None => {
+                // Audit PR-240: every non-file part counts (also an empty one), and the bytes of
+                // its name are checked before waiting for its content.
+                num_fields += 1;
+                if num_fields > DATA_UPLOAD_MAX_NUMBER_FIELDS {
+                    return Err(ReadError::Suspicious("TooManyFieldsSent"));
+                }
                 field_bytes += name.len() + 2;
+                if field_bytes > limit {
+                    return Err(ReadError::Suspicious("RequestDataTooBig"));
+                }
                 let mut buf: Vec<u8> = Vec::new();
                 while let Some(chunk) = field.chunk().await.map_err(parse)? {
                     field_bytes += chunk.len();
@@ -202,7 +261,12 @@ async fn read_multipart(mut mp: Multipart, spool: &SpoolDir) -> Result<FormData,
                 }
                 if name != "document" {
                     // Spooled and dropped by Django; only counted here.
-                    while field.chunk().await.map_err(parse)?.is_some() {}
+                    while let Some(chunk) = field.chunk().await.map_err(parse)? {
+                        spooled += chunk.len() as u64;
+                        if let Some(max) = max_file_bytes.filter(|max| spooled > *max) {
+                            return Err(ReadError::TooLarge(max));
+                        }
+                    }
                     continue;
                 }
                 seq += 1;
@@ -211,6 +275,13 @@ async fn read_multipart(mut mp: Multipart, spool: &SpoolDir) -> Result<FormData,
                 let mut size = 0u64;
                 while let Some(chunk) = field.chunk().await.map_err(parse)? {
                     size += chunk.len() as u64;
+                    spooled += chunk.len() as u64;
+                    if let Some(max) = max_file_bytes.filter(|max| spooled > *max) {
+                        // Stop reading; the caller drops the spool directory with the partial file.
+                        drop(f);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(ReadError::TooLarge(max));
+                    }
                     f.write_all(&chunk).await.map_err(ReadError::Io)?;
                 }
                 f.flush().await.map_err(ReadError::Io)?;
@@ -323,16 +394,49 @@ pub trait Lookups: Send + Sync {
     fn count_documents<'a>(&'a self, ids: &'a [i64]) -> futures::future::BoxFuture<'a, Result<i64, ApiError>>;
 }
 
-/// [`Lookups`] against PostgreSQL.
-pub struct PgLookups(pub sqlx::PgPool);
+/// [`Lookups`] against PostgreSQL, restricted to what the uploading user may use (audit PR-261,
+/// contract Known differences): a correspondent, document type, storage path or tag counts as
+/// existing only if the user may view it (owner, unowned, or shared with the user or one of their
+/// groups; superusers: all), a `documentlink` target only if the user may change it (the rule of
+/// the regular document update). Hidden and missing objects give the same answer. Custom fields
+/// have no owner and are not restricted.
+pub struct PgLookups {
+    pool: sqlx::PgPool,
+    user: pl_authz::User,
+}
+
+impl PgLookups {
+    pub fn for_user(pool: sqlx::PgPool, user: &pl_authz::User) -> Self {
+        Self { pool, user: user.clone() }
+    }
+}
+
+/// The owner-aware model behind a related table of the upload form (`None`: no object rights).
+fn owned_model(table: &str) -> Option<&'static pl_authz::models::ObjectModel> {
+    use pl_authz::models::{CORRESPONDENT, DOCUMENT_TYPE, STORAGE_PATH, TAG};
+    [&CORRESPONDENT, &DOCUMENT_TYPE, &STORAGE_PATH, &TAG].into_iter().find(|m| m.table == table)
+}
+
+/// ` AND id IN (<ids the user may view>)` for a related table; empty for tables without object
+/// rights. The subquery is built by pl-authz and contains only numbers and fixed identifiers.
+pub fn visible_filter(user: &pl_authz::User, table: &str) -> String {
+    match owned_model(table) {
+        Some(model) => {
+            let perm = format!("view_{}", model.model_name);
+            let sub = pl_authz::objects::permitted_object_ids(Some(user), model, &perm, &pl_authz::objects::PermOpts::default());
+            format!(" AND id IN ({})", sub.to_string(sea_query::PostgresQueryBuilder))
+        }
+        None => String::new(),
+    }
+}
 
 impl Lookups for PgLookups {
     fn existing<'a>(&'a self, table: &'static str, ids: &'a [i64]) -> futures::future::BoxFuture<'a, Result<Vec<i64>, ApiError>> {
         Box::pin(async move {
             // `table` is a fixed identifier from this module, never user input.
             let ids: Vec<i32> = ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
-            let sql = format!("SELECT id FROM {table} WHERE id = ANY($1)");
-            let rows: Vec<(i32,)> = sqlx::query_as(&sql).bind(ids).fetch_all(&self.0).await.map_err(ApiError::internal)?;
+            let sql = format!("SELECT id FROM {table} WHERE id = ANY($1){}", visible_filter(&self.user, table));
+            let rows: Vec<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ids).fetch_all(&self.pool).await.map_err(ApiError::internal)?;
             Ok(rows.into_iter().map(|(i,)| i64::from(i)).collect())
         })
     }
@@ -343,7 +447,7 @@ impl Lookups for PgLookups {
                 "SELECT data_type, extra_data FROM documents_customfield WHERE id = $1",
             )
             .bind(id)
-            .fetch_optional(&self.0)
+            .fetch_optional(&self.pool)
             .await
             .map(|r| r.map(|(t, e)| (t, e.map(|j| j.0))))
             .map_err(ApiError::internal)
@@ -352,11 +456,12 @@ impl Lookups for PgLookups {
     fn count_documents<'a>(&'a self, ids: &'a [i64]) -> futures::future::BoxFuture<'a, Result<i64, ApiError>> {
         Box::pin(async move {
             let ids: Vec<i32> = ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
-            let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM documents_document WHERE deleted_at IS NULL AND id = ANY($1)")
-                .bind(ids)
-                .fetch_one(&self.0)
-                .await
-                .map_err(ApiError::internal)?;
+            // PR-261: link targets the user may change (as `validate_documentlink_targets` of the
+            // regular update); a hidden target counts like a missing one.
+            let permitted = pl_authz::objects::permitted_document_ids(Some(&self.user), "change_document", false)
+                .to_string(sea_query::PostgresQueryBuilder);
+            let sql = format!("SELECT count(*) FROM documents_document WHERE deleted_at IS NULL AND id = ANY($1) AND id IN ({permitted})");
+            let (n,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ids).fetch_one(&self.pool).await.map_err(ApiError::internal)?;
             Ok(n)
         })
     }
@@ -484,10 +589,11 @@ pub async fn validate(
         None => {}
     }
 
-    // archive_serial_number = IntegerField(min_value=0, max_value=0xFFFFFFFF, required=False)
+    // archive_serial_number = IntegerField(min_value=0, max_value=0xFFFFFFFF, required=False);
+    // bounded by what the column can store, see ASN_MAX_STORABLE.
     match get_value(form, "archive_serial_number", false) {
         Raw::Empty | Raw::Null => {}
-        Raw::Value(v) => match integer_field(v, 0, ASN_MAX) {
+        Raw::Value(v) => match integer_field(v, 0, ASN_MAX_STORABLE) {
             Ok(n) => out.archive_serial_number = i64::try_from(n).ok(),
             Err(e) => errors.add("archive_serial_number", e),
         },
@@ -865,17 +971,60 @@ async fn post_document_inner(ctx: &RequestContext, auth: &AuthUser, state: &AppS
     // Request._parse: no body → empty data (no parser selected, no 415)
     let empty_body = hyper::body::Body::size_hint(req.body()).exact() == Some(0);
     let media = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if !empty_body && media != "multipart/form-data" {
+        return Err(ApiError::unsupported_media_type(&content_type));
+    }
+    // Audit PR-237: operator limits for the file content (`PAPERRUST_UPLOAD_MAX_BYTES`, default
+    // 2 GiB, 0 = none) and for uploads spooling at the same time (`PAPERRUST_UPLOAD_PARALLEL`).
+    let max_file_bytes = pl_documents_write::versions::upload_max_bytes(pl_core::config::var);
+    let declared = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    if let Some(max) = max_file_bytes.filter(|_| declared_too_large(declared, max_file_bytes)) {
+        // Refused before the transfer; read off a bounded rest so the answer reaches the client.
+        crate::body::drain(req.into_body()).await;
+        return Err(too_large(max));
+    }
+    // Audit 2026-12 D: one free-space check per request (`PAPERRUST_MIN_FREE_BYTES`), before the
+    // body is spooled: the spool (scratch) and the media volume must keep the reserve.
+    if !empty_body {
+        let cfg = state.config();
+        let dirs = vec![cfg.scratch_dir.clone(), cfg.media_root.clone()];
+        if let Err(low) = pl_consumer::diskspace::check_async(dirs, pl_consumer::diskspace::min_free_bytes()).await {
+            tracing::warn!(
+                target: "paperless.api",
+                path = %low.path.display(),
+                available = low.available,
+                required = low.required,
+                "upload refused: not enough free disk space (PAPERRUST_MIN_FREE_BYTES)"
+            );
+            crate::body::drain(req.into_body()).await;
+            return Err(low_space(&low));
+        }
+    }
+    let _slot = if empty_body {
+        None
+    } else {
+        match tokio::time::timeout(SPOOL_SLOT_WAIT, spool_slots().acquire()).await {
+            Ok(Ok(permit)) => Some(permit),
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!(target: "paperless.api", "upload refused: all upload slots stayed busy (PAPERRUST_UPLOAD_PARALLEL)");
+                return Err(ApiError::with_detail(StatusCode::SERVICE_UNAVAILABLE, "Too many uploads are running. Try again in a moment.")
+                    .with_header(header::RETRY_AFTER, axum::http::HeaderValue::from_static("30")));
+            }
+        }
+    };
     let mut spool = SpoolDir::create(&state.config().scratch_dir).map_err(spool_error)?;
     let form = if empty_body {
         FormData::default()
-    } else if media != "multipart/form-data" {
-        return Err(ApiError::unsupported_media_type(&content_type));
     } else {
         let mp = Multipart::from_request(req, &())
             .await
             .map_err(|_| ApiError::parse_error(Some("Multipart form parse error - Invalid boundary in multipart: None")))?;
-        match read_multipart(mp, &spool).await {
+        match read_multipart(mp, &spool, max_file_bytes).await {
             Ok(f) => f,
+            Err(ReadError::TooLarge(max)) => {
+                tracing::warn!(target: "paperless.api", limit = max, "upload rejected: file larger than PAPERRUST_UPLOAD_MAX_BYTES");
+                return Err(too_large(max));
+            }
             Err(ReadError::Parse(m)) => {
                 tracing::debug!(error = %m, "multipart parse error");
                 return Err(ApiError::parse_error(Some("Multipart form parse error - Invalid multipart body")));
@@ -889,7 +1038,7 @@ async fn post_document_inner(ctx: &RequestContext, auth: &AuthUser, state: &AppS
     };
 
     let registry = pl_parsers::ParserRegistry::new(pl_parsers::RegistryConfig::default());
-    let lookups = PgLookups(state.db().clone());
+    let lookups = PgLookups::for_user(state.db().clone(), auth.user());
     let v = match validate(&form, &lookups, &registry, state.tz()).await? {
         Ok(v) => v,
         Err(errors) => return Err(ApiError::validation(errors.to_value())),
@@ -1044,7 +1193,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             e.to_string(),
-            r#"{"archive_serial_number":["Ensure this value is less than or equal to 4294967295."],"custom_fields":["Custom field id must be an integer: abc"]}"#
+            // bounded by the integer column (ASN_MAX_STORABLE, Known difference in the contract)
+            r#"{"archive_serial_number":["Ensure this value is less than or equal to 2147483647."],"custom_fields":["Custom field id must be an integer: abc"]}"#
         );
         let e = run(&form(&[("custom_fields", "[1,999]"), ("tags", ""), ("correspondent", "")], Some(("t.txt", b"hello")), dir.path()))
             .await
@@ -1159,6 +1309,105 @@ mod tests {
         }
     }
 
+    fn multipart_body(parts: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, file, content) in parts {
+            out.extend_from_slice(b"--XB\r\n");
+            match file {
+                Some(f) => out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\n").as_bytes()),
+                None => out.extend_from_slice(format!("Content-Disposition: form-data; name=\"{name}\"\r\n").as_bytes()),
+            }
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(content);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"--XB--\r\n");
+        out
+    }
+
+    async fn read(body: Vec<u8>, max: Option<u64>) -> (Result<FormData, ReadError>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = SpoolDir { path: dir.path().to_path_buf(), keep: true };
+        let req = Request::builder()
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=XB")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let mp = Multipart::from_request(req, &()).await.unwrap();
+        (read_multipart(mp, &spool, max).await, dir)
+    }
+
+    /// PR-237: the file content is limited while it arrives; the partial file is removed.
+    #[tokio::test]
+    async fn file_bytes_are_limited_during_transfer() {
+        let big = vec![b'x'; 5000];
+        let (r, dir) = read(multipart_body(&[("document", Some("a.txt"), &big[..])]), Some(4096)).await;
+        assert!(matches!(r, Err(ReadError::TooLarge(4096))));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "partial upload removed");
+        // all file parts of the request together count, also parts that are only dropped
+        let half = vec![b'x'; 3000];
+        let (r, _d) =
+            read(multipart_body(&[("other", Some("o.bin"), &half[..]), ("document", Some("a.txt"), &half[..])]), Some(4096)).await;
+        assert!(matches!(r, Err(ReadError::TooLarge(4096))));
+        // within the limit and without a limit
+        let (r, _d) = read(multipart_body(&[("document", Some("a.txt"), &big[..])]), Some(5000)).await;
+        assert_eq!(r.ok().unwrap().document.unwrap().size, 5000);
+        let (r, _d) = read(multipart_body(&[("document", Some("a.txt"), &big[..])]), None).await;
+        assert_eq!(r.ok().unwrap().document.unwrap().size, 5000);
+        assert!(declared_too_large(Some(10 * 1024 * 1024), Some(1024)));
+        assert!(!declared_too_large(Some(2048), Some(1024)), "fields and framing may add to the file size");
+        assert!(!declared_too_large(Some(u64::MAX), None) && !declared_too_large(None, Some(1)));
+        assert_eq!(too_large(7).status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // audit 2026-12 D: too little free space is a 507 without the server path
+        let low = pl_consumer::diskspace::LowSpace { path: "/srv/media".into(), available: 1, required: 2 };
+        let r = low_space(&low).into_response();
+        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE);
+        assert!(!low.public_message().contains("/srv/media"));
+    }
+
+    /// PR-240: every non-file part counts against Django's field limit, also empty ones.
+    #[tokio::test]
+    async fn text_fields_are_counted() {
+        let ok: Vec<(&str, Option<&str>, &[u8])> = (0..DATA_UPLOAD_MAX_NUMBER_FIELDS).map(|_| ("t", None, &b""[..])).collect();
+        let (r, _d) = read(multipart_body(&ok), None).await;
+        assert_eq!(r.ok().unwrap().fields.len(), DATA_UPLOAD_MAX_NUMBER_FIELDS);
+        let mut over = ok.clone();
+        over.push(("t", None, &b""[..]));
+        let (r, _d) = read(multipart_body(&over), None).await;
+        assert!(matches!(r, Err(ReadError::Suspicious("TooManyFieldsSent"))));
+    }
+
+    /// PR-261: related objects are looked up with the uploader's view rights, link targets with
+    /// the change right; custom fields have no owner.
+    #[test]
+    fn lookups_are_restricted_to_the_uploader() {
+        fn test_user(id: i64, is_superuser: bool) -> pl_authz::User {
+            pl_authz::User {
+                id,
+                username: format!("u{id}"),
+                password: String::new(),
+                first_name: String::new(),
+                last_name: String::new(),
+                email: String::new(),
+                is_active: true,
+                is_staff: false,
+                is_superuser,
+                last_login: None,
+                date_joined: chrono::Utc::now(),
+                groups: vec![],
+                permissions: Default::default(),
+            }
+        }
+        let user = test_user(7, false);
+        for table in ["documents_correspondent", "documents_documenttype", "documents_storagepath", "documents_tag"] {
+            let f = visible_filter(&user, table);
+            assert!(f.starts_with(" AND id IN (SELECT ") && f.contains("owner_id") && f.contains(table), "{table}: {f}");
+        }
+        assert_eq!(visible_filter(&user, "documents_customfield"), "");
+        let su = test_user(1, true);
+        assert!(!visible_filter(&su, "documents_tag").contains("owner_id"), "superusers see every object");
+    }
+
     #[test]
     fn helpers() {
         assert_eq!(sanitize_file_name("C:\\x\\a&amp;b.pdf").as_deref(), Some("a&b.pdf"));
@@ -1167,6 +1416,12 @@ mod tests {
         assert_eq!(integer_field("1.000", 0, ASN_MAX), Ok(1));
         assert_eq!(integer_field("1.5", 0, ASN_MAX), Err("A valid integer is required.".into()));
         assert!(integer_field(&"9".repeat(60), 0, ASN_MAX).unwrap_err().contains("less than"));
+        // The upload form stops at the largest storable ASN, not at upstream's 0xFFFFFFFF.
+        assert_eq!(integer_field("2147483647", 0, ASN_MAX_STORABLE), Ok(2_147_483_647));
+        assert_eq!(
+            integer_field("2147483648", 0, ASN_MAX_STORABLE),
+            Err("Ensure this value is less than or equal to 2147483647.".into())
+        );
         assert!(decimal_12_2("1234567890.12") && !decimal_12_2("12345678901") && !decimal_12_2("1.234") && !decimal_12_2("abc"));
         assert!(decimal_12_2("1e2") && !decimal_12_2("1e20") && decimal_12_2("0.00"));
         assert!(monetary_regex("GBP123.45") && monetary_regex("EUR-1.5") && !monetary_regex("EUR12"));

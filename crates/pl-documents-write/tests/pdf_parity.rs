@@ -78,7 +78,7 @@ fn task_log() -> PathBuf {
 async fn run_setup(case: &Value) {
     let mut c = sqlx::PgConnection::connect(&db_url()).await.expect("db");
     if let Some(sql) = case["setup_sql"].as_str() {
-        sqlx::raw_sql(sql).execute(&mut c).await.expect("setup sql");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut c).await.expect("setup sql");
     }
     for f in case["setup_files"].as_array().cloned().unwrap_or_default() {
         let doc = f["doc"].as_i64().expect("doc");
@@ -140,7 +140,7 @@ async fn capture_db(norm: &mut Norm) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for (table, order, drop) in TABLES {
         let sql = format!("SELECT to_jsonb(t) FROM {table} t ORDER BY {order}");
-        let rows: Vec<Value> = sqlx::query_scalar(&sql).fetch_all(&mut c).await.expect("capture");
+        let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).fetch_all(&mut c).await.expect("capture");
         let rows: Vec<Value> = rows
             .into_iter()
             .map(|mut r| {

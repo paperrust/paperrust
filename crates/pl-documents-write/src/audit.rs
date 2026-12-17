@@ -28,12 +28,27 @@ pub struct RequestMeta {
 }
 
 impl RequestMeta {
-    /// `AuditlogMiddleware._get_remote_addr/_get_remote_port` + `set_cid`.
+    /// `AuditlogMiddleware._get_remote_addr/_get_remote_port` + `set_cid` without any trusted
+    /// proxy: the TCP peer is the client, `X-Forwarded-*` is ignored (audit PR-305). Callers with
+    /// the configuration at hand use [`RequestMeta::for_state`].
     pub fn from_request(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Self {
+        Self::from_request_trusted(headers, peer, &[])
+    }
+
+    /// Audit PR-305 (contract "Known differences"): the address and port written to the audit log
+    /// are those of the TCP peer; `X-Forwarded-For` / `X-Forwarded-Port` count only when the peer
+    /// is one of `trusted_proxies` (`PAPERLESS_TRUSTED_PROXIES`), walked from the right
+    /// (`pl_core::client::audit_remote_trusted`). Upstream takes the headers from anyone.
+    pub fn from_request_trusted(headers: &HeaderMap, peer: Option<std::net::SocketAddr>, trusted_proxies: &[String]) -> Self {
         let header = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
         // Review M4/M5: centrally in pl-core – only a valid IP / port 0..=65535, otherwise NULL.
-        let (remote_addr, remote_port) = pl_core::client::audit_remote(headers, peer);
+        let (remote_addr, remote_port) = pl_core::client::audit_remote_trusted(headers, peer, trusted_proxies);
         RequestMeta { remote_addr, remote_port, cid: header("x-correlation-id") }
+    }
+
+    /// [`RequestMeta::from_request_trusted`] with the proxy list of the running configuration.
+    pub fn for_state(state: &pl_core::AppState, headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Self {
+        Self::from_request_trusted(headers, peer, &state.config().trusted_proxies)
     }
 }
 
@@ -75,7 +90,7 @@ pub async fn snapshot(conn: &mut PgConnection, ids: &[i64], what: Snapshot) -> R
                 .order_by(a("tag_id"), Order::Asc)
                 .to_owned();
             let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-            let rows: Vec<(i32, i32)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+            let rows: Vec<(i32, i32)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
             for (doc, tag) in rows {
                 if let Some(Value::Array(list)) = out.get_mut(&i64::from(doc)) {
                     list.push(json!(tag));
@@ -120,12 +135,12 @@ pub async fn snapshot(conn: &mut PgConnection, ids: &[i64], what: Snapshot) -> R
                 .to_owned();
             let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
             if col == "checksum" {
-                let rows: Vec<(i32, Option<String>)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+                let rows: Vec<(i32, Option<String>)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
                 for (id, v) in rows {
                     out.insert(i64::from(id), json!(v));
                 }
             } else {
-                let rows: Vec<(i32, Option<i32>)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+                let rows: Vec<(i32, Option<i32>)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
                 for (id, v) in rows {
                     out.insert(i64::from(id), json!(v));
                 }
@@ -179,7 +194,7 @@ pub async fn log_bulk_edit(
         .order_by((a("d"), a("created")), Order::Desc)
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let docs: Vec<(i32, NaiveDate, Option<String>, String)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+    let docs: Vec<(i32, NaiveDate, Option<String>, String)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
 
     let now = Utc::now();
     for (id, created, corr, title) in docs {
@@ -227,7 +242,7 @@ pub async fn log_bulk_edit(
         ])
         .map_err(|e| ApiError::Uncaught(format!("sea-query: {e}")))?;
         let (sql, values) = ins.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -243,16 +258,33 @@ mod tests {
         assert_eq!(document_repr(d, None, ""), "2024-03-05");
     }
 
+    /// Audit PR-305: forwarding headers count only from a trusted proxy; a direct client cannot
+    /// set the origin recorded in the audit log.
     #[test]
-    fn remote_addr_from_xff() {
+    fn remote_addr_only_from_trusted_proxy() {
+        let peer: std::net::SocketAddr = "192.0.2.10:55000".parse().unwrap();
+        let proxies = vec!["192.0.2.10".to_string()];
         let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "10.0.0.1:443, 1.2.3.4".parse().unwrap());
+        h.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
         h.insert("x-forwarded-port", "8443".parse().unwrap());
-        let m = RequestMeta::from_request(&h, None);
-        assert_eq!(m.remote_addr.as_deref(), Some("10.0.0.1"));
-        assert_eq!(m.remote_port, Some(8443));
+        // direct connection (no proxy configured): headers are ignored, the peer is recorded
+        let m = RequestMeta::from_request(&h, Some(peer));
+        assert_eq!(m.remote_addr.as_deref(), Some("192.0.2.10"));
+        assert_eq!(m.remote_port, None);
+        let m = RequestMeta::from_request_trusted(&h, Some(peer), &["198.51.100.1".to_string()]);
+        assert_eq!((m.remote_addr.as_deref(), m.remote_port), (Some("192.0.2.10"), None));
+        // no peer known and no proxy: nothing is taken from the headers
+        assert_eq!(RequestMeta::from_request(&h, None).remote_addr, None);
+        // through the trusted proxy: the forwarded client and port are recorded
+        let m = RequestMeta::from_request_trusted(&h, Some(peer), &proxies);
+        assert_eq!((m.remote_addr.as_deref(), m.remote_port), (Some("203.0.113.7"), Some(8443)));
+        // a client-supplied entry left of the real client is not believed
         let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "[::1]:80".parse().unwrap());
-        assert_eq!(RequestMeta::from_request(&h, None).remote_addr.as_deref(), Some("::1"));
+        h.insert("x-forwarded-for", "10.9.9.9, 203.0.113.7".parse().unwrap());
+        assert_eq!(RequestMeta::from_request_trusted(&h, Some(peer), &proxies).remote_addr.as_deref(), Some("203.0.113.7"));
+        // the correlation id is independent of the proxy rule
+        let mut h = HeaderMap::new();
+        h.insert("x-correlation-id", "abc".parse().unwrap());
+        assert_eq!(RequestMeta::from_request(&h, None).cid.as_deref(), Some("abc"));
     }
 }

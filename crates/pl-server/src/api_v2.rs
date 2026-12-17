@@ -49,7 +49,8 @@ pub fn legacy_router(state: &AppState) -> Router {
     for (path, mr) in grouped {
         router = router.route(path, mr);
     }
-    let authz = pl_authz::Authz::new(state.db().clone(), pl_authz::AuthConfig::from_core(state.config()));
+    // PR-239: failed Basic logins are counted in the shared cache, across server processes.
+    let authz = pl_authz::Authz::new(state.db().clone(), pl_authz::AuthConfig::from_core(state.config())).with_cache(state.clone());
     router
         .with_state(state.clone())
         .layer(axum::Extension(authz))
@@ -91,6 +92,11 @@ fn feed_error(e: pl_sync::SyncError) -> pl_domain::DomainError {
 impl pl_domain::ChangeFeed for SyncFeed {
     fn meta(&self) -> pl_domain::BoxFut<'_, pl_domain::repo::FeedMeta> {
         Box::pin(async move {
+            // PR-166: after `manage sync disable` the log no longer follows the data; report the
+            // feed as absent so `GET /server` stops advertising `sync`.
+            if !pl_sync::enabled(&self.pool).await.map_err(feed_error)? {
+                return Err(pl_domain::DomainError::NotInstalled("sync capture (switched off)"));
+            }
             let m = pl_sync::read_meta(&self.pool).await.map_err(feed_error)?;
             let last_seq = pl_sync::last_seq(&self.pool).await.map_err(feed_error)?;
             Ok(pl_domain::repo::FeedMeta { server_uuid: m.server_uuid, perm_epoch: m.perm_epoch, min_cursor: m.min_cursor, last_seq })
@@ -100,12 +106,14 @@ impl pl_domain::ChangeFeed for SyncFeed {
     fn changes<'a>(
         &'a self,
         after: Option<i64>,
+        floor: Option<i64>,
         limit: i64,
         kinds: Option<&'a [pl_domain::Kind]>,
     ) -> pl_domain::BoxFut<'a, pl_domain::repo::FeedPage> {
         Box::pin(async move {
             let kinds: Option<Vec<pl_sync::Kind>> = kinds.map(|ks| ks.iter().filter_map(|k| pl_sync::Kind::from_code(k.code())).collect());
-            let page = pl_sync::changes(&self.pool, after, limit, kinds.as_deref()).await.map_err(feed_error)?;
+            // Lean finding Sync S-2: a bootstrap continuation cursor carries its floor
+            let page = pl_sync::changes_with_floor(&self.pool, after, floor, limit, kinds.as_deref()).await.map_err(feed_error)?;
             let entries = page
                 .changes
                 .into_iter()

@@ -155,7 +155,7 @@ pub async fn record_pending<'e, E: sqlx::PgExecutor<'e>>(
         ])?
         .on_conflict(OnConflict::column(c("task_id")).do_nothing().to_owned());
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(executor).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(executor).await?;
     Ok(true)
 }
 
@@ -174,7 +174,7 @@ pub async fn mark_started<'e, E: sqlx::PgExecutor<'e>>(
         .values([(c("status"), "started".into()), (c("date_started"), now.into())])
         .and_where(Expr::col(c("task_id")).eq(task_id))
         .build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(executor).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(executor).await?;
     Ok(())
 }
 
@@ -188,7 +188,7 @@ async fn load_dates(conn: &mut sqlx::PgConnection, task_id: &str) -> Result<Opti
         .from(t())
         .and_where(Expr::col(c("task_id")).eq(task_id))
         .build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_optional(&mut *conn).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *conn).await?;
     Ok(match row {
         Some(r) => Some((r.try_get("date_started")?, r.try_get("date_created")?)),
         None => None,
@@ -226,7 +226,7 @@ pub async fn mark_success(
     }
     q.value(c("status"), status).and_where(Expr::col(c("task_id")).eq(task_id));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -268,7 +268,7 @@ pub async fn mark_failure(
     }
     q.and_where(Expr::col(c("task_id")).eq(task_id));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -314,7 +314,7 @@ pub async fn mark_revoked<'e, E: sqlx::PgExecutor<'e>>(
         ])
         .and_where(Expr::col(c("task_id")).eq(task_id))
         .build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(executor).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(executor).await?;
     Ok(())
 }
 

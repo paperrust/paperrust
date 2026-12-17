@@ -28,6 +28,29 @@ pub enum ReprocessOutcome {
     Failed(String),
 }
 
+impl ReprocessOutcome {
+    /// PR-330: the outcome as the result of a job. `Updated` is the only success; `NoParser` and
+    /// `Failed` come back as an error text (the two stay distinguishable through [`Self::kind`]).
+    /// The task/command that runs the reprocessing uses this to report failure, where upstream
+    /// only logs and reports success.
+    pub fn into_result(self) -> Result<(), String> {
+        match self {
+            ReprocessOutcome::Updated => Ok(()),
+            ReprocessOutcome::NoParser => Err("No parser found for the type of this document; it was not reprocessed.".into()),
+            ReprocessOutcome::Failed(e) => Err(e),
+        }
+    }
+
+    /// Short machine-readable name of the outcome: `updated`, `no_parser`, `failed`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ReprocessOutcome::Updated => "updated",
+            ReprocessOutcome::NoParser => "no_parser",
+            ReprocessOutcome::Failed(_) => "failed",
+        }
+    }
+}
+
 /// Errors that make the task fail upstream (`Document.objects.get` outside the try).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReprocessError {
@@ -102,7 +125,8 @@ impl Consumer {
                 _ => return Err(ReprocessError::DoesNotExist),
             }
         };
-        let source = files::source_path(&self.settings, &document);
+        // audit PR-123: never parse a file that a link below ORIGINALS_DIR leads to from outside
+        let source = files::source_path_for_read(&self.settings, &document);
         let mime_type = document.mime_type.clone();
         let original_filename = document.original_filename.clone().unwrap_or_default();
         let allow_remote = remote_ocr || self.remote_ocr_by_default;
@@ -121,6 +145,27 @@ impl Consumer {
                 tracing::error!(target: "paperless.tasks", "Error while parsing document {repr} (ID: {document_id}): {e}");
                 Ok(ReprocessOutcome::Failed(e))
             }
+        }
+    }
+
+    /// PR-329: after a failed `COMMIT` of the reprocessing - did it take effect anyway?
+    /// `Some(true)`: the row carries this run's text and archive (name, checksum); `Some(false)`:
+    /// it does not (if old and new state are the same in these columns the answer does not matter,
+    /// both sets of files fit); `None`: the database cannot be asked right now.
+    async fn reprocess_committed(&self, document_id: i64, text: &str, archive: Option<&(String, String)>) -> Option<bool> {
+        type Row = (String, Option<String>, Option<String>);
+        let row: Result<Option<Row>, sqlx::Error> = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sqlx::query_as("SELECT content, archive_filename, archive_checksum FROM documents_document WHERE id = $1")
+                .bind(document_id as i32)
+                .fetch_optional(&self.pool),
+        )
+        .await
+        .ok()?;
+        match row {
+            Ok(Some(stored)) => Some(row_is_new_state(&stored, text, archive)),
+            Ok(None) => Some(false),
+            Err(_) => None,
         }
     }
 
@@ -177,7 +222,10 @@ impl Consumer {
         };
         let mut text_opt = parsed.text.clone();
         // PaperRust: AI text recognition (chosen, "always" or little text); page count as stored
-        self.apply_vision(ai_ocr, source, &mime_type, parsed.archive_path.as_deref(), &mut text_opt, document.page_count).await;
+        let ptmp = work.path.join("parser");
+        let transcript = self
+            .apply_vision(ai_ocr, source, &mime_type, parsed.archive_path.as_deref(), Some(&ptmp), &mut text_opt, document.page_count)
+            .await;
         let text = text_opt.unwrap_or_default();
         let archive = parsed.archive_path.clone().filter(|p| p.is_file());
         let audit = AuditLog { enabled: self.settings.audit_log_enabled, actor_id: None };
@@ -193,6 +241,11 @@ impl Consumer {
             document_repr(&crate::audit::CreatedAttr::Date(old.created), corr.as_deref(), &old.title)
         };
         let mut new_archive_filename: Option<String> = None;
+        // (name, checksum) of the new archive, for the check after an unclear commit (PR-329)
+        let mut new_archive: Option<(String, String)> = None;
+        // PR-331: a changed text or archive version gets a new `modified` in the same transaction
+        // (upstream leaves it; time-based clients then miss the change).
+        let modified = now_micros();
         if let Some(a) = &archive {
             let checksum = compute_checksum(a)?;
             // generate_unique_filename(document, archive_filename=True) with the instance from the start
@@ -202,23 +255,33 @@ impl Consumer {
                 files::join(&archive_dir, rel).exists()
             })
             .map_err(|e| Fail(format!("{e:?}")))?;
-            sqlx::query("UPDATE documents_document SET archive_checksum = $2, content = $3, archive_filename = $4 WHERE id = $1")
-                .bind(document.id as i32)
-                .bind(&checksum)
-                .bind(&text)
-                .bind(&name)
-                .execute(&mut *tx)
-                .await?;
+            let changed = version_changed(&old.content, &text, old.archive_checksum.as_deref(), Some(&checksum));
+            sqlx::query(
+                "UPDATE documents_document SET archive_checksum = $2, content = $3, archive_filename = $4, \
+                 modified = CASE WHEN $5 THEN $6 ELSE modified END WHERE id = $1",
+            )
+            .bind(document.id as i32)
+            .bind(&checksum)
+            .bind(&text)
+            .bind(&name)
+            .bind(changed)
+            .bind(modified)
+            .execute(&mut *tx)
+            .await?;
             let mut changes = Map::new();
             changes.insert("content".into(), json!([old.content, text]));
             changes.insert("archive_checksum".into(), json!([old.archive_checksum, checksum]));
             changes.insert("archive_filename".into(), json!([old.archive_filename, name]));
             log_update_content(&mut tx, &audit, document.id, &old_repr, changes).await?;
+            new_archive = Some((name.clone(), checksum.clone()));
             new_archive_filename = Some(name);
         } else {
-            sqlx::query("UPDATE documents_document SET content = $2 WHERE id = $1")
+            let changed = version_changed(&old.content, &text, None, None);
+            sqlx::query("UPDATE documents_document SET content = $2, modified = CASE WHEN $3 THEN $4 ELSE modified END WHERE id = $1")
                 .bind(document.id as i32)
                 .bind(&text)
+                .bind(changed)
+                .bind(modified)
                 .execute(&mut *tx)
                 .await?;
             let mut changes = Map::new();
@@ -243,21 +306,67 @@ impl Consumer {
                 .execute(&mut *tx)
                 .await?;
         }
+        // PaperRust (audit PR-325/PR-326/PR-327): transcript and "KI-Abschrift" label of this run in
+        // the transaction of its text - also without AI text (`None` retires the label of an
+        // earlier AI run). Before MEDIA_LOCK (never wait for a database lock under it); the row of
+        // the document is already locked by the UPDATE above, so two runs of one document queue
+        // there and not on the per-document transcript lock. An error leaves the transaction
+        // unusable: it is dropped (rolled back), no file was touched yet.
+        self.record_vision_tx(&mut tx, document.id, transcript.as_ref()).await.map_err(Fail)?;
+        // PR-329: the new archive/thumbnail replace the old ones only together with the commit.
+        // The previous files are set aside first; if anything after the move fails and the
+        // database kept the old state, they are put back. The media lock is held until then.
         {
             let _lock = MediaLock::acquire(&self.settings.media_lock()).await?;
-            if let (Some(a), Some(name)) = (&archive, &new_archive_filename) {
-                // document.archive_path (archive_filename of the instance was set)
-                let target = files::join(&self.settings.archive_dir, name);
-                pl_templating::create_source_path_directory(&target)?;
-                move_file(a, &target)?;
+            let mut swaps = MediaSwaps::default();
+            let moved: Result<(), Fail> = async {
+                if let (Some(a), Some(name)) = (&archive, &new_archive_filename) {
+                    // document.archive_path (archive_filename of the instance was set)
+                    let target = files::join(&self.settings.archive_dir, name);
+                    pl_templating::create_source_path_directory(&target)?;
+                    swaps.replace(a, &target)?;
+                }
+                let thumb_target = self.settings.thumbnail_path(document.id);
+                if let Some(p) = thumb_target.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                swaps.replace(&thumbnail, &thumb_target)?;
+                // PaperRust: incomplete-text note follows the new text (set, or removed when now complete)
+                match parsed.truncation.as_deref() {
+                    Some(m) => crate::system_note::set_truncation(&mut tx, document.id, m).await?,
+                    None => crate::system_note::clear_truncation(&mut tx, document.id).await?,
+                }
+                Ok(())
             }
-            let thumb_target = self.settings.thumbnail_path(document.id);
-            if let Some(p) = thumb_target.parent() {
-                std::fs::create_dir_all(p)?;
+            .await;
+            if let Err(e) = moved {
+                // nothing committed: the database still describes the previous files
+                let _ = tx.rollback().await;
+                swaps.rollback();
+                return Err(e);
             }
-            move_file(&thumbnail, &thumb_target)?;
+            if let Err(e) = tx.commit().await {
+                // The commit may or may not have reached the database (lost connection): ask it.
+                match self.reprocess_committed(document.id, &text, new_archive.as_ref()).await {
+                    Some(true) => swaps.commit(),
+                    Some(false) => swaps.rollback(),
+                    None => {
+                        let kept = swaps.keep_for_later();
+                        tracing::error!(
+                            target: "paperless.tasks",
+                            "Document {}: outcome of the reprocessing commit is unknown ({e}); new files are in place, the previous ones are kept as {:?} for a manual check",
+                            document.id,
+                            kept
+                        );
+                    }
+                }
+                return Err(Fail(e.to_string()));
+            }
+            swaps.commit();
         }
-        tx.commit().await?;
+        // PaperRust: AI transcript and "KI-Abschrift" note before the index update (notes are indexed)
+        // - only for a vision service that could not record it inside the transaction above.
+        self.record_vision(document.id, transcript).await;
 
         // document.refresh_from_db()
         let mut conn = self.pool.acquire().await?;
@@ -285,6 +394,75 @@ impl Consumer {
         }
         drop(work);
         Ok(())
+    }
+}
+
+/// PR-331: whether the reprocessing produced another text or archive version than stored.
+fn version_changed(old_text: &str, new_text: &str, old_archive_checksum: Option<&str>, new_archive_checksum: Option<&str>) -> bool {
+    old_text != new_text || (new_archive_checksum.is_some() && old_archive_checksum != new_archive_checksum)
+}
+
+/// PR-329: whether a stored row (content, archive_filename, archive_checksum) is the state this
+/// reprocessing run wrote.
+fn row_is_new_state(stored: &(String, Option<String>, Option<String>), text: &str, archive: Option<&(String, String)>) -> bool {
+    let (content, name, checksum) = stored;
+    content == text && archive.is_none_or(|(n, c)| name.as_deref() == Some(n.as_str()) && checksum.as_deref() == Some(c.as_str()))
+}
+
+/// PR-329: files put in place by a reprocessing run, each with the file it replaced (set aside
+/// next to it as `.<name>.<id>.bak`). `rollback` restores the previous files, `commit` drops them.
+#[derive(Default)]
+struct MediaSwaps {
+    done: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl MediaSwaps {
+    /// Moves `src` to `target`; an existing `target` is set aside first and comes back if the
+    /// move fails.
+    fn replace(&mut self, src: &Path, target: &Path) -> std::io::Result<()> {
+        let backup = if target.is_file() {
+            let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let b = target.with_file_name(format!(".{name}.{}.bak", uuid::Uuid::new_v4().simple()));
+            std::fs::rename(target, &b)?;
+            Some(b)
+        } else {
+            None
+        };
+        if let Err(e) = move_file(src, target) {
+            let _ = std::fs::remove_file(target);
+            if let Some(b) = &backup {
+                let _ = std::fs::rename(b, target);
+            }
+            return Err(e);
+        }
+        self.done.push((target.to_path_buf(), backup));
+        Ok(())
+    }
+
+    /// The database kept the old state: remove the new files, put the previous ones back.
+    fn rollback(self) {
+        for (target, backup) in self.done.into_iter().rev() {
+            let _ = std::fs::remove_file(&target);
+            if let Some(b) = backup
+                && let Err(e) = std::fs::rename(&b, &target)
+            {
+                tracing::error!(target: "paperless.tasks", "Could not restore {} from {}: {e}", target.display(), b.display());
+            }
+        }
+    }
+
+    /// The database has the new state: the previous files are no longer needed.
+    fn commit(self) {
+        for (_, backup) in self.done {
+            if let Some(b) = backup {
+                let _ = std::fs::remove_file(b);
+            }
+        }
+    }
+
+    /// Outcome unknown: leave new and previous files; returns the kept previous files.
+    fn keep_for_later(self) -> Vec<PathBuf> {
+        self.done.into_iter().filter_map(|(_, b)| b).collect()
     }
 }
 
@@ -338,5 +516,96 @@ fn read_barcodes_for_reprocess(
             tracing::warn!(target: "paperless.tasks", "Could not read barcodes of document {repr}: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-329: a rollback brings back the previous archive and thumbnail byte for byte; a commit
+    /// drops the set-aside copies; nothing but the targets is left in the folder.
+    #[test]
+    fn media_swaps_restore_previous_files() {
+        let t = tempfile::tempdir().unwrap();
+        let archive = t.path().join("archive").join("0000001.pdf");
+        let thumb = t.path().join("thumb").join("0000001.webp");
+        for (p, old) in [(&archive, b"old archive".as_slice()), (&thumb, b"old thumb".as_slice())] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, old).unwrap();
+        }
+        let new = |name: &str, bytes: &[u8]| {
+            let p = t.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        // rolled back transaction
+        let mut swaps = MediaSwaps::default();
+        swaps.replace(&new("a1", b"new archive"), &archive).unwrap();
+        swaps.replace(&new("t1", b"new thumb"), &thumb).unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), b"new archive");
+        swaps.rollback();
+        assert_eq!(std::fs::read(&archive).unwrap(), b"old archive");
+        assert_eq!(std::fs::read(&thumb).unwrap(), b"old thumb");
+        assert_eq!(std::fs::read_dir(archive.parent().unwrap()).unwrap().count(), 1);
+        // committed transaction
+        let mut swaps = MediaSwaps::default();
+        swaps.replace(&new("a2", b"new archive"), &archive).unwrap();
+        swaps.replace(&new("t2", b"new thumb"), &thumb).unwrap();
+        swaps.commit();
+        assert_eq!(std::fs::read(&archive).unwrap(), b"new archive");
+        assert_eq!(std::fs::read(&thumb).unwrap(), b"new thumb");
+        assert_eq!(std::fs::read_dir(archive.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(thumb.parent().unwrap()).unwrap().count(), 1);
+        // no previous file: rollback removes the new one
+        let fresh = t.path().join("archive").join("0000002.pdf");
+        let mut swaps = MediaSwaps::default();
+        swaps.replace(&new("a3", b"x"), &fresh).unwrap();
+        swaps.rollback();
+        assert!(!fresh.exists());
+        // a failing move leaves the previous file in place
+        let mut swaps = MediaSwaps::default();
+        assert!(swaps.replace(&t.path().join("missing"), &archive).is_err());
+        assert_eq!(std::fs::read(&archive).unwrap(), b"new archive");
+        // unknown outcome: both kept, the previous one is reported
+        let mut swaps = MediaSwaps::default();
+        swaps.replace(&new("a4", b"newest"), &archive).unwrap();
+        let kept = swaps.keep_for_later();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"new archive");
+        assert_eq!(std::fs::read(&archive).unwrap(), b"newest");
+    }
+
+    /// PR-329: telling a committed from a rolled back reprocessing by the stored row.
+    #[test]
+    fn committed_state_is_recognized() {
+        let new_archive = ("a/new.pdf".to_string(), "c2".to_string());
+        let stored = |c: &str, n: Option<&str>, s: Option<&str>| (c.to_string(), n.map(str::to_string), s.map(str::to_string));
+        assert!(row_is_new_state(&stored("new", Some("a/new.pdf"), Some("c2")), "new", Some(&new_archive)));
+        assert!(!row_is_new_state(&stored("old", Some("a/old.pdf"), Some("c1")), "new", Some(&new_archive)));
+        assert!(!row_is_new_state(&stored("new", Some("a/old.pdf"), Some("c2")), "new", Some(&new_archive)));
+        assert!(row_is_new_state(&stored("new", None, None), "new", None));
+        assert!(!row_is_new_state(&stored("old", None, None), "new", None));
+    }
+
+    /// PR-331: `modified` moves exactly when text or archive version changed.
+    #[test]
+    fn modified_follows_real_changes() {
+        assert!(!version_changed("same", "same", None, None));
+        assert!(version_changed("old", "new", None, None));
+        assert!(!version_changed("same", "same", Some("c1"), Some("c1")));
+        assert!(version_changed("same", "same", Some("c1"), Some("c2")));
+        assert!(version_changed("same", "same", None, Some("c2")));
+    }
+
+    /// PR-330: only `Updated` is a success for the caller; the other two stay distinguishable.
+    #[test]
+    fn outcome_as_job_result() {
+        assert_eq!(ReprocessOutcome::Updated.into_result(), Ok(()));
+        assert_eq!(ReprocessOutcome::Failed("boom".into()).into_result(), Err("boom".into()));
+        assert!(ReprocessOutcome::NoParser.into_result().is_err());
+        assert_eq!(ReprocessOutcome::NoParser.kind(), "no_parser");
+        assert_eq!(ReprocessOutcome::Failed(String::new()).kind(), "failed");
+        assert_eq!(ReprocessOutcome::Updated.kind(), "updated");
     }
 }

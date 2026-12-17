@@ -168,6 +168,29 @@ impl LightUi {
         }
     }
 
+    /// Audit PR-286: with `PAPERLESS_FORCE_SCRIPT_NAME` the browser reaches the UI below
+    /// `<script name>/rs/app/`, but the Vite build references its files with the absolute base
+    /// `/rs/app/…`. Rewrites these references in the entry pages (`index.html`, `m.html`): every
+    /// quoted or parenthesised value that starts with `/rs/app/` gets the script name in front.
+    /// Like [`Self::inject_head`] this drops the precompressed variants and renews the ETag.
+    pub fn apply_script_name(&mut self, script_name: &str) {
+        if script_name.is_empty() {
+            return;
+        }
+        for name in ["index.html", MODERN_ENTRY] {
+            let Some(a) = self.files.get_mut(name) else { continue };
+            let Some(cur) = a.variants[0].bytes() else { continue };
+            let html = String::from_utf8_lossy(cur).into_owned();
+            let out = prefix_asset_paths(&html, script_name);
+            if out == html {
+                continue;
+            }
+            let plain = out.into_bytes();
+            a.etag = format!("\"{:016x}-{:x}\"", fnv64(&plain), plain.len());
+            a.variants = vec![Variant::loaded(None, plain)];
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.files.len()
     }
@@ -175,6 +198,21 @@ impl LightUi {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
+}
+
+/// `"/rs/app/…`, `'/rs/app/…` and `(/rs/app/…` (attribute values, inline `url(…)`) →
+/// `<script name>/rs/app/…`. References that already carry the script name are left alone.
+pub fn prefix_asset_paths(html: &str, script_name: &str) -> String {
+    let mut out = html.to_string();
+    for open in ['"', '\'', '('] {
+        out = out.replace(&format!("{open}{PREFIX}/"), &format!("{open}{script_name}{PREFIX}/"));
+    }
+    out
+}
+
+/// `path` as the browser must request it: below the script name of this process, if one is set.
+fn external(script_name: Option<&str>, path: &str) -> String {
+    format!("{}{path}", script_name.unwrap_or(""))
 }
 
 /// Directory per configuration; `None` = switched off.
@@ -305,8 +343,14 @@ fn serve(a: &Asset, method: &Method, req: &HeaderMap) -> Response {
 }
 
 fn login_redirect(path_and_query: &str) -> Response {
+    login_redirect_under(crate::serve::script_name(), path_and_query)
+}
+
+/// [`login_redirect`] for an explicit script name (audit PR-286): both the login page and the
+/// `next` target are addressed as the browser sees them.
+fn login_redirect_under(script_name: Option<&str>, path_and_query: &str) -> Response {
     // like `encodeURIComponent` (Angular/light UI)
-    let next: String = path_and_query
+    let next: String = external(script_name, path_and_query)
         .bytes()
         .map(|c| match c {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => {
@@ -317,7 +361,7 @@ fn login_redirect(path_and_query: &str) -> Response {
         .collect();
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::FOUND;
-    if let Ok(v) = HeaderValue::from_str(&format!("/accounts/login/?next={next}")) {
+    if let Ok(v) = HeaderValue::from_str(&format!("{}?next={next}", external(script_name, "/accounts/login/"))) {
         r.headers_mut().insert(header::LOCATION, v);
     }
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -335,7 +379,9 @@ async fn handle(ui: Arc<LightUi>, state: AppState, req: Request) -> Response {
     if path == PREFIX {
         let mut r = Response::new(Body::empty());
         *r.status_mut() = StatusCode::MOVED_PERMANENTLY;
-        r.headers_mut().insert(header::LOCATION, HeaderValue::from_static("/rs/app/"));
+        if let Ok(v) = HeaderValue::from_str(&external(crate::serve::script_name(), "/rs/app/")) {
+            r.headers_mut().insert(header::LOCATION, v);
+        }
         return r;
     }
     let rel = path.strip_prefix(PREFIX).unwrap_or("").trim_start_matches('/');
@@ -379,11 +425,18 @@ pub fn legacy_location(raw_path: &str, raw_query: Option<&str>) -> String {
     }
 }
 
-/// `302` to [`legacy_location`].
+/// [`legacy_location`] as the browser must request it (audit PR-286): with
+/// `PAPERLESS_FORCE_SCRIPT_NAME` the target is `<script name>/rs/app/…` (`raw_path` is the path
+/// after the script name was stripped from the request).
+pub fn legacy_location_under(script_name: Option<&str>, raw_path: &str, raw_query: Option<&str>) -> String {
+    external(script_name, &legacy_location(raw_path, raw_query))
+}
+
+/// `302` to [`legacy_location_under`] with the script name of this process.
 pub fn legacy_redirect(raw_path: &str, raw_query: Option<&str>) -> Response {
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::FOUND;
-    if let Ok(v) = HeaderValue::from_str(&legacy_location(raw_path, raw_query)) {
+    if let Ok(v) = HeaderValue::from_str(&legacy_location_under(crate::serve::script_name(), raw_path, raw_query)) {
         r.headers_mut().insert(header::LOCATION, v);
     }
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -564,6 +617,42 @@ mod tests {
         let r = legacy_redirect("/view/4", None);
         assert_eq!(r.status(), 302);
         assert_eq!(r.headers()[header::LOCATION], "/rs/app/view/4");
+    }
+
+    /// PR-286: below a script name the entry pages reference their files below it, and the
+    /// redirects the UI produces stay below it too.
+    #[test]
+    fn script_name_applies_to_asset_paths_and_redirects() {
+        let d = dist();
+        let page = "<html><head><script type=\"module\" src=\"/rs/app/assets/index-abc.js\"></script>\
+                    <link rel='stylesheet' href='/rs/app/assets/index-abc.css'><style>a{background:url(/rs/app/assets/x.svg)}</style>\
+                    </head><body><a href=\"/api/\">api</a></body></html>";
+        std::fs::write(d.path().join("index.html"), page).unwrap();
+        std::fs::write(d.path().join("m.html"), page).unwrap();
+        let mut ui = LightUi::scan(d.path()).unwrap();
+        let before = ui.files["index.html"].etag.clone();
+        ui.apply_script_name("/docs");
+        for entry in ["index.html", MODERN_ENTRY] {
+            let a = &ui.files[entry];
+            assert_eq!(a.variants.len(), 1, "stale precompressed variant dropped");
+            let body = String::from_utf8(a.variants[0].bytes().unwrap().to_vec()).unwrap();
+            assert!(body.contains("src=\"/docs/rs/app/assets/index-abc.js\""), "{body}");
+            assert!(body.contains("href='/docs/rs/app/assets/index-abc.css'"));
+            assert!(body.contains("url(/docs/rs/app/assets/x.svg)"));
+            assert!(body.contains("href=\"/api/\""), "other paths untouched");
+            assert!(!body.contains("\"/rs/app/"));
+        }
+        assert_ne!(ui.files["index.html"].etag, before);
+        // applying it twice, or with an empty name, changes nothing more
+        let once = ui.files["index.html"].etag.clone();
+        ui.apply_script_name("");
+        assert_eq!(ui.files["index.html"].etag, once);
+        assert_eq!(prefix_asset_paths("x=\"/docs/rs/app/a.js\"", "/docs"), "x=\"/docs/rs/app/a.js\"");
+
+        assert_eq!(legacy_location_under(Some("/docs"), "/documents/12", Some("a=1")), "/docs/rs/app/documents/12?a=1");
+        assert_eq!(legacy_location_under(None, "/", None), "/rs/app/");
+        let r = login_redirect_under(Some("/docs"), "/rs/app/documents?tags=1");
+        assert_eq!(r.headers()[header::LOCATION], "/docs/accounts/login/?next=%2Fdocs%2Frs%2Fapp%2Fdocuments%3Ftags%3D1");
     }
 
     #[test]

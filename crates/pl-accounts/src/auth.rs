@@ -34,52 +34,87 @@ pub enum Authenticated {
 /// Afterwards Django computes `_auth_user_hash` in `login()` from the *new* hash; if
 /// `u.password` stayed old, the session hash would not match the DB after a rehash (e.g. salt with < 128 bit
 /// entropy) and the next request would discard the session (flush → 401).
+///
+/// DoS audit 2026-12: hash runs go through the bounded hashing slots of pl-authz
+/// (`hashers::verify_password_gated`); when they stay full the request gets a 503 page.
 async fn check_password_with_setter(db: &PgPool, u: &mut User, password: &str) -> R<bool> {
-    let (pw, enc) = (password.to_string(), u.password.clone());
-    let v = tokio::task::spawn_blocking(move || hashers::verify_password(&pw, &enc)).await?;
+    let v = hashers::verify_password_gated(password, &u.password).await?;
     if v.is_correct && v.must_update {
-        let pw = password.to_string();
-        let new = tokio::task::spawn_blocking(move || hashers::make_password(&pw)).await?;
-        user::update_password(db, u.id, &new).await?;
-        u.password = new;
+        let new = hashers::make_password_gated(password).await?;
+        // PR-019: replace only the hash that was verified. If the password was changed meanwhile
+        // (reset, profile, admin), the stored newer hash stays and the object keeps the hash it
+        // was checked against, so the session hash computed from it no longer matches the DB.
+        if user::update_password_if_unchanged(db, u.id, &u.password, &new).await? {
+            u.password = new;
+        }
     }
     Ok(v.is_correct)
 }
 
-async fn dummy(password: &str) {
-    let pw = password.to_string();
-    let _ = tokio::task::spawn_blocking(move || hashers::dummy_hash(&pw)).await;
+async fn dummy(password: &str) -> R<()> {
+    match hashers::dummy_hash_gated(password).await {
+        Ok(()) => Ok(()),
+        Err(hashers::HashError::Busy) => Err(hashers::HashError::Busy.into()),
+        // a failed dummy run changes nothing about the result (no account was checked)
+        Err(hashers::HashError::Failed(e)) => {
+            tracing::warn!(target: "pl_accounts", error = %e, "dummy hash failed");
+            Ok(())
+        }
+    }
+}
+
+/// Should the allauth step check `found` itself, or reuse the ModelBackend result for the same
+/// row? `exact`: id and result of the ModelBackend check. `Some(result)` = reuse.
+fn reuse_exact_result(found: i64, exact: Option<(i64, bool)>) -> Option<bool> {
+    exact.filter(|(id, _)| *id == found).map(|(_, ok)| ok)
 }
 
 /// `django.contrib.auth.authenticate(username=, password=)` with paperless' backends
 /// (guardian without effect, ModelBackend, allauth) + allauth stash for inactive users.
 /// `client`: request data for the failed-login log (client IP as in ipware).
+///
+/// DoS audit 2026-12: exactly one hash run per attempt whenever at most one account matches
+/// (upstream: two – ModelBackend and allauth check the same row, or two dummy hashes for an
+/// unknown name). The allauth step reuses the ModelBackend result for the same row; a dummy hash
+/// runs once, only when no real check ran. Known and unknown names keep the same response time.
 pub async fn authenticate(db: &PgPool, username: &str, password: &str, client: &FailedLoginClient<'_>) -> R<Authenticated> {
+    let mut hashed = false;
+    let mut exact = None;
     // ModelBackend
-    match user::load_user_by_username(db, username).await? {
-        None => dummy(password).await,
-        Some(mut u) => {
-            if check_password_with_setter(db, &mut u, password).await? && u.is_active {
-                return Ok(Authenticated::Active(u, MODEL_BACKEND));
-            }
+    if let Some(mut u) = user::load_user_by_username(db, username).await? {
+        hashed = true;
+        let ok = check_password_with_setter(db, &mut u, password).await?;
+        if ok && u.is_active {
+            return Ok(Authenticated::Active(u, MODEL_BACKEND));
         }
+        exact = Some((u.id, ok));
     }
     // allauth AuthenticationBackend (only with password)
     if password.is_empty() {
+        if !hashed {
+            dummy(password).await?;
+        }
         client.log(username);
         return Ok(Authenticated::None);
     }
     let mut stashed = None;
-    match user::load_user_by_username_iexact(db, username).await? {
-        None => dummy(password).await,
-        Some(mut u) => {
-            if check_password_with_setter(db, &mut u, password).await? {
-                if u.is_active {
-                    return Ok(Authenticated::Active(u, ALLAUTH_BACKEND));
-                }
-                stashed = Some(u);
+    if let Some(mut u) = user::load_user_by_username_iexact(db, username).await? {
+        let ok = match reuse_exact_result(u.id, exact) {
+            Some(ok) => ok,
+            None => {
+                hashed = true;
+                check_password_with_setter(db, &mut u, password).await?
             }
+        };
+        if ok {
+            if u.is_active {
+                return Ok(Authenticated::Active(u, ALLAUTH_BACKEND));
+            }
+            stashed = Some(u);
         }
+    }
+    if !hashed {
+        dummy(password).await?;
     }
     client.log(username);
     Ok(match stashed {
@@ -124,7 +159,8 @@ pub async fn resolve_user(ctx: &mut Ctx) -> R<()> {
         login(ctx, u, MODEL_BACKEND).await?;
     }
     // HttpRemoteUserMiddleware (PersistentRemoteUserMiddleware)
-    if ctx.s.enable_http_remote_user {
+    // On `/api/` paths only with the API switch (PR-036, upstream `HttpRemoteUserMiddleware.__call__`).
+    if ctx.s.remote_user_applies(&ctx.path) {
         let meta = ctx.s.http_remote_user_header_name.clone();
         if let Some(remote) = pl_authz::csrf::meta_header(&ctx.headers, &meta) {
             let same = ctx.user.as_ref().is_some_and(|u| u.username == remote);
@@ -197,4 +233,18 @@ pub async fn login(ctx: &mut Ctx, u: User, backend: &str) -> R<()> {
 pub fn logout(ctx: &mut Ctx) {
     ctx.session.flush();
     ctx.user = None;
+}
+
+#[cfg(test)]
+mod hash_run_tests {
+    use super::*;
+
+    /// DoS audit 2026-12: the allauth step reuses the ModelBackend result only for the same row.
+    #[test]
+    fn allauth_step_reuses_same_row_result() {
+        assert_eq!(reuse_exact_result(7, Some((7, false))), Some(false));
+        assert_eq!(reuse_exact_result(7, Some((7, true))), Some(true), "inactive user, correct password: stash without a second hash");
+        assert_eq!(reuse_exact_result(8, Some((7, false))), None, "other row: checked itself");
+        assert_eq!(reuse_exact_result(7, None), None, "only found case-insensitively: checked itself");
+    }
 }

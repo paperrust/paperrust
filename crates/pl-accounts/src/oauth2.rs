@@ -128,12 +128,10 @@ pub fn endpoints(ctx: &Ctx, app: &App) -> Result<(String, String), OidcError> {
 }
 
 /// GET with timeout (`get_requests_session`); returns status and body.
-async fn get(url: &str, query: &[(&str, &str)], auth: Option<String>) -> Result<(u16, Vec<u8>), OidcError> {
-    let c = reqwest::Client::builder()
-        .user_agent(pl_core::brand::USER_AGENT)
-        .timeout(oidc::REQUESTS_TIMEOUT)
-        .build()
-        .map_err(|e| OidcError::Internal(e.to_string()))?;
+/// `insecure`: plain HTTP allowed beyond loopback (`Settings::social_allow_insecure_http`).
+async fn get(url: &str, query: &[(&str, &str)], auth: Option<String>, insecure: bool) -> Result<(u16, Vec<u8>), OidcError> {
+    oidc::ensure_transport(url, insecure)?;
+    let c = oidc::client(insecure)?;
     let mut rb = c.get(url);
     if !query.is_empty() {
         rb = rb.query(query);
@@ -143,8 +141,8 @@ async fn get(url: &str, query: &[(&str, &str)], auth: Option<String>) -> Result<
     }
     let r = rb.send().await.map_err(request_error)?;
     let status = r.status().as_u16();
-    let body = r.bytes().await.map_err(request_error)?;
-    Ok((status, body.to_vec()))
+    let body = oidc::read_limited(r).await?;
+    Ok((status, body))
 }
 
 /// reqwest error without URL: the GitLab profile request carries the access token like allauth as
@@ -165,14 +163,15 @@ fn ok_json(status: u16, body: &[u8]) -> Result<Value, OidcError> {
 /// `complete_login(request, app, token, response=...)` → raw data for
 /// `sociallogin_from_response` (`token` = access token, `response` = response of the token endpoint).
 pub async fn fetch_profile(ctx: &mut Ctx, app: &App, token: &str, response: &Map<String, Value>) -> Result<Map<String, Value>, OidcError> {
+    let insecure = ctx.s.social_allow_insecure_http;
     let data: Value = match app.provider.as_str() {
         GITHUB => {
             let (_, api) = github_urls(ctx);
-            let (st, body) = get(&format!("{api}/user"), &[], Some(format!("token {token}"))).await?;
+            let (st, body) = get(&format!("{api}/user"), &[], Some(format!("token {token}")), insecure).await?;
             ok_json(st, &body)?
         }
         GITLAB => {
-            let (st, body) = get(&gitlab_url(ctx, app, "/api/v4/user"), &[("access_token", token)], None).await?;
+            let (st, body) = get(&gitlab_url(ctx, app, "/api/v4/user"), &[("access_token", token)], None, insecure).await?;
             gitlab_check_errors(st, &body)?
         }
         GOOGLE => match response.get("id_token").filter(|v| social::py_truthy(v)) {
@@ -206,7 +205,7 @@ pub async fn fetch_profile(ctx: &mut Ctx, app: &App, token: &str, response: &Map
         },
         MICROSOFT => {
             let graph = app_str(app, "graph_url").unwrap_or_else(|| "https://graph.microsoft.com".into());
-            let (_, body) = get(&format!("{graph}/v1.0/me"), &[("$select", MS_USER_PROPERTIES)], Some(format!("Bearer {token}"))).await?;
+            let (_, body) = get(&format!("{graph}/v1.0/me"), &[("$select", MS_USER_PROPERTIES)], Some(format!("Bearer {token}")), insecure).await?;
             microsoft_check_errors(&body)?
         }
         NEXTCLOUD => {
@@ -216,18 +215,18 @@ pub async fn fetch_profile(ctx: &mut Ctx, app: &App, token: &str, response: &Map
             };
             let uid = uid.as_str().map(str::to_string).unwrap_or_else(|| uid.to_string());
             let url = format!("{}{uid}", nextcloud_url(ctx, app, "/ocs/v1.php/cloud/users/"));
-            let (st, body) = get(&url, &[("format", "json")], Some(format!("Bearer {token}"))).await?;
+            let (st, body) = get(&url, &[("format", "json")], Some(format!("Bearer {token}")), insecure).await?;
             let v = ok_json(st, &body)?;
             v.get("ocs").and_then(|o| o.get("data")).cloned().ok_or_else(|| OidcError::Internal("KeyError: 'ocs'/'data'".into()))?
         }
         DISCORD => {
             // no raise_for_status, only `.json()`
-            let (_, body) = get(&format!("{DISCORD_API}/users/@me"), &[], Some(format!("Bearer {token}"))).await?;
+            let (_, body) = get(&format!("{DISCORD_API}/users/@me"), &[], Some(format!("Bearer {token}")), insecure).await?;
             serde_json::from_slice(&body).map_err(|e| OidcError::Request(format!("JSONDecodeError: {e}")))?
         }
         GITEA => {
             let web = gitea_web_url(provider_str(ctx, GITEA, "GITEA_URL"));
-            let (st, body) = get(&format!("{web}/api/v1/user"), &[], Some(format!("token {token}"))).await?;
+            let (st, body) = get(&format!("{web}/api/v1/user"), &[], Some(format!("token {token}")), insecure).await?;
             ok_json(st, &body)?
         }
         other => return Err(OidcError::Internal(format!("no oauth2 adapter for provider {other:?}"))),
@@ -240,7 +239,7 @@ pub async fn fetch_profile(ctx: &mut Ctx, app: &App, token: &str, response: &Map
 
 async fn google_userinfo(ctx: &Ctx, token: &str) -> Result<Value, OidcError> {
     let url = google_setting(ctx, "IDENTITY_URL", "https://www.googleapis.com/oauth2/v2/userinfo");
-    let (st, body) = get(&url, &[], Some(format!("Bearer {token}"))).await?;
+    let (st, body) = get(&url, &[], Some(format!("Bearer {token}")), ctx.s.social_allow_insecure_http).await?;
     if !(200..400).contains(&st) {
         return Err(OidcError::OAuth2("Request to user info failed".into()));
     }
@@ -408,7 +407,7 @@ mod tests {
         // occupy a free port and release it again → connection is refused
         let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(1);
         let url = format!("http://127.0.0.1:{port}/api/v4/user");
-        let Err(e) = get(&url, &[("access_token", "SECRET-TOKEN-F14")], None).await else {
+        let Err(e) = get(&url, &[("access_token", "SECRET-TOKEN-F14")], None, false).await else {
             panic!("closed port must fail");
         };
         let text = e.to_string();

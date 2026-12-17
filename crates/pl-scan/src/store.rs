@@ -13,8 +13,12 @@ use crate::token;
 /// Migration (name, SQL) for `paperrust manage migrate`.
 pub const MIGRATION: (&str, &str) = ("pl_scan.0001_paperrust_scan", include_str!("../migrations/0001_paperrust_scan.sql"));
 
+/// PR-168: fingerprint of the certificate an https scanner is bound to.
+pub const MIGRATION_0002: (&str, &str) =
+    ("pl_scan.0002_scanner_tls_fingerprint", include_str!("../migrations/0002_scanner_tls_fingerprint.sql"));
+
 pub mod migrations {
-    pub const ALL: &[(&str, &str)] = &[super::MIGRATION];
+    pub const ALL: &[(&str, &str)] = &[super::MIGRATION, super::MIGRATION_0002];
 }
 
 static READY: AtomicBool = AtomicBool::new(false);
@@ -44,8 +48,10 @@ fn statements(sql: &str) -> Vec<String> {
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('paperrust_scan'))").execute(&mut *tx).await?;
-    for stmt in statements(MIGRATION.1) {
-        sqlx::query(&stmt).execute(&mut *tx).await?;
+    for (_, sql) in migrations::ALL {
+        for stmt in statements(sql) {
+            sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&mut *tx).await?;
+        }
     }
     tx.commit().await?;
     READY.store(true, Ordering::Relaxed);
@@ -70,6 +76,9 @@ pub struct Scanner {
     pub uuid: Option<String>,
     pub model: Option<String>,
     pub created: DateTime<Utc>,
+    /// SHA-256 (hex) of the certificate an `https` scanner is bound to (PR-168); `None` for
+    /// plain `http` and for https scanners registered before the binding existed.
+    pub tls_fingerprint: Option<String>,
 }
 
 fn scanner_row(r: &sqlx::postgres::PgRow) -> Result<Scanner, sqlx::Error> {
@@ -80,20 +89,21 @@ fn scanner_row(r: &sqlx::postgres::PgRow) -> Result<Scanner, sqlx::Error> {
         uuid: r.try_get("uuid")?,
         model: r.try_get("model")?,
         created: r.try_get("created")?,
+        tls_fingerprint: r.try_get("tls_fingerprint")?,
     })
 }
 
-const SCANNER_COLS: &str = "id, name, base_url, uuid, model, created";
+const SCANNER_COLS: &str = "id, name, base_url, uuid, model, created, tls_fingerprint";
 
 pub async fn list_scanners(pool: &PgPool) -> Result<Vec<Scanner>, sqlx::Error> {
     ensure(pool).await?;
-    let rows = sqlx::query(&format!("SELECT {SCANNER_COLS} FROM paperrust_scanner ORDER BY lower(name), id")).fetch_all(pool).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {SCANNER_COLS} FROM paperrust_scanner ORDER BY lower(name), id"))).fetch_all(pool).await?;
     rows.iter().map(scanner_row).collect()
 }
 
 pub async fn get_scanner(pool: &PgPool, id: i64) -> Result<Option<Scanner>, sqlx::Error> {
     ensure(pool).await?;
-    let row = sqlx::query(&format!("SELECT {SCANNER_COLS} FROM paperrust_scanner WHERE id = $1")).bind(id).fetch_optional(pool).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {SCANNER_COLS} FROM paperrust_scanner WHERE id = $1"))).bind(id).fetch_optional(pool).await?;
     row.as_ref().map(scanner_row).transpose()
 }
 
@@ -106,24 +116,50 @@ pub async fn insert_scanner(
     model: Option<&str>,
     created_by: i64,
 ) -> Result<Option<Scanner>, sqlx::Error> {
+    insert_scanner_pinned(pool, name, base_url, uuid, model, created_by, None).await
+}
+
+/// Like [`insert_scanner`], with the fingerprint of the certificate the device presented while
+/// the administrator registered it (https only, PR-168).
+pub async fn insert_scanner_pinned(
+    pool: &PgPool,
+    name: &str,
+    base_url: &str,
+    uuid: Option<&str>,
+    model: Option<&str>,
+    created_by: i64,
+    tls_fingerprint: Option<&str>,
+) -> Result<Option<Scanner>, sqlx::Error> {
     ensure(pool).await?;
-    let row = sqlx::query(&format!(
-        "INSERT INTO paperrust_scanner (name, base_url, uuid, model, created_by) VALUES ($1, $2, $3, $4, $5)
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        "INSERT INTO paperrust_scanner (name, base_url, uuid, model, created_by, tls_fingerprint) VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (base_url) DO NOTHING RETURNING {SCANNER_COLS}"
-    ))
+    )))
     .bind(name)
     .bind(base_url)
     .bind(uuid)
     .bind(model)
     .bind(created_by as i32)
+    .bind(tls_fingerprint)
     .fetch_optional(pool)
     .await?;
     row.as_ref().map(scanner_row).transpose()
 }
 
+/// Bind the scanner to another certificate (an administrator confirmed it). `None` = unknown id.
+pub async fn set_scanner_fingerprint(pool: &PgPool, id: i64, tls_fingerprint: &str) -> Result<Option<Scanner>, sqlx::Error> {
+    ensure(pool).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE paperrust_scanner SET tls_fingerprint = $2 WHERE id = $1 RETURNING {SCANNER_COLS}")))
+        .bind(id)
+        .bind(tls_fingerprint)
+        .fetch_optional(pool)
+        .await?;
+    row.as_ref().map(scanner_row).transpose()
+}
+
 pub async fn rename_scanner(pool: &PgPool, id: i64, name: &str) -> Result<Option<Scanner>, sqlx::Error> {
     ensure(pool).await?;
-    let row = sqlx::query(&format!("UPDATE paperrust_scanner SET name = $2 WHERE id = $1 RETURNING {SCANNER_COLS}"))
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE paperrust_scanner SET name = $2 WHERE id = $1 RETURNING {SCANNER_COLS}")))
         .bind(id)
         .bind(name)
         .fetch_optional(pool)
@@ -174,9 +210,28 @@ const DEVICE_SELECT: &str = "SELECT d.id, d.name, d.token_hint, d.owner_id, u.us
     d.revoked_at, d.last_used, d.last_ip, d.documents_received
     FROM paperrust_scan_device d LEFT JOIN auth_user u ON u.id = d.owner_id";
 
+/// Revoke the devices whose owner no longer exists (PR-372/PR-380). The table has no foreign key
+/// to `auth_user` (expand-only, no references to Django tables), so deleting a user leaves his
+/// devices behind. They can no longer deliver ([`DeviceStore::find_active`] joins `auth_user`),
+/// but they would stay "active" forever and could not be deleted (only revoked devices can).
+/// Returns the number of devices revoked now.
+pub async fn revoke_orphaned_devices(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    ensure(pool).await?;
+    Ok(sqlx::query(ORPHANED_DEVICES_SQL).execute(pool).await?.rows_affected())
+}
+
+const ORPHANED_DEVICES_SQL: &str = "UPDATE paperrust_scan_device d SET revoked_at = now()
+     WHERE d.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM auth_user u WHERE u.id = d.owner_id)";
+
+/// All devices. Devices of deleted users are revoked first ([`revoke_orphaned_devices`]), so the
+/// administrator sees them as revoked (owner name empty) and can remove them.
 pub async fn list_devices(pool: &PgPool) -> Result<Vec<Device>, sqlx::Error> {
     ensure(pool).await?;
-    let rows = sqlx::query(&format!("{DEVICE_SELECT} ORDER BY d.revoked_at IS NOT NULL, lower(d.name), d.id")).fetch_all(pool).await?;
+    let orphaned = sqlx::query(ORPHANED_DEVICES_SQL).execute(pool).await?.rows_affected();
+    if orphaned > 0 {
+        tracing::info!(target: "paperrust.scan", devices = orphaned, "intake devices of deleted users revoked");
+    }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("{DEVICE_SELECT} ORDER BY d.revoked_at IS NOT NULL, lower(d.name), d.id"))).fetch_all(pool).await?;
     rows.iter().map(device_row).collect()
 }
 
@@ -202,7 +257,7 @@ pub async fn insert_device(
     .bind(created_by as i32)
     .fetch_one(pool)
     .await?;
-    let row = sqlx::query(&format!("{DEVICE_SELECT} WHERE d.id = $1")).bind(id).fetch_one(pool).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("{DEVICE_SELECT} WHERE d.id = $1"))).bind(id).fetch_one(pool).await?;
     Ok((device_row(&row)?, tok))
 }
 
@@ -301,5 +356,17 @@ mod tests {
         let s = statements(MIGRATION.1);
         assert_eq!(s.len(), 2);
         assert!(s[0].contains("paperrust_scanner") && s[1].contains("paperrust_scan_device"));
+        // PR-168: the second migration only adds a column (idempotent, expand-only)
+        let s2 = statements(MIGRATION_0002.1);
+        assert_eq!(s2.len(), 1);
+        assert!(s2[0].contains("ADD COLUMN IF NOT EXISTS tls_fingerprint"));
+        assert_eq!(migrations::ALL.len(), 2);
+    }
+
+    /// PR-372/PR-380: only active devices without an existing owner are touched.
+    #[test]
+    fn orphan_sql_shape() {
+        assert!(ORPHANED_DEVICES_SQL.contains("revoked_at IS NULL"));
+        assert!(ORPHANED_DEVICES_SQL.contains("NOT EXISTS (SELECT 1 FROM auth_user u WHERE u.id = d.owner_id)"));
     }
 }

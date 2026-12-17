@@ -13,7 +13,7 @@
 //! same result set, without GROUP BY and without row multiplication. Like upstream (JOIN via
 //! `custom_fields`), soft-deleted instances are also taken into account.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
 use sea_query::{Expr, ExprTrait, SimpleExpr, Value};
@@ -29,6 +29,10 @@ use pl_domain::filter::{CfColumn, CfCond, CfTest, CfValue, CmpOp, DatePart, NumC
 
 pub const CUSTOM_FIELD_QUERY_MAX_DEPTH: usize = 10;
 pub const CUSTOM_FIELD_QUERY_MAX_ATOMS: usize = 20;
+/// Most ids in one document link value (`contains`/`exact` list) – audit PR-107.
+pub const DOC_LINK_MAX_IDS: usize = 500;
+/// Most linked ids read from the back references of one document link `contains` atom (PR-107).
+pub const DOC_LINK_MAX_BACKREFS: usize = 100_000;
 
 const DATE_COMPONENTS: &[&str] = &["year", "iso_year", "month", "day", "week", "week_day", "iso_week_day", "quarter"];
 
@@ -271,8 +275,8 @@ fn validate(spec: &FieldSpec, data: &PyJson, rel: &dyn Fn(&str) -> Option<NaiveD
             PyJson::Bool(b) => Ok(Validated::Float(*b as i64 as f64)),
             PyJson::Int { .. } => match data.as_f64() {
                 Some(f) if f.is_finite() => Ok(Validated::Float(f)),
-                // OverflowError: int too large to convert to float
-                _ => Err(Err(FilterError::internal("OverflowError in float()"))),
+                // upstream: OverflowError (int too large to convert to float) → 500; here 400 (PR-109)
+                _ => Err(fail("A valid number is required.")),
             },
             _ => Err(fail("A valid number is required.")),
         },
@@ -330,7 +334,9 @@ fn validate(spec: &FieldSpec, data: &PyJson, rel: &dyn Fn(&str) -> Option<NaiveD
                     None => "",
                 };
             }
-            PyDecimal::parse(value).map(Validated::Decimal).ok_or_else(|| fail("A valid number is required."))
+            // NaN/Infinity: Django's DecimalField.to_python raises a django ValidationError that
+            // upstream does not handle (500); here the field error of the amount (PR-109)
+            PyDecimal::parse(value).filter(PyDecimal::is_finite).map(Validated::Decimal).ok_or_else(|| fail("A valid number is required."))
         }
         FieldSpec::List { child, allow_empty, min_length, max_length } => {
             let items = match data {
@@ -470,7 +476,12 @@ impl Parser<'_> {
 
     fn parse_logical(&mut self, op: &PyJson, args: &PyJson) -> Result<Node, FilterError> {
         let PyJson::Str(op_s) = op else {
-            return Err(FilterError::internal("AttributeError: op has no attribute 'lower'"));
+            // upstream: `op.lower()` on a non-string → AttributeError → 500; here the same field
+            // error as for an unknown operator (PR-109)
+            return Err(FilterError::Validation(crate::error::field_errors(
+                "0",
+                vec![format!("Invalid logical operator {}", op.py_repr())],
+            )));
         };
         let lower = op_s.to_lowercase();
         if lower == "not" {
@@ -492,7 +503,8 @@ impl Parser<'_> {
 
     fn get_custom_field(&mut self, key: &PyJson) -> Result<CustomFieldDef, FilterError> {
         if !key.is_hashable() {
-            return Err(FilterError::internal("TypeError: unhashable type"));
+            // upstream: list/dict as dict key → TypeError → 500; here like any unknown field (PR-109)
+            return Err(validation_list(format!("{} is not a valid custom field.", key.py_repr())));
         }
         // Cache hit like Python's dict (1 == 1.0 == True)
         let probe: Option<CacheKey> = match key {
@@ -531,6 +543,11 @@ impl Parser<'_> {
         {
             supported = false;
         }
+        // `<part>__exists` passes upstream's check and then fails in the ORM (FieldError → 500);
+        // here it is an unsupported expression like any other (PR-109)
+        if prefix.is_some() && op == "exists" {
+            supported = false;
+        }
         if !supported {
             return Err(validation_list(format!("{} does not support query expr {}.", field.data_type, raw_op.py_repr())));
         }
@@ -551,7 +568,8 @@ impl Parser<'_> {
                 child: Box::new(FieldSpec::Int { min: None, max: None }),
                 allow_empty: true,
                 min_length: None,
-                max_length: None,
+                // upstream: unlimited; a bound keeps the back reference lookup small (PR-107)
+                max_length: Some(DOC_LINK_MAX_IDS),
             }
         } else if dt == "select" {
             // custom_field.extra_data["select_options"]
@@ -896,83 +914,41 @@ fn link_id(v: &Json) -> Result<Option<i64>, FilterError> {
     }
 }
 
-async fn resolve<D: FilterDb>(node: Node, db: &D) -> Result<Cond, FilterError> {
+async fn resolve<D: FilterDb>(node: Node, ctx: &FilterContext, prefix: &str, db: &D) -> Result<Cond, FilterError> {
     // iterative via Box::pin, since recursive async
     fn inner<'a, D: FilterDb>(
         node: Node,
+        ctx: &'a FilterContext,
+        prefix: &'a str,
         db: &'a D,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Cond, FilterError>> + Send + 'a>> {
         Box::pin(async move {
             Ok(match node {
                 Node::Leaf(c) => c,
                 Node::Pred(_) => return Err(FilterError::internal("AST node in SQL resolve")),
-                Node::Not(n) => inner(*n, db).await?.negate(),
+                Node::Not(n) => inner(*n, ctx, prefix, db).await?.negate(),
                 Node::And(nodes) => {
                     let mut acc = Cond::True;
                     for n in nodes {
-                        acc = acc.and(inner(n, db).await?);
+                        acc = acc.and(inner(n, ctx, prefix, db).await?);
                     }
                     acc
                 }
                 Node::Or(nodes) => {
                     let mut acc = Cond::False;
                     for n in nodes {
-                        acc = acc.or(inner(n, db).await?);
+                        acc = acc.or(inner(n, ctx, prefix, db).await?);
                     }
                     acc
                 }
-                Node::DocLinkContains { field_id, ids } => {
-                    // Values outside i64 cannot be document IDs → missing
-                    let mut wanted: Vec<i64> = Vec::new();
-                    for i in &ids {
-                        match i.as_i64() {
-                            Some(x) => {
-                                if !wanted.contains(&x) {
-                                    wanted.push(x)
-                                }
-                            }
-                            None => return Ok(Cond::False),
-                        }
-                    }
-                    let links = db.doc_link_instances(field_id, &wanted).await?;
-                    let found: Vec<i64> = links.iter().map(|(d, _)| *d).collect();
-                    if wanted.iter().any(|w| !found.contains(w)) {
-                        return Ok(Cond::False);
-                    }
-                    let mut acc: Option<Vec<i64>> = None;
-                    for (_, value) in &links {
-                        let set: Vec<i64> = match value {
-                            Json::Array(a) => {
-                                let mut s = Vec::new();
-                                for v in a {
-                                    if let Some(id) = link_id(v)?
-                                        && !s.contains(&id)
-                                    {
-                                        s.push(id);
-                                    }
-                                }
-                                s
-                            }
-                            _ => return Err(FilterError::internal("TypeError: value_document_ids not iterable")),
-                        };
-                        acc = Some(match acc {
-                            None => set,
-                            Some(prev) => prev.into_iter().filter(|x| set.contains(x)).collect(),
-                        });
-                    }
-                    let ids = acc.unwrap_or_default();
-                    if ids.is_empty() {
-                        Cond::False
-                    } else {
-                        let mut ids = ids;
-                        ids.sort_unstable();
-                        Cond::Expr(doc_col("id").is_in(ids))
-                    }
-                }
+                Node::DocLinkContains { field_id, ids } => match doc_link_contains_ids(field_id, &ids, ctx, prefix, db).await? {
+                    None => Cond::False,
+                    Some(ids) => Cond::Expr(doc_col("id").is_in(ids)),
+                },
             })
         })
     }
-    inner(node, db).await
+    inner(node, ctx, prefix, db).await
 }
 
 /// `CustomFieldQueryFilter.filter`: parses `value` and returns the condition for the
@@ -1014,7 +990,7 @@ pub async fn custom_field_query_cond<D: FilterDb>(
         };
         p.parse_expr(&expr, validation_prefix)?
     };
-    resolve(node, db).await
+    resolve(node, ctx, validation_prefix, db).await
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1204,47 +1180,73 @@ fn build_atom_pred(field: &CustomFieldDef, op: &str, value: Validated) -> Result
     }))
 }
 
-/// Document link `contains [ids]`: intersection of the back references (like [`resolve`]).
-async fn doc_link_contains_ids<D: FilterDb>(field_id: i64, ids: &[PyInt], db: &D) -> Result<Option<Vec<i64>>, FilterError> {
+/// Document link `contains [ids]`: the documents that link to all of `ids`, as the intersection of
+/// the back references of `ids` (the link is stored symmetrically). `None` = no document.
+///
+/// * Audit PR-106: with a caller in the context ([`FilterContext::viewer`]) only back references of
+///   documents that caller may see are read – an id of a foreign document behaves exactly like an
+///   id that does not exist (no back reference → no match), so the filter cannot confirm a link
+///   between a hidden and a visible document.
+/// * Audit PR-107: ids are deduplicated and intersected with hash sets (linear work), and the total
+///   number of linked ids read is bounded by [`DOC_LINK_MAX_BACKREFS`]; beyond that a validation
+///   error under `prefix`.
+async fn doc_link_contains_ids<D: FilterDb>(
+    field_id: i64,
+    ids: &[PyInt],
+    ctx: &FilterContext,
+    prefix: &str,
+    db: &D,
+) -> Result<Option<Vec<i64>>, FilterError> {
     // Values outside i64 cannot be document IDs → missing
-    let mut wanted: Vec<i64> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::with_capacity(ids.len());
+    let mut wanted: Vec<i64> = Vec::with_capacity(ids.len());
     for i in ids {
         match i.as_i64() {
             Some(x) => {
-                if !wanted.contains(&x) {
+                if seen.insert(x) {
                     wanted.push(x)
                 }
             }
             None => return Ok(None),
         }
     }
-    let links = db.doc_link_instances(field_id, &wanted).await?;
-    let found: Vec<i64> = links.iter().map(|(d, _)| *d).collect();
+    let visible = ctx.viewer.as_ref().map(|v| &v.visible_documents);
+    let links = db.doc_link_instances_visible(field_id, &wanted, visible).await?;
+    let found: HashSet<i64> = links.iter().map(|(d, _)| *d).collect();
     if wanted.iter().any(|w| !found.contains(w)) {
         return Ok(None);
     }
-    let mut acc: Option<Vec<i64>> = None;
+    let mut total = 0usize;
+    let mut acc: Option<HashSet<i64>> = None;
     for (_, value) in &links {
-        let set: Vec<i64> = match value {
-            Json::Array(a) => {
-                let mut s = Vec::new();
-                for v in a {
-                    if let Some(id) = link_id(v)?
-                        && !s.contains(&id)
-                    {
-                        s.push(id);
-                    }
-                }
-                s
-            }
-            _ => return Err(FilterError::internal("TypeError: value_document_ids not iterable")),
+        let Json::Array(a) = value else {
+            return Err(FilterError::internal("TypeError: value_document_ids not iterable"));
         };
+        total = total.saturating_add(a.len());
+        if total > DOC_LINK_MAX_BACKREFS {
+            return Err(FilterError::list(format!(
+                "Too many linked documents for a document link query (more than {DOC_LINK_MAX_BACKREFS})."
+            ))
+            .prefixed(prefix));
+        }
+        let mut set: HashSet<i64> = HashSet::with_capacity(a.len());
+        for v in a {
+            if let Some(id) = link_id(v)? {
+                set.insert(id);
+            }
+        }
         acc = Some(match acc {
             None => set,
-            Some(prev) => prev.into_iter().filter(|x| set.contains(x)).collect(),
+            Some(prev) => {
+                let (small, big) = if prev.len() <= set.len() { (prev, set) } else { (set, prev) };
+                small.into_iter().filter(|x| big.contains(x)).collect()
+            }
         });
+        if acc.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok(None);
+        }
     }
-    let mut ids = acc.unwrap_or_default();
+    let mut ids: Vec<i64> = acc.unwrap_or_default().into_iter().collect();
     if ids.is_empty() {
         return Ok(None);
     }
@@ -1252,38 +1254,40 @@ async fn doc_link_contains_ids<D: FilterDb>(field_id: i64, ids: &[PyInt], db: &D
     Ok(Some(ids))
 }
 
-async fn resolve_pred<D: FilterDb>(node: Node, db: &D) -> Result<Pred, FilterError> {
+async fn resolve_pred<D: FilterDb>(node: Node, ctx: &FilterContext, prefix: &str, db: &D) -> Result<Pred, FilterError> {
     fn inner<'a, D: FilterDb>(
         node: Node,
+        ctx: &'a FilterContext,
+        prefix: &'a str,
         db: &'a D,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Pred, FilterError>> + Send + 'a>> {
         Box::pin(async move {
             Ok(match node {
                 Node::Pred(p) => p,
                 Node::Leaf(_) => return Err(FilterError::internal("SQL node in AST resolve")),
-                Node::Not(n) => inner(*n, db).await?.negate(),
+                Node::Not(n) => inner(*n, ctx, prefix, db).await?.negate(),
                 Node::And(nodes) => {
                     let mut acc = Pred::True;
                     for n in nodes {
-                        acc = acc.and(inner(n, db).await?);
+                        acc = acc.and(inner(n, ctx, prefix, db).await?);
                     }
                     acc
                 }
                 Node::Or(nodes) => {
                     let mut acc = Pred::False;
                     for n in nodes {
-                        acc = acc.or(inner(n, db).await?);
+                        acc = acc.or(inner(n, ctx, prefix, db).await?);
                     }
                     acc
                 }
-                Node::DocLinkContains { field_id, ids } => match doc_link_contains_ids(field_id, &ids, db).await? {
+                Node::DocLinkContains { field_id, ids } => match doc_link_contains_ids(field_id, &ids, ctx, prefix, db).await? {
                     None => Pred::False,
                     Some(ids) => Pred::NumIn { col: NumCol::Id, values: ids },
                 },
             })
         })
     }
-    inner(node, db).await
+    inner(node, ctx, prefix, db).await
 }
 
 /// Like [`custom_field_query_cond`], as AST (L1). Same checks, errors and DB accesses.
@@ -1324,5 +1328,5 @@ pub async fn custom_field_query_pred<D: FilterDb>(
         };
         p.parse_expr(&expr, validation_prefix)?
     };
-    resolve_pred(node, db).await
+    resolve_pred(node, ctx, validation_prefix, db).await
 }

@@ -1,5 +1,6 @@
 // Port of services/chat.service.ts: POST /api/documents/chat/ with a streamed text response. Angular reports
 // `partialText` (everything received so far) per progress event; streamChat() does the same via fetch + reader.
+import { withPrefix } from '../../lib/script-prefix'
 import { getCookie } from '../../api/v1'
 
 export interface ChatReference {
@@ -50,7 +51,7 @@ export async function streamChat(
   if (csrf) headers['X-CSRFToken'] = csrf
   let res: Response
   try {
-    res = await fetchFn('/api/documents/chat/', {
+    res = await fetchFn(withPrefix('/api/documents/chat/'), {
       method: 'POST',
       headers,
       credentials: 'same-origin',

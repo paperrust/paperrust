@@ -1,8 +1,9 @@
 // API v2 /rs/api/v2/settings (docs/SETTINGS.md §3) – only for the "System" tab.
+import { withPrefix } from '../../../../lib/script-prefix'
 import { api } from '../../../../api/client'
 import { getCookie } from '../../../../api/v1'
 
-export const BASE = '/rs/api/v2/settings'
+export const BASE = withPrefix('/rs/api/v2/settings')
 
 export type SettingType =
   | { kind: 'bool' | 'on_off' | 'str' | 'list' | 'path' | 'url' | 'cron' | 'time_zone' }

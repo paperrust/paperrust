@@ -119,7 +119,7 @@ async fn rust(app: &axum::Router, method: &str, path: &str, auth: Option<&str>, 
 }
 
 async fn pick(db: &sqlx::PgPool, sql: &str) -> Option<i64> {
-    sqlx::query_scalar::<_, i32>(sql).fetch_optional(db).await.ok().flatten().map(i64::from)
+    sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(sql)).fetch_optional(db).await.ok().flatten().map(i64::from)
 }
 
 /// A comparison case.

@@ -251,6 +251,13 @@ bestimmt Operanden über die Bindungsstärken von Jinja2 (Vergleich < `+ -` < `~
   Windows weiter funktionieren; `..` bleibt ein Fehler. Andere verbotene Zeichen (`<>"|?*`) bleiben wie
   upstream. `validate_filepath_template_and_render` selbst und Linux: unverändert wie upstream.
 
+15. **Sandbox-Grenzen aus dem Audit 2026-11**: `lipsum(n, html, min, max)` verlangt `n` ≤ 10 000,
+  `min`/`max` ≤ 1 000 000 und `n × (max + 1)` ≤ 1 000 000, sonst Sicherheitsfehler vor der Erzeugung
+  (PR-195; Jinja2 kennt keine Grenze). `ljust`/`rjust`/`center`/`zfill`, der Filter `center` und
+  Format-Breiten prüfen `Breite × Bytes des Füllzeichens + Textlänge` überlaufsicher gegen
+  `MAX_STRING_BYTES` (PR-454). Das Umschreiben der Operatoren läuft je Durchgang linear (PR-196),
+  Ergebnis unverändert.
+
 ## Tests
 
 `cargo test -p pl-templating` (Unit-Tests ohne DB, Stand: 93 grün, 0 ignoriert; clippy `-D warnings` sauber): siehe `src/tests.rs` (je upstream-Test eine

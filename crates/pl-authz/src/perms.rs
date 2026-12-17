@@ -84,6 +84,18 @@ pub struct ObjRef {
 /// guardian `ObjectPermissionChecker(user).has_perm(perm, obj)`:
 /// inactive → false, superuser → true, else a direct or group grant of `perm` on the object.
 pub async fn guardian_has_perm(db: &PgPool, user: &User, model: &ObjectModel, obj_id: i64, perm: &str) -> Result<bool, AuthError> {
+    guardian_has_perm_on(db, user, model, obj_id, perm).await
+}
+
+/// [`guardian_has_perm`] on any executor (PR-189): with a connection or transaction the grant is
+/// read inside the caller's transaction, e.g. after the object row was locked.
+pub async fn guardian_has_perm_on<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    user: &User,
+    model: &ObjectModel,
+    obj_id: i64,
+    perm: &str,
+) -> Result<bool, AuthError> {
     if !user.is_active {
         return Ok(false);
     }
@@ -93,7 +105,7 @@ pub async fn guardian_has_perm(db: &PgPool, user: &User, model: &ObjectModel, ob
     if crate::grants::use_grants() {
         // L5: one index query (row content type = model, like guardian's checker).
         let sql = format!("SELECT {}", crate::grants::checker_exists_sql("$1", model, perm, "$2"));
-        let (b,): (bool,) = sqlx::query_as(&sql).bind(user.id).bind(obj_id).fetch_one(db).await?;
+        let (b,): (bool,) = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(user.id).bind(obj_id).fetch_one(db).await?;
         return Ok(b);
     }
     let codename = bare_codename(perm).to_string();
@@ -124,7 +136,7 @@ pub async fn guardian_has_perm(db: &PgPool, user: &User, model: &ObjectModel, ob
         .to_owned();
     let q = Query::select().expr_as(Expr::exists(user_grant).or(Expr::exists(group_grant)), a("granted")).to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let (b,): (bool,) = sqlx::query_as_with(&sql, values).fetch_one(db).await?;
+    let (b,): (bool,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
     Ok(b)
 }
 
@@ -183,6 +195,20 @@ impl AuthContext {
     /// DELETE→delete, POST→add); without it: 404 for safe methods or without view grant,
     /// otherwise 403.
     pub async fn check_object_perms(&self, db: &PgPool, model: &ObjectModel, obj: ObjRef) -> Result<(), AuthError> {
+        self.check_object_perms_in(db, model, obj).await
+    }
+
+    /// [`AuthContext::check_object_perms`] on a connection (PR-189): the grants are read inside
+    /// the caller's transaction, so a check made after locking the object row sees the grants as
+    /// they are then.
+    pub async fn check_object_perms_on(&self, conn: &mut sqlx::PgConnection, model: &ObjectModel, obj: ObjRef) -> Result<(), AuthError> {
+        self.check_object_perms_in(conn, model, obj).await
+    }
+
+    async fn check_object_perms_in<'c, A>(&self, db: A, model: &ObjectModel, obj: ObjRef) -> Result<(), AuthError>
+    where
+        A: sqlx::Acquire<'c, Database = sqlx::Postgres> + Send,
+    {
         let Some(owner) = obj.owner_id else { return Ok(()) };
         let Some(user) = self.user() else {
             // AnonymousUser never equals an owner; guardian anonymous grants are not supported.
@@ -194,11 +220,12 @@ impl AuthContext {
         let Some(action) = paperless_object_action(&self.http_method) else {
             return Err(AuthError::MethodNotAllowed { method: self.http_method.to_string() });
         };
-        if guardian_has_perm(db, user, model, obj.id, &model.codename(action)).await? {
+        let mut conn = db.acquire().await?;
+        if guardian_has_perm_on(&mut *conn, user, model, obj.id, &model.codename(action)).await? {
             return Ok(());
         }
         let safe = matches!(self.http_method.as_str(), "GET" | "HEAD" | "OPTIONS");
-        if safe || !guardian_has_perm(db, user, model, obj.id, &model.codename("view")).await? {
+        if safe || !guardian_has_perm_on(&mut *conn, user, model, obj.id, &model.codename("view")).await? {
             return Err(AuthError::not_found());
         }
         Err(self.deny())

@@ -122,7 +122,7 @@ async fn permitted_document_exists(db: &PgPool, user: &pl_authz::User, id: i64) 
         .and_where(Expr::col(Alias::new("id")).in_subquery(ids))
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    Ok(sqlx::query_with(&sql, values).fetch_optional(db).await?.is_some())
+    Ok(sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await?.is_some())
 }
 
 struct DocRow {
@@ -136,7 +136,7 @@ struct DocRow {
 
 async fn load_row(db: &PgPool, id: i64) -> Result<Option<DocRow>, sqlx::Error> {
     let Some(r) =
-        sqlx::query(&format!("SELECT {DOC_COLS} FROM documents_document WHERE id = $1::int8")).bind(id).fetch_optional(db).await?
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {DOC_COLS} FROM documents_document WHERE id = $1::int8"))).bind(id).fetch_optional(db).await?
     else {
         return Ok(None);
     };
@@ -166,7 +166,7 @@ async fn load_row(db: &PgPool, id: i64) -> Result<Option<DocRow>, sqlx::Error> {
 async fn named(db: &PgPool, table: &str, id: Option<i64>) -> Result<Option<NamedRef>, sqlx::Error> {
     let Some(id) = id else { return Ok(None) };
     let name: Option<String> =
-        sqlx::query_scalar(&format!("SELECT name FROM {table} WHERE id = $1::int8")).bind(id).fetch_optional(db).await?;
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT name FROM {table} WHERE id = $1::int8"))).bind(id).fetch_optional(db).await?;
     Ok(name.map(|name| NamedRef { id: Some(id), name }))
 }
 

@@ -13,6 +13,8 @@ import { data } from './stores/data.svelte'
 import { interceptLinks, router, APP_BASE } from './router.svelte'
 import { autoRedirect, designOf, takeDesignParam } from './lib/design-switch'
 import { loadExtraIcons } from './components/common/bootstrap-icon/icon-extra.svelte'
+import { openDocuments } from './stores/openDocuments.svelte'
+import { list } from './stores/listView.svelte'
 
 async function showNoPermission() {
   const loc = resolveLocale(null, navigator.languages)
@@ -40,6 +42,9 @@ async function boot() {
     throw e
   }
   session.data = ui
+  // stored open documents / list filters are only taken over for the account that wrote them (PR-284, PR-086)
+  openDocuments.bind(ui.user?.id)
+  list.bind(ui.user?.id)
   // Desktop tray/links with ?design=classic|modern: take over the choice (docs/DESIGN2.md §6)
   const wanted = takeDesignParam()
   if (wanted === 'modern') {

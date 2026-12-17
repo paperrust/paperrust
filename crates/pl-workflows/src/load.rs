@@ -18,7 +18,7 @@ fn row_json_expr(table: &str) -> sea_query::SimpleExpr {
 
 pub async fn fetch_rows(db: &mut PgConnection, q: &SelectStatement) -> Result<Vec<Map<String, Value>>, sqlx::Error> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(&mut *db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *db).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let v: sqlx::types::Json<Value> = r.try_get(0)?;
@@ -76,7 +76,7 @@ pub async fn load_m2m(db: &mut PgConnection, m: &M2m, owner_ids: &[i64]) -> Resu
         M2mOrder::Unordered => {}
     }
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    for r in sqlx::query_with(&sql, values).fetch_all(&mut *db).await? {
+    for r in sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *db).await? {
         let own: i64 = r.try_get(0)?;
         let id: i64 = r.try_get(1)?;
         out.entry(own).or_default().push(id);
@@ -104,6 +104,27 @@ pub fn sources_repr(v: Option<&Value>) -> Value {
         }
     }
     Value::Array(out)
+}
+
+/// Stored document passwords never leave the server (PR-175): every entry becomes
+/// [`SECRET_MASK`], so a reader sees how many there are but not what they are. Applies to every
+/// representation (list, detail, write responses, global search, automation API).
+pub fn mask_passwords(v: &Value) -> Value {
+    match v {
+        Value::Null => Value::Null,
+        Value::Array(a) => Value::Array(a.iter().map(|_| Value::from(SECRET_MASK)).collect()),
+        _ => Value::from(SECRET_MASK),
+    }
+}
+
+/// Webhook header values (`Authorization`, API keys) never leave the server either: the header
+/// names stay, every value becomes [`SECRET_MASK`].
+pub fn mask_headers(v: &Value) -> Value {
+    match v {
+        Value::Null => Value::Null,
+        Value::Object(o) => Value::Object(o.keys().map(|k| (k.clone(), Value::from(SECRET_MASK))).collect()),
+        _ => Value::from(SECRET_MASK),
+    }
 }
 
 fn scalar(row: &Map<String, Value>, col: &str) -> Value {
@@ -144,6 +165,7 @@ async fn render(
             let v = match fld.col {
                 Col::Pk => json!(id),
                 Col::Scalar("sources", _) => sources_repr(row.get("sources")),
+                Col::Scalar("passwords", _) => mask_passwords(&scalar(row, "passwords")),
                 Col::Scalar(c, _) => scalar(row, c),
                 Col::M2m(_) => {
                     let ids = m2m.get(fld.spec.name).and_then(|m| m.get(&id)).cloned().unwrap_or_default();
@@ -170,6 +192,7 @@ fn render_plain(fields: &'static [Field], row: &Map<String, Value>) -> Map<Strin
     for fld in fields {
         let v = match fld.col {
             Col::Pk => scalar(row, "id"),
+            Col::Scalar("headers", _) => mask_headers(&scalar(row, "headers")),
             Col::Scalar(c, _) => scalar(row, c),
             _ => Value::Null,
         };
@@ -210,7 +233,7 @@ async fn children(
     }
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
     let mut out = Vec::new();
-    for r in sqlx::query_with(&sql, values).fetch_all(&mut *db).await? {
+    for r in sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *db).await? {
         let wf: i64 = r.try_get(0)?;
         let v: sqlx::types::Json<Value> = r.try_get(1)?;
         if let Value::Object(o) = v.0 {
@@ -265,7 +288,7 @@ pub fn select_rows(table: &'static str) -> SelectStatement {
 pub async fn count(db: &mut PgConnection, table: &'static str) -> Result<i64, sqlx::Error> {
     let (sql, values) =
         Query::select().expr(Expr::col(sea_query::Asterisk).count()).from(Alias::new(table)).build_sqlx(PostgresQueryBuilder);
-    let r = sqlx::query_with(&sql, values).fetch_one(&mut *db).await?;
+    let r = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *db).await?;
     r.try_get::<i64, _>(0)
 }
 
@@ -281,7 +304,7 @@ pub async fn count_where(db: &mut PgConnection, table: &'static str, conds: &[se
         q.and_where(c.clone());
     }
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let r = sqlx::query_with(&sql, values).fetch_one(&mut *db).await?;
+    let r = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *db).await?;
     r.try_get::<i64, _>(0)
 }
 
@@ -301,10 +324,43 @@ pub async fn ids_in_order_where(
         q.order_by((Alias::new(table), Alias::new("order")), Order::Asc);
     }
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(&mut *db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *db).await?;
     rows.iter().map(|r| r.try_get::<i64, _>(0)).collect()
 }
 
 pub async fn get_row(db: &mut PgConnection, table: &'static str, id: i64) -> Result<Option<Map<String, Value>>, sqlx::Error> {
     Ok(rows_by_ids(db, table, &[id]).await?.into_iter().next())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-175: no representation carries a stored password or header value.
+    #[test]
+    fn secrets_are_masked() {
+        assert_eq!(mask_passwords(&json!(["geheim", "x"])), json!([SECRET_MASK, SECRET_MASK]));
+        assert_eq!(mask_passwords(&json!("geheim")), json!(SECRET_MASK));
+        assert_eq!(mask_passwords(&Value::Null), Value::Null);
+        assert_eq!(mask_passwords(&json!([])), json!([]));
+        assert_eq!(
+            mask_headers(&json!({"Authorization": "Bearer abc", "X-Api-Key": 5})),
+            json!({"Authorization": SECRET_MASK, "X-Api-Key": SECRET_MASK})
+        );
+        assert_eq!(mask_headers(&Value::Null), Value::Null);
+        assert_eq!(mask_headers(&json!("raw")), json!(SECRET_MASK));
+    }
+
+    #[test]
+    fn nested_webhook_and_action_rows_are_masked() {
+        let row: Map<String, Value> =
+            serde_json::from_value(json!({"id": 3, "url": "http://localhost/hook", "headers": {"Authorization": "Bearer abc"}})).unwrap();
+        let out = render_plain(WEBHOOK_FIELDS, &row);
+        assert_eq!(out["headers"], json!({"Authorization": SECRET_MASK}));
+        assert_eq!(out["url"], json!("http://localhost/hook"));
+        assert!(!Value::Object(out).to_string().contains("Bearer abc"));
+        // an email row has no `headers` field and stays untouched
+        let mail: Map<String, Value> = serde_json::from_value(json!({"id": 1, "subject": "s", "body": "b", "to": "a@example.com"})).unwrap();
+        assert_eq!(render_plain(EMAIL_FIELDS, &mail)["to"], json!("a@example.com"));
+    }
 }

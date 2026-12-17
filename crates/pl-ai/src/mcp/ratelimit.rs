@@ -120,7 +120,8 @@ impl RateLimiter {
 /// (security wave 3 M1/M3: manual AI runs per user, failed MCP logins per
 /// client IP and as a global emergency brake).
 pub struct Budget {
-    limit: u32,
+    /// Changeable at run time ([`Budget::set_limit`]); units already taken stay counted.
+    limit: std::sync::atomic::AtomicU32,
     window: Duration,
     inner: Mutex<Keyed<VecDeque<Instant>>>,
 }
@@ -132,7 +133,19 @@ impl Budget {
 
     /// Like [`new`](Self::new) with its own key upper limit (tests).
     pub fn with_max_keys(limit: u32, window: Duration, max_keys: usize) -> Self {
-        Self { limit, window, inner: Mutex::new(Keyed::new(max_keys)) }
+        Self { limit: std::sync::atomic::AtomicU32::new(limit), window, inner: Mutex::new(Keyed::new(max_keys)) }
+    }
+
+    /// Current limit.
+    pub fn limit(&self) -> u32 {
+        self.limit.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Changes the limit for everything taken from now on (audit PR-317). Units taken earlier stay
+    /// counted in their window: a lower limit blocks at once when more than that is already used, a
+    /// higher limit frees the difference at once.
+    pub fn set_limit(&self, limit: u32) {
+        self.limit.store(limit, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn wait(&self, q: &VecDeque<Instant>, now: Instant) -> u64 {
@@ -163,7 +176,7 @@ impl Budget {
 
     pub(crate) fn try_take_at(&self, key: &str, n: u32, now: Instant) -> Result<(), u64> {
         self.with_queue(key, now, |q| {
-            if q.len() as u64 + u64::from(n) > u64::from(self.limit) {
+            if q.len() as u64 + u64::from(n) > u64::from(self.limit()) {
                 return Err(if q.is_empty() { self.window.as_secs().max(1) } else { self.wait(q, now) });
             }
             q.extend(std::iter::repeat_n(now, n as usize));
@@ -178,7 +191,7 @@ impl Budget {
     }
 
     pub(crate) fn exhausted_at(&self, key: &str, now: Instant) -> Option<u64> {
-        self.with_queue(key, now, |q| (q.len() as u64 >= u64::from(self.limit)).then(|| self.wait(q, now))).unwrap_or(Some(60))
+        self.with_queue(key, now, |q| (q.len() as u64 >= u64::from(self.limit())).then(|| self.wait(q, now))).unwrap_or(Some(60))
     }
 
     /// Consumes one unit without checking (e.g. count a failed attempt).
@@ -251,6 +264,30 @@ mod tests {
         assert_eq!(b.key_count(), 2);
         assert!(b.exhausted_at("z", t0 + Duration::from_secs(61)).is_none());
         assert_eq!(b.key_count(), 1);
+    }
+
+    /// PR-317: a changed limit applies to the next unit; what was used stays counted.
+    #[test]
+    fn limit_can_change_at_run_time() {
+        let day = Duration::from_secs(24 * 3600);
+        let b = Budget::new(5, day);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            assert!(b.try_take_at("vision", 1, t0).is_ok());
+        }
+        // lowered below the usage: blocked at once, the three used units are not forgotten
+        b.set_limit(2);
+        assert_eq!(b.limit(), 2);
+        assert!(b.try_take_at("vision", 1, t0).is_err());
+        assert!(b.exhausted_at("vision", t0).is_some());
+        // raised: exactly the difference to the usage is free (3 of 4 used)
+        b.set_limit(4);
+        assert!(b.try_take_at("vision", 1, t0).is_ok());
+        assert!(b.try_take_at("vision", 1, t0).is_err(), "the old usage still counts");
+        // the window still ends: a day later everything is free under the current limit
+        let t1 = t0 + day + Duration::from_secs(1);
+        assert!(b.try_take_at("vision", 4, t1).is_ok());
+        assert!(b.try_take_at("vision", 1, t1).is_err());
     }
 
     /// Many different keys: memory stays bounded.

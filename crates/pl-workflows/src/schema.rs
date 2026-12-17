@@ -89,6 +89,15 @@ pub const ACTION_REMOTE_OCR: i64 = 7;
 pub const ACTION_AI: i64 = 8;
 pub const AI_FIELDS: &[&str] = &["title", "tags", "correspondent", "document_type", "storage_path", "created"];
 
+/// Shown instead of a stored secret (`passwords` of an action, header values of a webhook) -
+/// PR-175. Same fixed-length mask as the mail account password. A client that sends it back keeps
+/// the stored value (`write::keep_stored_*`), so the literal string cannot be stored as a secret.
+pub const SECRET_MASK: &str = "**********";
+
+pub fn is_secret_mask(v: &Value) -> bool {
+    v.as_str() == Some(SECRET_MASK)
+}
+
 const INT4: (i64, i64) = (-2_147_483_648, 2_147_483_647);
 
 const fn tm2m(name_through: &'static str, other: &'static str, target: &'static str, order: M2mOrder) -> Col {

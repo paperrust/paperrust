@@ -31,10 +31,33 @@ pub const SALT: &str = "account";
 pub const CONFIRMATION_MAX_AGE: i64 = 60 * 60 * 24 * 3;
 pub const VERIFIED_EMAIL_SESSION_KEY: &str = "account_verified_email";
 
+/// Address check of every account form and of provider data: the project-wide validator plus
+/// the transport guard [`mail::address_is_safe`] (PR-361: no control characters or line breaks,
+/// complete mailbox and domain), before the value is looked up, stored or mailed to.
+pub fn is_valid_email(email: &str) -> bool {
+    pl_auth_api::http::is_valid_email(email) && mail::address_is_safe(email)
+}
+
+/// Absolute link for a mail (PR-037): bound to `PAPERLESS_URL` when it is set, like the password
+/// reset link (`get_reset_password_from_key_url`), so that a request arriving under another
+/// allowed host cannot move confirmation or reset links to that host. Without `PAPERLESS_URL`
+/// as before ([`absolute_uri`]). `path` starts with the script prefix (`/…`).
+pub fn mail_link(ctx: &Ctx, path: &str) -> String {
+    match public_link(ctx.s.paperless_url.as_deref(), path) {
+        Some(u) => u,
+        None => absolute_uri(ctx, path),
+    }
+}
+
+fn public_link(paperless_url: Option<&str>, path: &str) -> Option<String> {
+    let base = paperless_url.filter(|u| !u.is_empty())?;
+    Some(format!("{}{path}", base.trim_end_matches('/')))
+}
+
 /// `valid_email_or_none(email)` (Django `validate_email`, `EmailField.max_length` 254, lowercase).
 pub fn valid_email_or_none(email: Option<&str>) -> Option<String> {
     let e = email.filter(|e| !e.is_empty())?;
-    if !pl_auth_api::http::is_valid_email(e) || e.chars().count() > 254 {
+    if !is_valid_email(e) || e.chars().count() > 254 {
         return None;
     }
     Some(e.to_lowercase())
@@ -87,7 +110,11 @@ fn session_verified(ctx: &Ctx, email: &str) -> bool {
 }
 
 /// `cleanup_email_addresses(request, addresses)` (account variant, with DB reconciliation).
-pub async fn cleanup_email_addresses(ctx: &Ctx, addresses: Vec<EmailAddr>) -> R<(Vec<EmailAddr>, Option<String>)> {
+pub async fn cleanup_email_addresses(
+    ctx: &Ctx,
+    conn: &mut sqlx::PgConnection,
+    addresses: Vec<EmailAddr>,
+) -> R<(Vec<EmailAddr>, Option<String>)> {
     let mut e2a: Vec<EmailAddr> = Vec::new();
     let mut primary: Vec<String> = Vec::new();
     let mut verified: Vec<String> = Vec::new();
@@ -95,9 +122,9 @@ pub async fn cleanup_email_addresses(ctx: &Ctx, addresses: Vec<EmailAddr>) -> R<
     for mut address in addresses {
         let Some(email) = valid_email_or_none(Some(&address.email)) else { continue };
         address.email = email.clone();
-        let (exists,): (bool,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE email = $1)")
+        let (exists,): (bool,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE lower(email) = $1)")
             .bind(&email)
-            .fetch_one(ctx.st.db())
+            .fetch_one(&mut *conn)
             .await?;
         if exists {
             continue;
@@ -138,6 +165,21 @@ pub async fn cleanup_email_addresses(ctx: &Ctx, addresses: Vec<EmailAddr>) -> R<
 /// `setup_user_email(request, user, addresses)`: create rows (order as in allauth),
 /// set `account_verified_email` in the session to `None`, align `user.email` if needed.
 pub async fn setup_user_email(ctx: &mut Ctx, user_id: i64, user_email: &str, addresses: &[EmailAddr]) -> R<()> {
+    let mut tx = ctx.st.db().begin().await?;
+    setup_user_email_on(ctx, &mut tx, user_id, user_email, addresses).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// [`setup_user_email`] on the caller's connection (inside its transaction, PR-406): the user
+/// row and its addresses become visible together or not at all.
+pub async fn setup_user_email_on(
+    ctx: &mut Ctx,
+    conn: &mut sqlx::PgConnection,
+    user_id: i64,
+    user_email: &str,
+    addresses: &[EmailAddr],
+) -> R<()> {
     let mut prio = Vec::new();
     // adapter.unstash_verified_email
     let stashed = ctx.session.get(VERIFIED_EMAIL_SESSION_KEY).and_then(Value::as_str).map(str::to_string);
@@ -149,20 +191,20 @@ pub async fn setup_user_email(ctx: &mut Ctx, user_id: i64, user_email: &str, add
         prio.push(EmailAddr { email: user_email.to_lowercase(), verified: Value::Bool(false), primary: true });
     }
     prio.extend(addresses.iter().cloned());
-    let (addrs, primary) = cleanup_email_addresses(ctx, prio).await?;
+    let (addrs, primary) = cleanup_email_addresses(ctx, &mut *conn, prio).await?;
     for a in &addrs {
         sqlx::query("INSERT INTO account_emailaddress (email, verified, \"primary\", user_id) VALUES ($1, $2, $3, $4)")
             .bind(&a.email)
             .bind(a.is_verified())
             .bind(a.primary)
             .bind(user_id)
-            .execute(ctx.st.db())
+            .execute(&mut *conn)
             .await?;
     }
     if let Some(p) = primary
         && user_email.to_lowercase() != p.to_lowercase()
     {
-        sqlx::query("UPDATE auth_user SET email = $1 WHERE id = $2").bind(&p).bind(user_id).execute(ctx.st.db()).await?;
+        sqlx::query("UPDATE auth_user SET email = $1 WHERE id = $2").bind(&p).bind(user_id).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -171,11 +213,15 @@ pub async fn setup_user_email(ctx: &mut Ctx, user_id: i64, user_email: &str, add
 pub async fn has_verified_email(ctx: &Ctx, user_id: i64, email: Option<&str>) -> R<bool> {
     let (v,): (bool,) = match email.filter(|e| !e.is_empty()) {
         Some(e) => {
-            sqlx::query_as("SELECT COALESCE((SELECT verified FROM account_emailaddress WHERE user_id = $1 AND email = $2 LIMIT 1), false)")
-                .bind(user_id)
-                .bind(e.to_lowercase())
-                .fetch_one(ctx.st.db())
-                .await?
+            // lower(): stored addresses may be mixed-case (PR-375)
+            sqlx::query_as(
+                "SELECT COALESCE((SELECT verified FROM account_emailaddress WHERE user_id = $1 AND lower(email) = $2 \
+                 ORDER BY verified DESC LIMIT 1), false)",
+            )
+            .bind(user_id)
+            .bind(e.to_lowercase())
+            .fetch_one(ctx.st.db())
+            .await?
         }
         None => {
             sqlx::query_as("SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE user_id = $1 AND verified)")
@@ -218,14 +264,14 @@ pub async fn send_account_already_exists(ctx: &mut Ctx, email: &str) -> R<bool> 
         return Ok(false);
     }
     let l = ctx.lang;
-    let reset = absolute_uri(ctx, &crate::page::url(ctx, "account_reset_password"));
+    let reset = mail_link(ctx, &crate::page::url(ctx, "account_reset_password"));
     let body =
         format!("{}\n\n{reset}\n\n{}", crate::i18n::tf(l, "auth.mail.exists_text", &[("EMAIL", email)]), tr!(l, "auth.mail.ignore"),);
     let subject = tr!(l, "auth.mail.exists_subject");
     let m = Mail {
         from: ctx.s.default_from_email.clone(),
         to: email.to_string(),
-        subject: format!("[{}] {subject}", ctx.s.site_name),
+        subject: crate::mail::prefixed_subject(&ctx.s.site_name, subject),
         body: mail_wrap(ctx, &body),
     };
     if let Err(e) = mail::send(&ctx.s, &m).await {
@@ -255,15 +301,19 @@ pub async fn verification_sent(
 }
 
 /// `filter_users_by_email(email)` → count (for `assess_unique_email`, without active filter).
+///
+/// Addresses compare case-insensitively everywhere (PR-375): the profile and user API keep the
+/// spelling that was typed, so the stored column is lowered in SQL (`lower(email) = $1`) instead
+/// of comparing the lowered input with the raw column (allauth: `email__iexact`).
 pub async fn users_with_email(ctx: &Ctx, email: &str, exclude_user: Option<i64>) -> R<usize> {
     let email = email.to_lowercase();
-    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT user_id::int8, email FROM account_emailaddress WHERE email = $1")
+    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT user_id::int8, email FROM account_emailaddress WHERE lower(email) = $1")
         .bind(&email)
         .fetch_all(ctx.st.db())
         .await?;
     let mut ids: Vec<i64> = rows.into_iter().filter(|(_, e)| unicode_ci_eq(e, &email)).map(|(u, _)| u).collect();
     let rows: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id::int8, email FROM auth_user WHERE email = $1").bind(&email).fetch_all(ctx.st.db()).await?;
+        sqlx::query_as("SELECT id::int8, email FROM auth_user WHERE lower(email) = $1").bind(&email).fetch_all(ctx.st.db()).await?;
     ids.extend(rows.into_iter().filter(|(_, e)| unicode_ci_eq(e, &email)).map(|(u, _)| u));
     Ok(ids.into_iter().filter(|u| Some(*u) != exclude_user).count())
 }
@@ -323,9 +373,10 @@ pub fn confirmation_key(ctx: &Ctx, pk: i64) -> String {
 }
 
 /// `get_email_verification_url` (absolute URI, `ACCOUNT_DEFAULT_HTTP_PROTOCOL=https` forces https).
+/// Deviation (PR-037): with `PAPERLESS_URL` the link is bound to that origin ([`mail_link`]).
 pub fn verification_url(ctx: &Ctx, key: &str) -> String {
     let path = format!("{}accounts/confirm-email/{}/", ctx.s.base_url, crate::web::iri_to_uri(key));
-    absolute_uri(ctx, &path)
+    mail_link(ctx, &path)
 }
 
 /// `allauth.utils.build_absolute_uri(request, location)` without `protocol`.
@@ -373,7 +424,7 @@ pub async fn send_verification_to_address(ctx: &mut Ctx, pk: i64, email: &str, u
     let m = Mail {
         from: ctx.s.default_from_email.clone(),
         to: email.to_string(),
-        subject: format!("[{}] {subject}", ctx.s.site_name),
+        subject: crate::mail::prefixed_subject(&ctx.s.site_name, subject),
         body: mail_wrap(ctx, &body),
     };
     // Mail errors (no SMTP, server unreachable) only go to the log, no 500 – as with the
@@ -392,11 +443,14 @@ pub async fn send_verification_at_login(ctx: &mut Ctx, user_id: i64, username: &
     let addr = match login_email.filter(|e| !e.is_empty()) {
         Some(e) => {
             let row: Option<(i64, String, bool)> =
-                sqlx::query_as("SELECT id::int8, email, verified FROM account_emailaddress WHERE user_id = $1 AND email = $2")
-                    .bind(user_id)
-                    .bind(e.to_lowercase())
-                    .fetch_optional(ctx.st.db())
-                    .await?;
+                sqlx::query_as(
+                    "SELECT id::int8, email, verified FROM account_emailaddress WHERE user_id = $1 AND lower(email) = $2 \
+                     ORDER BY verified DESC, id LIMIT 1",
+                )
+                .bind(user_id)
+                .bind(e.to_lowercase())
+                .fetch_optional(ctx.st.db())
+                .await?;
             row
         }
         None => address_for_user(ctx, user_id).await?,
@@ -475,7 +529,7 @@ async fn confirm_view(ctx: &mut Ctx, key: String) -> R<axum::response::Response>
     if let Some((pk, email, uid)) = &obj {
         logout_other_user(ctx, *uid);
         let (conflict,): (bool,) =
-            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE id <> $1 AND verified AND email = $2)")
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE id <> $1 AND verified AND lower(email) = lower($2))")
                 .bind(pk)
                 .bind(email)
                 .fetch_one(ctx.st.db())
@@ -515,7 +569,7 @@ fn logout_other_user(ctx: &mut Ctx, uid: i64) {
 async fn verify_email(ctx: &mut Ctx, pk: i64, email: &str, uid: i64) -> R<bool> {
     let l = ctx.lang;
     let (conflict,): (bool,) =
-        sqlx::query_as("SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE id <> $1 AND verified AND email = $2)")
+        sqlx::query_as("SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE id <> $1 AND verified AND lower(email) = lower($2))")
             .bind(pk)
             .bind(email)
             .fetch_one(ctx.st.db())
@@ -554,6 +608,42 @@ mod tests {
         assert!(!super::key_matches_url("a/b"));
         assert!(!super::key_matches_url("a.b"));
         assert!(!super::key_matches_url(""));
+    }
+
+    /// PR-361: addresses with control characters are refused before any further processing,
+    /// in both shapes the form validator lets through (quoted local part, ACE top-level domain).
+    #[test]
+    fn email_with_control_characters_is_invalid() {
+        for bad in [
+            "\"a\r\nBcc: x@evil.invalid\"@example.invalid",
+            "\"a\nb\"@example.invalid",
+            "a@example.xn--\r\nRCPT TO:<x@evil.invalid>",
+            "a@example.xn--a\nb",
+            "a@example.xn--a b",
+            "a\0@example.invalid",
+        ] {
+            assert!(!is_valid_email(bad), "{bad:?}");
+            assert_eq!(valid_email_or_none(Some(bad)), None, "{bad:?}");
+        }
+        for ok in ["a@example.invalid", "\"quoted local\"@example.invalid", "user@xn--bcher-kva.xn--p1ai"] {
+            assert!(is_valid_email(ok), "{ok}");
+        }
+    }
+
+    /// PR-037: with a configured public URL every mail link uses that origin.
+    #[test]
+    fn mail_links_use_the_public_url() {
+        assert_eq!(
+            public_link(Some("https://docs.example.invalid"), "/accounts/confirm-email/abc/").as_deref(),
+            Some("https://docs.example.invalid/accounts/confirm-email/abc/")
+        );
+        assert_eq!(
+            public_link(Some("https://docs.example.invalid/"), "/paperless/accounts/password/reset/").as_deref(),
+            Some("https://docs.example.invalid/paperless/accounts/password/reset/")
+        );
+        // not configured: the caller falls back to the request host as before
+        assert_eq!(public_link(None, "/x/"), None);
+        assert_eq!(public_link(Some(""), "/x/"), None);
     }
 
     #[test]

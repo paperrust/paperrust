@@ -10,6 +10,10 @@ pl-core.workspace = true
 pl-authz.workspace = true
 # App logo check (v1 config write, shared with v2).
 pl-settings.workspace = true
+# Config write: the AI index rebuild is enqueued in the transaction of the change (audit PR-202).
+pl-queue.workspace = true
+# System status: open the search index the way the search backend does (audit PR-309).
+tantivy.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

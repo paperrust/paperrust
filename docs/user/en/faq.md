@@ -70,13 +70,22 @@ As in paperless-ngx 3.x: duplicates are consumed and marked by default; with
 
 ## How much memory does PaperRust need? Does it run on a Raspberry Pi?
 
-Measured on a small ARM computer (6 cores, 8 GB RAM, Docker): right after
-starting, about 100 MiB for PaperRust plus about 70 MiB for PostgreSQL. After consuming documents with
-text recognition, PaperRust held on to about 900 MiB in this measurement; this has been improved since
-(language models are freed after a period of inactivity), and a new measurement will follow. The
-database needs more memory and disk space with PaperRust than with paperless-ngx. A Raspberry Pi 4/5
-with a 64-bit system should work (same architecture), but has not been measured on its own. Numbers
-and conditions: [release notes → performance](../../RELEASE-NOTES-0.1.0.en.md#performance).
+There are two measurements, both in Docker with PostgreSQL 17 and one run each, in which 230
+made-up documents (200 text PDFs, 30 scans) were consumed. The table shows idle memory, PaperRust +
+database:
+
+| Device | Date, state | freshly started | after 230 documents |
+|---|---|---:|---:|
+| small ARM computer, 6 cores (4 for the containers), 8 GB RAM, NVMe | 20 Nov 2026, commit `e546b8f` | 74 + 64 = 138 MiB | 420 + 74 = 494 MiB |
+| Raspberry Pi 5, 8 GB RAM, microSD (3 cores for the containers) | 22 Nov 2026, version 0.1.1 | 51 + 72 = 123 MiB | 306 + 81 = 387 MiB |
+
+While documents are being consumed, PaperRust needs more than when idle. The database needs more
+memory and disk space with PaperRust than with paperless-ngx. So a **Raspberry Pi 5** has been
+measured (on the microSD card the interface answered more slowly at times during a batch import). A
+**Raspberry Pi 4** has **not been measured**; with a 64-bit system it should work (same
+architecture), but that is not confirmed. The reports (in German) are in the repository at
+`results/benchmark/2026-11-20-arm64/bericht.md` and `results/benchmark/2026-11-22-pi5/bericht.md`;
+older numbers and conditions: [release notes → performance](../../RELEASE-NOTES-0.1.0.en.md#performance).
 
 <a id="ai"></a>
 
@@ -97,8 +106,9 @@ separate worker) there is a shared cache in PostgreSQL: `PAPERRUST_CACHE=postgre
 
 ## Is there a Docker image?
 
-The image can be built from the repository (`docker/Dockerfile`, amd64 and arm64); it has not been
-published yet ([Installation → Docker](installation.md#docker)).
+Yes: `ghcr.io/paperrust/paperrust` for amd64 and arm64; the tag is the version (e.g. `0.1.3`). You
+can also build it yourself from the repository (`docker/Dockerfile`). See
+[Installation → Docker](installation.md#docker).
 
 <a id="why-rust"></a>
 

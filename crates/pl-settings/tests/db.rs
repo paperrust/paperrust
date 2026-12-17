@@ -414,3 +414,71 @@ async fn snapshot_rev_matches_values_during_apply() {
     }
     clean(&pool).await;
 }
+
+/// Audit PR-137: a change set that does nothing (reset of an unset value, `if_unset` skip) or
+/// fails leaves the published state number alone; the next write with the confirmed number works.
+#[tokio::test]
+#[ignore]
+async fn noop_and_failed_changes_keep_the_rev() {
+    let _g = LOCK.lock().await;
+    let pool = pool().await;
+    clean(&pool).await;
+    let sb = SecretBox::from_secret_key("k");
+    let set = |v: i64| vec![("PAPERLESS_EMAIL_PORT".to_string(), Input::Json(json!(v)))];
+    let r1 = store::apply(&pool, &sb, &set(587), &opts(), &actor(), Action::Set).await.unwrap();
+    let published = |pool: PgPool| async move {
+        let mut c = pool.acquire().await.unwrap();
+        store::current_rev(&mut c).await.unwrap()
+    };
+    // reset of a value that is not set
+    let r = store::apply(&pool, &sb, &[("PAPERLESS_EMAIL_HOST".into(), Input::Reset)], &opts(), &actor(), Action::Set).await.unwrap();
+    assert_eq!((r, published(pool.clone()).await), (r1, r1));
+    // skipped adoption
+    let o = ApplyOptions { if_unset: true, ..opts() };
+    let r = store::apply(&pool, &sb, &set(1), &o, &actor(), Action::Adopt).await.unwrap();
+    assert_eq!((r, published(pool.clone()).await), (r1, r1));
+    // rejected (stale state)
+    let o = ApplyOptions { expected_rev: Some(r1 - 1), ..opts() };
+    assert_eq!(store::apply(&pool, &sb, &set(2), &o, &actor(), Action::Set).await.unwrap_err().code(), "rev_conflict");
+    assert_eq!(published(pool.clone()).await, r1);
+    // the confirmed number still works, and the row carries the new number
+    let o = ApplyOptions { expected_rev: Some(r1), ..opts() };
+    let r2 = store::apply(&pool, &sb, &set(25), &o, &actor(), Action::Set).await.unwrap();
+    assert!(r2 > r1);
+    let row_rev: i64 =
+        sqlx::query_scalar("SELECT rev FROM paperrust_setting WHERE key = 'PAPERLESS_EMAIL_PORT'").fetch_one(&pool).await.unwrap();
+    assert_eq!((row_rev, published(pool.clone()).await), (r2, r2));
+    // rekey with nothing to do takes no number either
+    assert_eq!(store::rekey(&pool, &sb, &sb, &actor()).await.unwrap(), 0);
+    assert_eq!(published(pool.clone()).await, r2);
+}
+
+/// Audit PR-138: an export never mixes two configuration states – while a writer holds the
+/// settings lock in an open transaction, the export waits and then shows the finished state with
+/// its number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn export_is_one_finished_state() {
+    let _g = LOCK.lock().await;
+    let pool = pool().await;
+    clean(&pool).await;
+    let sb = SecretBox::from_secret_key("k");
+    store::apply(&pool, &sb, &[("PAPERLESS_EMAIL_PORT".into(), Input::Json(json!(587)))], &opts(), &actor(), Action::Set).await.unwrap();
+    // A writer in the middle of its change (same lock as `apply`).
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('paperrust_setting'))").execute(&mut *writer).await.unwrap();
+    let p2 = pool.clone();
+    let export = tokio::spawn(async move {
+        let sb = SecretBox::from_secret_key("k");
+        let mut c = p2.acquire().await.unwrap();
+        store::export(&mut c, &sb, false).await.unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!export.is_finished(), "the export must wait for the running change");
+    writer.rollback().await.unwrap();
+    let doc = export.await.unwrap();
+    let mut c = pool.acquire().await.unwrap();
+    assert_eq!(doc["rev"], json!(store::current_rev(&mut c).await.unwrap()));
+    assert_eq!(doc["settings"]["PAPERLESS_EMAIL_PORT"], json!("587"));
+    assert!(store::import_changes(&doc).is_ok());
+}

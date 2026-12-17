@@ -58,6 +58,32 @@ impl MailConfig {
     }
 }
 
+/// A setting as it is *now*: the process environment or a value saved in the UI
+/// (`pl_core::config::var`, live overlay), else the value this configuration was built with.
+fn live(key: &str, built_with: &Option<String>) -> String {
+    pl_core::config::var(key).or_else(|| built_with.clone()).unwrap_or_default()
+}
+
+impl MailConfig {
+    /// Gmail OAuth client id and secret, read at the time of use. `MailConfig` values live as
+    /// long as the process (callback: `OnceLock`, worker: copy made at registration); client
+    /// data changed in the settings must apply to the next authorization and token refresh.
+    pub fn gmail_credentials(&self) -> (String, String) {
+        (
+            live("PAPERLESS_GMAIL_OAUTH_CLIENT_ID", &self.gmail_client_id),
+            live("PAPERLESS_GMAIL_OAUTH_CLIENT_SECRET", &self.gmail_client_secret),
+        )
+    }
+
+    /// Outlook OAuth client id and secret, read at the time of use (see [`Self::gmail_credentials`]).
+    pub fn outlook_credentials(&self) -> (String, String) {
+        (
+            live("PAPERLESS_OUTLOOK_OAUTH_CLIENT_ID", &self.outlook_client_id),
+            live("PAPERLESS_OUTLOOK_OAUTH_CLIENT_SECRET", &self.outlook_client_secret),
+        )
+    }
+}
+
 static CONFIG: OnceLock<MailConfig> = OnceLock::new();
 
 /// Process-wide configuration, built from `pl_core::Config` on first use. Tests can call

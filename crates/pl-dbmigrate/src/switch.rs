@@ -18,7 +18,7 @@ use crate::migrate::{self, Mode, Options};
 use crate::report::Report as DbReport;
 use crate::source::{Source, redact};
 use crate::value::{NulPolicy, Policy, Utf8Policy};
-use crate::verify::{self, Counts, Files, Level, Report};
+use crate::verify::{self, Counts, Files, Level, Pending, Report};
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -76,9 +76,11 @@ Optionen:
   --target-media <ORDNER> Medienordner des Ziels; Standard: PAPERRUST_MEDIA_ROOT, beim Datenbank-
                           Umzug sonst derselbe Ordner wie die Quelle (Docker: gleiches Volume)
   --report-dir <ORDNER>   Bericht umstieg-bericht.{json,txt,html}; Standard: <DATA_DIR>/umstieg bzw. .
-  --api-url <URL>         Stichprobe über API v1 des laufenden PaperRust (z. B. http://127.0.0.1:8000)
+  --api-url <URL>         Stichprobe über API v1 des laufenden PaperRust (z. B. http://127.0.0.1:8000);
+                          zu einem anderen Rechner nur über https:// (der Token wird mitgeschickt)
   --api-token <TOKEN>     API-Token (oder PAPERRUST_MIGRATE_API_TOKEN)
-  --api-temp-token        Token eines Superusers aus der Ziel-DB nehmen bzw. kurz anlegen
+  --api-temp-token        für die Stichprobe kurz einen Token für einen Superuser ohne Token anlegen
+                          und danach löschen (bestehende Tokens werden nicht verwendet)
   --sample <N>            Stichprobengröße (Standard 10, 0 = aus)
   --no-download           Stichprobe ohne Herunterladen der Originale
   --paperrust <PROGRAMM>  paperrust-Programm für den Export-Import (Standard: daneben bzw. PATH)
@@ -177,6 +179,10 @@ pub fn parse(cmd: &str, args: &[String], get: &dyn Fn(&str) -> Option<String>) -
     if o.api_url.is_some() && o.api_token.is_none() && !o.api_temp_token {
         return Err("--api-url braucht --api-token, PAPERRUST_MIGRATE_API_TOKEN oder --api-temp-token".into());
     }
+    // the token is only sent over TLS or to this machine (audit PR-371)
+    if let Some(u) = &o.api_url {
+        crate::api::check_api_url(u)?;
+    }
     if o.target_media.is_none() {
         o.target_media = env_var(get, "MEDIA_ROOT").map(PathBuf::from);
     }
@@ -193,11 +199,11 @@ fn step(rep: &mut Report, quiet: bool, level: Level, name: &str, msg: impl Into<
     rep.step(level, name, msg);
 }
 
-/// Copy a folder recursively, existing target files are kept (no overwriting), symlinks
-/// are skipped. Returns: (copied, already present).
+/// Copy a folder recursively, existing target files of the same size are kept (no
+/// overwriting), symlinks are skipped. Returns: (copied or replaced, already present).
 #[cfg(test)]
 pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<(u64, u64)> {
-    crate::assist::copy_tree_progress(from, to, 0, true)
+    crate::assist::copy_tree_progress(from, to, 0, true).map(|s| (s.copied + s.replaced, s.kept))
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -207,26 +213,49 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Environment for `paperrust manage …` from the target URL (PAPERRUST_DB* removed, so that nothing
-/// foreign takes precedence).
-pub fn manage_env(target: &str, media: Option<&Path>) -> Result<Vec<(String, String)>> {
+/// Environment for `paperrust manage …` from the target URL. The child process must connect with
+/// exactly the settings the direct check of the target used (audit PR-377): password and TLS
+/// parameters (`sslmode`, `sslrootcert`, `sslcert`, `sslkey`) come from the URL and, where the URL
+/// leaves them open, from the `PG*` variables the database driver falls back to (`get`).
+pub fn manage_env(target: &str, media: Option<&Path>, get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<(String, String)>> {
     let u = url::Url::parse(target).context("Ziel-URL ungültig")?;
     let dec = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+    // like the driver: of repeated parameters the last one counts
+    let q = |names: &[&str]| u.query_pairs().filter(|(k, v)| names.contains(&k.as_ref()) && !v.is_empty()).last().map(|(_, v)| v.into_owned());
+    let pg = |name: &str| get(name).filter(|v| !v.is_empty());
+    let pass = q(&["password"]).or_else(|| u.password().map(dec)).or_else(|| pg("PGPASSWORD")).unwrap_or_default();
     let mut env = vec![
         ("PAPERLESS_DBENGINE".to_string(), "postgresql".to_string()),
         ("PAPERLESS_DBHOST".into(), u.host_str().unwrap_or("localhost").trim_matches(['[', ']']).to_string()),
         ("PAPERLESS_DBPORT".into(), u.port().unwrap_or(5432).to_string()),
         ("PAPERLESS_DBNAME".into(), dec(u.path().trim_start_matches('/'))),
         ("PAPERLESS_DBUSER".into(), dec(u.username())),
-        ("PAPERLESS_DBPASS".into(), dec(u.password().unwrap_or(""))),
+        ("PAPERLESS_DBPASS".into(), pass),
+        // always set: an inherited or default mode of the child must not differ from the check
+        ("PAPERLESS_DBSSLMODE".into(), q(&["sslmode", "ssl-mode"]).or_else(|| pg("PGSSLMODE")).unwrap_or_else(|| "prefer".into())),
     ];
-    if let Some((_, m)) = u.query_pairs().find(|(k, _)| k == "sslmode") {
-        env.push(("PAPERLESS_DBSSLMODE".into(), m.into_owned()));
+    let tls: [(&[&str], &str, &str); 3] = [
+        (&["sslrootcert", "ssl-root-cert", "ssl-ca"], "PGSSLROOTCERT", "PAPERLESS_DBSSLROOTCERT"),
+        (&["sslcert", "ssl-cert"], "PGSSLCERT", "PAPERLESS_DBSSLCERT"),
+        (&["sslkey", "ssl-key"], "PGSSLKEY", "PAPERLESS_DBSSLKEY"),
+    ];
+    for (names, pgvar, var) in tls {
+        if let Some(v) = q(names).or_else(|| pg(pgvar)) {
+            env.push((var.into(), v));
+        }
     }
     if let Some(m) = media {
         env.push(("PAPERLESS_MEDIA_ROOT".into(), m.display().to_string()));
     }
     Ok(env)
+}
+
+/// Inherited database settings (every prefix the server accepts, including `PAPERLESS_DB_OPTIONS`
+/// and the TLS variables) are removed before the values from the target URL are set, so that
+/// nothing foreign changes the connection of the child process (audit PR-377).
+fn inherited_db_var(name: &str) -> bool {
+    ["PAPERRUST_DB", "PAPERLESS_DB", "PAPERLESS_RS_DB"].iter().any(|p| name.starts_with(p))
+        || matches!(name, "PAPERRUST_MEDIA_ROOT" | "PAPERLESS_RS_MEDIA_ROOT")
 }
 
 fn paperrust_bin(o: &SwitchOptions) -> PathBuf {
@@ -245,12 +274,12 @@ async fn run_manage(o: &SwitchOptions, target: &str, args: &[&str]) -> Result<()
     let bin = paperrust_bin(o);
     let mut c = tokio::process::Command::new(&bin);
     c.arg("manage").args(args);
-    for (k, _) in std::env::vars() {
-        if k.starts_with("PAPERRUST_DB") || k == "PAPERRUST_MEDIA_ROOT" {
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(inherited_db_var) {
             c.env_remove(k);
         }
     }
-    for (k, v) in manage_env(target, o.target_media.as_deref())? {
+    for (k, v) in manage_env(target, o.target_media.as_deref(), &|k| std::env::var(k).ok())? {
         c.env(k, v);
     }
     c.stdin(std::process::Stdio::null());
@@ -347,6 +376,7 @@ async fn catch_up_in_place(
             }
             match crate::assist::pg_dump_backup(&pg_dump, url, &dir).await {
                 Ok(f) => {
+                    rep.changed.push(format!("Sicherungsdatei geschrieben: {}", f.display()));
                     step(
                         rep,
                         q,
@@ -371,6 +401,7 @@ async fn catch_up_in_place(
             }
             match crate::assist::template_copy(url).await {
                 Ok(name) => {
+                    rep.changed.push(format!("Sicherungskopie der Datenbank auf dem Server angelegt: {name}"));
                     step(
                         rep,
                         q,
@@ -405,10 +436,15 @@ async fn catch_up_in_place(
     if !q && plan.is_v2() {
         eprintln!("[....] Umbau paperless-ngx 2.x → {} ({} Schritte, SHA-256 aller Dateien) …", crate::schema::VERSION, plan.steps.len());
     }
+    let last = crate::catchup::last_recorded(plan);
+    rep.pending = last.clone().map(|(app, name)| Pending::CatchUp { app, name });
     let r = crate::catchup::apply_in_place(&mut c, plan, media).await;
     let _ = sqlx::Connection::close(c).await;
+    let changed = format!("bestehende Datenbank (Quelle = Ziel) auf den Stand von paperless-ngx {} umgebaut", crate::schema::VERSION);
     match r {
         Ok(applied) => {
+            rep.pending = None;
+            rep.changed.push(changed);
             step(
                 rep,
                 q,
@@ -427,14 +463,117 @@ async fn catch_up_in_place(
             Ok(true)
         }
         Err(e) => {
-            step(rep, q, Level::Fail, "Nachholen", format!("{e:#} – zurückgerollt, Datenbank unverändert"));
-            Ok(false)
+            // "rolled back" only when that was found; a COMMIT may have arrived although the
+            // client saw an error (audit PR-376)
+            let state = match &last {
+                Some((app, name)) => catchup_committed(url, app, name).await,
+                None => Some(false),
+            };
+            rep.pending = None;
+            match state {
+                Some(false) => {
+                    step(rep, q, Level::Fail, "Nachholen", format!("{e:#} – geprüft: zurückgerollt, Datenbank unverändert"));
+                    Ok(false)
+                }
+                Some(true) => {
+                    rep.changed.push(changed);
+                    step(
+                        rep,
+                        q,
+                        Level::Warn,
+                        "Nachholen",
+                        format!("beim Abschluss meldete die Verbindung einen Fehler ({e:#}); geprüft: die Änderungen sind vollständig festgeschrieben"),
+                    );
+                    Ok(true)
+                }
+                None => {
+                    step(
+                        rep,
+                        q,
+                        Level::Fail,
+                        "Nachholen",
+                        format!(
+                            "{e:#} – Ausgang unbekannt: die Datenbank ließ sich danach nicht prüfen, die Änderungen können \
+                             festgeschrieben sein oder nicht. Vor einem neuen Versuch mit `switch --dry-run` den Stand feststellen"
+                        ),
+                    );
+                    Ok(false)
+                }
+            }
         }
     }
 }
 
-pub async fn run(o: &SwitchOptions) -> Report {
-    let mut rep = Report {
+/// Was the in-place catch-up committed? `None` = could not be looked up.
+async fn catchup_committed(url: &str, app: &str, name: &str) -> Option<bool> {
+    tokio::time::timeout(std::time::Duration::from_secs(20), crate::catchup::committed(url, app, name)).await.ok().and_then(Result::ok)
+}
+
+/// What a run that ended early has changed and what is unknown (audit PR-376): durable changes so
+/// far, and for an operation that was under way its outcome as looked up now. `interrupted`:
+/// ended by Ctrl+C (also names the last completed step). Empty if nothing was changed.
+async fn abort_note(o: &SwitchOptions, rep: &Report, interrupted: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if interrupted {
+        match rep.steps.iter().rev().find(|s| s.level != Level::Fail) {
+            Some(s) => parts.push(format!("Zuletzt abgeschlossen: „{}“.", s.name)),
+            None => parts.push("Noch kein Schritt abgeschlossen.".into()),
+        }
+    }
+    if !rep.changed.is_empty() {
+        parts.push(format!("Bereits dauerhaft geändert: {}.", rep.changed.join("; ")));
+    } else if interrupted && rep.pending.is_none() {
+        parts.push("Bis dahin wurde nichts geändert (nur gelesen).".into());
+    }
+    let target = o.target.as_deref();
+    match &rep.pending {
+        None => {}
+        Some(Pending::Schema) => parts.push(
+            "Beim Anlegen des Ziel-Schemas (paperrust manage migrate) beendet: die Ziel-Datenbank kann bereits Tabellen enthalten."
+                .into(),
+        ),
+        Some(Pending::Import) => parts.push(
+            "Während des Imports (document_importer) beendet: Ziel-Datenbank und Ziel-Medienordner können teilweise befüllt sein; \
+             vor einem neuen Versuch die Ziel-Datenbank neu und leer anlegen."
+                .into(),
+        ),
+        Some(Pending::DbMove) => parts.push(format!(
+            "Während des Datenbank-Umzugs beendet. {}",
+            match target {
+                Some(t) => migrate::target_state_after_failure(t, migrate::WriteStart::Unknown).await,
+                None => migrate::TargetState::Unknown,
+            }
+            .text()
+        )),
+        Some(Pending::CatchUp { app, name }) => parts.push(
+            match match target {
+                Some(t) => catchup_committed(t, app, name).await,
+                None => None,
+            } {
+                Some(true) => "Nachholen: geprüft – die Änderungen an der bestehenden Datenbank sind vollständig festgeschrieben.",
+                Some(false) => "Nachholen: geprüft – zum Zeitpunkt der Prüfung war nichts festgeschrieben, die Datenbank ist unverändert.",
+                None => "Ausgang des Nachholens unbekannt (Datenbank nicht erreichbar): die bestehende Datenbank kann geändert sein oder nicht.",
+            }
+            .into(),
+        ),
+        Some(Pending::MediaCopy) => parts.push(
+            "Während des Kopierens der Dateien beendet: ein Teil liegt schon im Ziel-Medienordner (unfertige Dateien heißen \
+             .<Zufall>.paperrust-part und können gelöscht werden). Ein neuer Kopierlauf behält gleiche Dateien und ersetzt abweichende."
+                .into(),
+        ),
+    }
+    if rep.pending.is_some() || !rep.changed.is_empty() {
+        parts.push(
+            "Vor einem neuen Versuch den Stand feststellen: `paperrust-migrate-db switch --dry-run …` (Datenbank) bzw. `verify …` \
+             (Datenbank und Dateien)."
+                .into(),
+        );
+    }
+    parts.join(" ")
+}
+
+fn new_report(o: &SwitchOptions) -> Report {
+    Report {
         tool_version: env!("CARGO_PKG_VERSION").into(),
         mode: match o.cmd {
             Cmd::Switch => "switch",
@@ -446,37 +585,118 @@ pub async fn run(o: &SwitchOptions) -> Report {
         started: chrono::Utc::now().to_rfc3339(),
         target: o.target.as_deref().map(redact),
         ..Default::default()
-    };
-    let t0 = Instant::now();
-    if let Err(e) = run_inner(o, &mut rep).await {
-        step(&mut rep, o.quiet, Level::Fail, "Abbruch", format!("{e:#}"));
     }
+}
+
+fn close_report(rep: &mut Report, t0: Instant) {
     rep.finished = chrono::Utc::now().to_rfc3339();
     rep.duration_s = t0.elapsed().as_secs_f64();
     rep.finish();
-    if matches!(o.cmd, Cmd::Switch) && rep.verdict() != Level::Fail {
-        mark_search_index_for_rebuild();
-    }
+}
+
+#[cfg(test)]
+pub async fn run(o: &SwitchOptions) -> Report {
+    let mut rep = new_report(o);
+    let mut token = None;
+    run_into(o, &mut rep, &mut token, Instant::now()).await;
     rep
+}
+
+/// The whole run. Report and temporary API token live at the caller, so that an interruption
+/// (Ctrl+C drops this future) still knows what was done and can remove the token.
+async fn run_into(o: &SwitchOptions, rep: &mut Report, token: &mut Option<crate::api::TempToken>, t0: Instant) {
+    if let Err(e) = run_inner(o, rep, token).await {
+        let note = abort_note(o, rep, false).await;
+        rep.pending = None;
+        step(rep, o.quiet, Level::Fail, "Abbruch", if note.is_empty() { format!("{e:#}") } else { format!("{e:#} – {note}") });
+    }
+    close_report(rep, t0);
+    if matches!(o.cmd, Cmd::Switch) && rep.verdict() != Level::Fail {
+        let dir = search_index_dir(&|k| std::env::var(k).ok());
+        let r = mark_search_index_for_rebuild(&dir.path);
+        apply_index_marker_result(rep, o.quiet, &dir, r);
+    }
+}
+
+/// Index folder of the PaperRust instance on this machine.
+struct IndexDir {
+    path: PathBuf,
+    /// the data folder is set in the environment of this tool; `false` = only the built-in
+    /// default relative to the working directory, the real folder of the server is not known
+    explicit: bool,
+}
+
+/// The server keeps its search index in `<DATA_DIR>/index` (pl-core `Config::index_dir`; there is
+/// no separate index setting, `PAPERLESS_INDEX_DIR` is not read by the server) with
+/// `DATA_DIR` = `PAPERRUST_/PAPERLESS_DATA_DIR`, else `<PAPERRUST_BASE_DIR>/data`, else `./data`.
+/// Audit PR-449: the marker must go where the server looks, not to a guessed folder.
+fn search_index_dir(get: &dyn Fn(&str) -> Option<String>) -> IndexDir {
+    let var = |n: &str| ["PAPERRUST_", "PAPERLESS_", "PAPERLESS_RS_"].iter().find_map(|p| get(&format!("{p}{n}")).filter(|v| !v.trim().is_empty()));
+    match (var("DATA_DIR"), var("BASE_DIR")) {
+        (Some(d), _) => IndexDir { path: PathBuf::from(d).join("index"), explicit: true },
+        (None, Some(b)) => IndexDir { path: PathBuf::from(b).join("data").join("index"), explicit: true },
+        (None, None) => IndexDir { path: PathBuf::from("data").join("index"), explicit: false },
+    }
 }
 
 /// After a successful switch the search index must be rebuilt from the new database: leave the
 /// rebuild marker (`pl_search::schema::REBUILD_MARKER`, ".rebuilding") in the index folder, the next
 /// PaperRust start then rebuilds (`document_index reindex --if-needed`). Only if the folder exists
-/// on this machine (`PAPERLESS_INDEX_DIR`, else `<PAPERLESS_DATA_DIR>/index`, else the Docker default).
-fn mark_search_index_for_rebuild() {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let dir = var("PAPERLESS_INDEX_DIR")
-        .map(PathBuf::from)
-        .or_else(|| var("PAPERRUST_DATA_DIR").or_else(|| var("PAPERLESS_DATA_DIR")).map(|d| PathBuf::from(d).join("index")))
-        .unwrap_or_else(|| PathBuf::from("/usr/src/paperless/data/index"));
-    if dir.is_dir() {
-        // Best effort: without the marker the start-up check (empty/incomplete index) still applies.
-        let _ = std::fs::write(dir.join(".rebuilding"), b"");
+/// on this machine. Returns the marker path when written, `None` when there is no index folder.
+fn mark_search_index_for_rebuild(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !dir.is_dir() {
+        return Ok(None);
     }
+    let marker = dir.join(".rebuilding");
+    std::fs::write(&marker, b"")?;
+    Ok(Some(marker))
 }
 
-async fn run_inner(o: &SwitchOptions, rep: &mut Report) -> Result<()> {
+/// The outcome of the marker is always in the report. A marker that cannot be written (review
+/// finding 9) and an index folder that cannot be determined (audit PR-449) are a WARN "rebuild
+/// pending"; the verdict is recomputed.
+fn apply_index_marker_result(rep: &mut Report, quiet: bool, dir: &IndexDir, r: std::io::Result<Option<PathBuf>>) {
+    const HOW: &str = "nach dem Start bitte `paperrust manage document_index reindex` ausführen, sonst fehlen Suchergebnisse bzw. \
+                       zeigt die Suche alte Treffer";
+    match r {
+        Ok(Some(marker)) => step(
+            rep,
+            quiet,
+            Level::Info,
+            "Suchindex",
+            format!("zum Neuaufbau markiert ({}) – der nächste Start baut ihn aus der neuen Datenbank auf", marker.display()),
+        ),
+        Ok(None) if dir.explicit => step(
+            rep,
+            quiet,
+            Level::Info,
+            "Suchindex",
+            format!("unter {} gibt es noch keinen Suchindex – nichts zu markieren, er wird aus der neuen Datenbank aufgebaut", dir.path.display()),
+        ),
+        Ok(None) => step(
+            rep,
+            quiet,
+            Level::Warn,
+            "Suchindex",
+            format!(
+                "Neuaufbau des Suchindex steht aus: der Indexordner von PaperRust ließ sich hier nicht feststellen (kein \
+                 PAPERRUST_DATA_DIR in der Umgebung dieses Werkzeugs, {} gibt es nicht) – falls PaperRust schon einen Suchindex \
+                 hat, {HOW}",
+                dir.path.display()
+            ),
+        ),
+        Err(e) => step(
+            rep,
+            quiet,
+            Level::Warn,
+            "Suchindex",
+            format!("Neuaufbau des Suchindex steht aus: Markierung in {} nicht geschrieben ({e}) – {HOW}", dir.path.display()),
+        ),
+    }
+    rep.finish();
+}
+
+async fn run_inner(o: &SwitchOptions, rep: &mut Report, live_token: &mut Option<crate::api::TempToken>) -> Result<()> {
     let q = o.quiet;
     // ---- 1. Detect the source ----------------------------------------------------------------
     let mut det: Detection = detect::detect(&o.from, o.media.as_deref())?;
@@ -507,7 +727,8 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report) -> Result<()> {
     };
     let mut catchup: Option<crate::catchup::Plan> = None;
     let src = if let Some(exp) = &export {
-        rep.source_version = exp.version();
+        // bounded read; oversized metadata ends the run with a regular message (audit PR-025)
+        rep.source_version = exp.metadata_version()?;
         if exp.is_v1_export() {
             step(
                 rep,
@@ -640,6 +861,20 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report) -> Result<()> {
             _ => None,
         };
         if let Some((from, to)) = copy {
+            if crate::assist::target_inside_source(&from, &to) {
+                step(
+                    rep,
+                    q,
+                    Level::Fail,
+                    "Platz",
+                    format!(
+                        "Ziel-Medienordner {} liegt innerhalb der Quelle {} – die Kopie würde sich selbst kopieren; bitte einen Ordner außerhalb wählen (--target-media)",
+                        to.display(),
+                        from.display()
+                    ),
+                );
+                return Ok(());
+            }
             let (need, files) = crate::assist::dir_size(&from);
             match crate::assist::free_space(&to) {
                 Some(free) if free < need + need / 20 + (64 << 20) => {
@@ -754,11 +989,30 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report) -> Result<()> {
     if o.cmd == Cmd::Switch {
         if let Some(exp_path) = &det.export {
             let p = exp_path.display().to_string();
+            // both child processes commit on their own: track what is already durable (audit PR-376)
+            rep.pending = Some(Pending::Schema);
             run_manage(o, &target, &["migrate"]).await.context("Ziel-Schema anlegen")?;
-            match run_manage(o, &target, &["document_importer", &p]).await {
-                Ok(()) => step(rep, q, Level::Ok, "Import", "document_importer abgeschlossen"),
+            rep.changed.push("Ziel-Datenbank: Schema angelegt (paperrust manage migrate)".into());
+            rep.pending = Some(Pending::Import);
+            let r = run_manage(o, &target, &["document_importer", &p]).await;
+            rep.pending = None;
+            match r {
+                Ok(()) => {
+                    rep.changed.push("Export in das Ziel importiert (Datenbank und Dateien)".into());
+                    step(rep, q, Level::Ok, "Import", "document_importer abgeschlossen")
+                }
                 Err(e) => {
-                    step(rep, q, Level::Fail, "Import", format!("{e:#}"));
+                    rep.changed.push("Import begonnen und abgebrochen (Ziel-Datenbank und Ziel-Medienordner können teilweise befüllt sein)".into());
+                    step(
+                        rep,
+                        q,
+                        Level::Fail,
+                        "Import",
+                        format!(
+                            "{e:#} – das Ziel-Schema ist angelegt und der Import kann teilweise geschrieben haben; vor einem neuen \
+                             Versuch die Ziel-Datenbank neu und leer anlegen"
+                        ),
+                    );
                     return Ok(());
                 }
             }
@@ -783,11 +1037,21 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report) -> Result<()> {
                 ..Default::default()
             };
             let opts = db_options(o, url, Some(target.clone()), Mode::Migrate, det.media.clone());
+            rep.pending = Some(Pending::DbMove);
             let r = migrate::run(&opts, &mut db).await;
             if let Err(e) = &r {
                 db.error = Some(format!("{e:#}"));
                 db.result = "failed".into();
             }
+            // "rolled back" is only reported when the target was found empty (audit PR-376)
+            let state = if db.ok() {
+                None
+            } else {
+                let start = if db.target_empty_at_start == Some(true) { migrate::WriteStart::Started } else { migrate::WriteStart::NotStarted };
+                Some(migrate::target_state_after_failure(&target, start).await)
+            };
+            db.target_state = state.map(|s| s.text());
+            rep.pending = None;
             let _ = std::fs::create_dir_all(&o.report_dir);
             let _ = std::fs::write(
                 o.report_dir.join("migrate-db-report.json"),
@@ -799,10 +1063,18 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report) -> Result<()> {
                     q,
                     Level::Fail,
                     "Datenbank-Umzug",
-                    format!("{} – Ziel zurückgerollt (leer), Quelle unverändert", db.error.clone().unwrap_or_else(|| db_problems(&db))),
+                    format!(
+                        "{} – Quelle unverändert. {}",
+                        db.error.clone().unwrap_or_else(|| db_problems(&db)),
+                        db.target_state.clone().unwrap_or_default()
+                    ),
                 );
+                if let Some(migrate::TargetState::Committed(_)) = state {
+                    rep.changed.push("Ziel-Datenbank befüllt und festgeschrieben, obwohl der Umzug einen Fehler meldete".into());
+                }
                 return Ok(());
             }
+            rep.changed.push(format!("Ziel-Datenbank befüllt und festgeschrieben ({} Tabellen)", db.tables.len()));
             let rows: i64 = db.tables.iter().map(|t| t.source_rows).sum();
             step(
                 rep,
@@ -834,11 +1106,18 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report) -> Result<()> {
                 (Some(from), Some(to)) if !same_dir(from, to) => {
                     let (from2, to2, quiet) = (from.clone(), to.clone(), q);
                     let total = crate::assist::dir_size(from).1;
-                    let (c, k) = tokio::task::spawn_blocking(move || crate::assist::copy_tree_progress(&from2, &to2, total, quiet))
+                    rep.pending = Some(Pending::MediaCopy);
+                    let s = tokio::task::spawn_blocking(move || crate::assist::copy_tree_progress(&from2, &to2, total, quiet))
                         .await
                         .map_err(|e| anyhow!("Kopieren: {e}"))?
                         .with_context(|| format!("{} → {} kopieren", from.display(), to.display()))?;
-                    step(rep, q, Level::Ok, "Dateien kopiert", format!("{c} kopiert, {k} schon vorhanden (nicht überschrieben)"));
+                    rep.pending = None;
+                    rep.changed.push(format!("Dateien in den Ziel-Medienordner {} kopiert", to.display()));
+                    let mut msg = format!("{} kopiert, {} schon vorhanden und inhaltsgleich (nicht angefasst)", s.copied, s.kept);
+                    if s.replaced > 0 {
+                        msg.push_str(&format!(", {} unvollständige oder abweichende vorhandene Dateien ersetzt", s.replaced));
+                    }
+                    step(rep, q, Level::Ok, "Dateien kopiert", msg);
                 }
                 (Some(_), Some(_)) => step(rep, q, Level::Info, "Dateien", "Ziel nutzt denselben Medienordner – nichts zu kopieren"),
                 _ => step(
@@ -890,19 +1169,26 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report) -> Result<()> {
     match &o.api_url {
         Some(api) if o.sample > 0 => {
             let token = match &o.api_token {
-                Some(t) => Ok(crate::api::TempToken { key: t.clone(), created: false }),
+                Some(t) => Ok(crate::api::TempToken { key: t.clone(), created: false, user: None }),
                 None => crate::api::temp_token(&target).await,
             };
             match token {
                 Ok(t) => {
+                    // known to the caller from now on: an interruption removes it too
+                    if t.created {
+                        *live_token = Some(t.clone());
+                    }
                     let sample = crate::api::pick_sample(&src.docs, o.sample);
                     rep.spot = crate::api::spot_check(api, &t.key, &src.docs, &sample, o.download).await;
-                    if let Err(e) = crate::api::drop_temp_token(&target, &t).await {
-                        step(rep, q, Level::Warn, "API-Token", format!("vorübergehender Token nicht gelöscht: {e:#}"));
+                    if let Some(t) = live_token.take()
+                        && let Err(e) = crate::api::drop_temp_token(&target, &t).await
+                    {
+                        step(rep, q, Level::Warn, "API-Token", token_left_message(&t, &format!("{e:#}")));
                     }
                 }
                 Err(e) => {
                     rep.spot.status = "error".into();
+                    rep.spot.reason = Some(crate::api::token_error_reason(&e).into());
                     rep.spot.message = Some(format!("{e:#}"));
                 }
             }
@@ -917,6 +1203,15 @@ async fn run_inner(o: &SwitchOptions, rep: &mut Report) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A temporary token that could not be deleted is a valid administrator credential: say where.
+fn token_left_message(t: &crate::api::TempToken, why: &str) -> String {
+    format!(
+        "vorübergehender API-Token nicht gelöscht ({why}) – er ist weiter gültig; bitte den Token des Benutzers mit der ID {} \
+         in PaperRust löschen (Einstellungen → Benutzer bzw. Tabelle authtoken_token)",
+        t.user.map(|u| u.to_string()).unwrap_or_else(|| "?".into())
+    )
 }
 
 fn db_options(o: &SwitchOptions, source: &str, target: Option<String>, mode: Mode, media: Option<PathBuf>) -> Options {
@@ -967,8 +1262,8 @@ pub async fn detect_json(o: &SwitchOptions) -> serde_json::Value {
             let mut v = det.to_json();
             v["ok"] = true.into();
             if let Some(p) = &det.export {
-                match ExportSource::open(p) {
-                    Ok(e) => v["paperless_version"] = e.version().into(),
+                match ExportSource::open(p).and_then(|e| e.metadata_version()) {
+                    Ok(version) => v["paperless_version"] = version.into(),
                     Err(e) => {
                         v["ok"] = false.into();
                         v["error"] = format!("{e:#}").into();
@@ -1021,13 +1316,35 @@ pub async fn main(cmd: &str, args: &[String]) -> i32 {
         println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return if v["ok"] == true { 0 } else { 1 };
     }
-    let rep = tokio::select! {
-        r = run(&o) => r,
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("abgebrochen (Strg+C) – Datenbank-Ziel wird zurückgerollt, Quelle unverändert");
-            return 130;
-        }
+    // Report and token live here, outside the run: after Ctrl+C the report still says what was
+    // completed, what is durable and what is unknown, instead of a blanket "rolled back, source
+    // unchanged" (audit PR-376), and the temporary API token is removed (audit PR-026).
+    let mut rep = new_report(&o);
+    let mut token: Option<crate::api::TempToken> = None;
+    let t0 = Instant::now();
+    let interrupted = tokio::select! {
+        _ = run_into(&o, &mut rep, &mut token, t0) => false,
+        _ = tokio::signal::ctrl_c() => true,
     };
+    if interrupted {
+        rep.interrupted = true;
+        eprintln!("abgebrochen (Strg+C) – der Stand wird festgestellt …");
+        if let (Some(t), Some(target)) = (token.take(), &o.target) {
+            let r = tokio::time::timeout(std::time::Duration::from_secs(20), crate::api::drop_temp_token(target, &t)).await;
+            let why = match r {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("{e:#}")),
+                Err(_) => Some("Zeitüberschreitung".to_string()),
+            };
+            if let Some(why) = why {
+                step(&mut rep, false, Level::Warn, "API-Token", token_left_message(&t, &why));
+            }
+        }
+        let note = abort_note(&o, &rep, true).await;
+        rep.pending = None;
+        step(&mut rep, false, Level::Fail, "Abbruch", format!("durch Benutzer abgebrochen (Strg+C). {note}"));
+        close_report(&mut rep, t0);
+    }
     let text = rep.to_text();
     if !o.quiet {
         print!("{text}");
@@ -1041,6 +1358,9 @@ pub async fn main(cmd: &str, args: &[String]) -> i32 {
             }
         }
         Err(e) => eprintln!("Bericht in {} nicht schreibbar: {e}", o.report_dir.display()),
+    }
+    if interrupted {
+        return 130;
     }
     match rep.verdict() {
         Level::Ok | Level::Info => 0,
@@ -1084,14 +1404,16 @@ mod tests {
         assert_eq!(o.target.as_deref(), Some("postgres://paperless:paperless@db:5432/paperless"));
         assert_eq!(o.target_media, Some(PathBuf::from("/usr/src/paperless/media")));
         assert_eq!(o.report_dir, PathBuf::from("/usr/src/paperless/data").join("umstieg"));
-        let o = parse("verify", &a(&["--from", "x", "--target", "postgres://h/d", "--api-url", "http://a", "--api-temp-token"]), &none)
-            .unwrap();
-        assert!(o.api_temp_token);
+        let api = |url: &str| parse("verify", &a(&["--from", "x", "--target", "postgres://h/d", "--api-url", url, "--api-temp-token"]), &none);
+        assert!(api("http://127.0.0.1:8000").unwrap().api_temp_token);
+        assert!(api("https://paperrust.example").is_ok());
+        // audit PR-371: no token over plain HTTP to another host
+        assert!(api("http://a").unwrap_err().contains("https"));
     }
 
     #[test]
     fn manage_env_from_url() {
-        let e = manage_env("postgres://us%40r:p%3Aw@127.0.0.1:54329/db1?sslmode=disable", Some(Path::new("/m"))).unwrap();
+        let e = manage_env("postgres://us%40r:p%3Aw@127.0.0.1:54329/db1?sslmode=disable", Some(Path::new("/m")), &|_| None).unwrap();
         let get = |k: &str| e.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
         assert_eq!(get("PAPERLESS_DBUSER"), Some("us@r"));
         assert_eq!(get("PAPERLESS_DBPASS"), Some("p:w"));
@@ -1099,6 +1421,70 @@ mod tests {
         assert_eq!(get("PAPERLESS_DBNAME"), Some("db1"));
         assert_eq!(get("PAPERLESS_DBSSLMODE"), Some("disable"));
         assert_eq!(get("PAPERLESS_MEDIA_ROOT"), Some("/m"));
+        assert_eq!(get("PAPERLESS_DBSSLROOTCERT"), None);
+    }
+
+    /// Audit PR-377: the child processes get the same TLS settings and password as the direct
+    /// check – from the URL, else from the driver's `PG*` fallbacks – and nothing inherited.
+    #[test]
+    fn manage_env_carries_tls_parameters() {
+        let url = "postgres://u@db.example/p?sslmode=verify-full&sslrootcert=/tls/ca.pem&sslcert=/tls/client.crt&sslkey=/tls/client.key&password=q%26w";
+        let e = manage_env(url, None, &|_| None).unwrap();
+        let get = |k: &str| e.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("PAPERLESS_DBSSLMODE"), Some("verify-full"));
+        assert_eq!(get("PAPERLESS_DBSSLROOTCERT"), Some("/tls/ca.pem"));
+        assert_eq!(get("PAPERLESS_DBSSLCERT"), Some("/tls/client.crt"));
+        assert_eq!(get("PAPERLESS_DBSSLKEY"), Some("/tls/client.key"));
+        assert_eq!(get("PAPERLESS_DBPASS"), Some("q&w"), "password given as URL parameter");
+        // what the URL leaves open comes from the PG* variables the driver itself falls back to
+        let pg = |k: &str| match k {
+            "PGSSLMODE" => Some("require".to_string()),
+            "PGSSLROOTCERT" => Some("/env/ca.pem".to_string()),
+            "PGPASSWORD" => Some("envpw".to_string()),
+            _ => None,
+        };
+        let e = manage_env("postgres://u@h/p", None, &pg).unwrap();
+        let get = |k: &str| e.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("PAPERLESS_DBSSLMODE"), Some("require"));
+        assert_eq!(get("PAPERLESS_DBSSLROOTCERT"), Some("/env/ca.pem"));
+        assert_eq!(get("PAPERLESS_DBPASS"), Some("envpw"));
+        assert_eq!(get("PAPERLESS_DBSSLCERT"), None);
+        // without anything: the driver's default mode, set explicitly
+        let e = manage_env("postgres://u:pw@h/p", None, &|_| None).unwrap();
+        assert!(e.contains(&("PAPERLESS_DBSSLMODE".to_string(), "prefer".to_string())));
+        // inherited settings that would override or differ are removed first
+        for k in ["PAPERLESS_DBSSLROOTCERT", "PAPERLESS_DB_OPTIONS", "PAPERRUST_DBSSLMODE", "PAPERLESS_RS_DBHOST", "PAPERRUST_MEDIA_ROOT"] {
+            assert!(inherited_db_var(k), "{k}");
+        }
+        for k in ["PAPERLESS_DEBUG", "PAPERLESS_DATA_DIR", "PATH", "PGSSLMODE"] {
+            assert!(!inherited_db_var(k), "{k}");
+        }
+    }
+
+    /// Audit PR-376: what an early end reports depends on what was done, never a blanket
+    /// "rolled back, source unchanged".
+    #[tokio::test]
+    async fn abort_note_names_durable_changes_and_open_operations() {
+        let o = parse("switch", &a(&["--from", "x", "--dry-run"]), &|_| None).unwrap();
+        let mut rep = Report::default();
+        assert_eq!(abort_note(&o, &rep, false).await, "", "error before any change: nothing to add");
+        rep.step(Level::Ok, "Quelle gelesen", "ok");
+        let n = abort_note(&o, &rep, true).await;
+        assert!(n.contains("Zuletzt abgeschlossen: „Quelle gelesen“") && n.contains("nichts geändert"), "{n}");
+        rep.changed.push("Ziel-Datenbank: Schema angelegt".into());
+        rep.pending = Some(Pending::Import);
+        let n = abort_note(&o, &rep, true).await;
+        assert!(n.contains("Bereits dauerhaft geändert: Ziel-Datenbank: Schema angelegt"), "{n}");
+        assert!(n.contains("teilweise befüllt") && n.contains("--dry-run") && !n.contains("nichts geändert"), "{n}");
+        // an open database move without a reachable target: outcome unknown, not "rolled back"
+        let mut rep = Report { pending: Some(Pending::DbMove), ..Default::default() };
+        let n = abort_note(&o, &rep, true).await;
+        assert!(n.contains("unbekannt") && !n.contains("zurückgerollt"), "{n}");
+        rep.pending = Some(Pending::CatchUp { app: "documents".into(), name: "0030_x".into() });
+        let n = abort_note(&o, &rep, false).await;
+        assert!(n.contains("Ausgang des Nachholens unbekannt"), "{n}");
+        rep.pending = Some(Pending::MediaCopy);
+        assert!(abort_note(&o, &rep, false).await.contains("Kopierens"));
     }
 
     #[test]
@@ -1110,9 +1496,94 @@ mod tests {
         std::fs::write(src.join("documents/originals/b"), "b").unwrap();
         std::fs::create_dir_all(dst.join("documents/originals")).unwrap();
         std::fs::write(dst.join("documents/originals/a"), "alt").unwrap();
-        assert_eq!(copy_tree(&src, &dst).unwrap(), (1, 1));
-        assert_eq!(std::fs::read_to_string(dst.join("documents/originals/a")).unwrap(), "alt");
+        // "a" exists with the same size but other content: replaced (audit PR-434); "b" is new
+        assert_eq!(copy_tree(&src, &dst).unwrap(), (2, 0));
+        assert_eq!(std::fs::read_to_string(dst.join("documents/originals/a")).unwrap(), "neu");
+        // second run: both identical, nothing touched
+        assert_eq!(copy_tree(&src, &dst).unwrap(), (0, 2));
         assert!(same_dir(&src, &src.join(".")));
+    }
+
+    /// Review finding 9: a rebuild marker that cannot be written is not lost – WARN in the report.
+    #[test]
+    fn index_marker_failure_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let idx = d.path().join("index");
+        // `.rebuilding` occupied by a non-empty folder: writing the marker fails
+        std::fs::create_dir_all(idx.join(".rebuilding").join("x")).unwrap();
+        let r = mark_search_index_for_rebuild(&idx);
+        assert!(r.is_err());
+        let mut rep = Report::default();
+        rep.step(Level::Ok, "Umstieg", "ok");
+        assert_eq!(rep.finish(), Level::Ok);
+        apply_index_marker_result(&mut rep, true, &IndexDir { path: idx.clone(), explicit: true }, r);
+        assert_eq!(rep.verdict(), Level::Warn);
+        assert!(rep.steps.iter().any(|s| s.name == "Suchindex" && s.message.contains("reindex")));
+        // normal case and no index folder
+        let ok = d.path().join("index2");
+        std::fs::create_dir_all(&ok).unwrap();
+        assert_eq!(mark_search_index_for_rebuild(&ok).unwrap(), Some(ok.join(".rebuilding")));
+        assert_eq!(mark_search_index_for_rebuild(&d.path().join("none")).unwrap(), None);
+    }
+
+    /// Audit PR-449: the marker goes to `<DATA_DIR>/index` like the server reads it; a folder that
+    /// cannot be determined is reported as "rebuild pending".
+    #[test]
+    fn index_marker_follows_the_server_and_reports_unknown_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        std::fs::create_dir_all(data.join("index")).unwrap();
+        let data_s = data.to_string_lossy().into_owned();
+        // standard installation: DATA_DIR set; a foreign PAPERLESS_INDEX_DIR is not what the server uses
+        let other = d.path().join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        let other_s = other.to_string_lossy().into_owned();
+        let env = |k: &str| match k {
+            "PAPERLESS_DATA_DIR" => Some(data_s.clone()),
+            "PAPERLESS_INDEX_DIR" => Some(other_s.clone()),
+            _ => None,
+        };
+        let dir = search_index_dir(&env);
+        assert_eq!(dir.path, data.join("index"));
+        assert!(dir.explicit);
+        let mut rep = Report::default();
+        rep.step(Level::Ok, "Umstieg", "ok");
+        let r = mark_search_index_for_rebuild(&dir.path);
+        apply_index_marker_result(&mut rep, true, &dir, r);
+        assert!(data.join("index").join(".rebuilding").is_file());
+        assert!(!other.join(".rebuilding").exists());
+        assert_eq!(rep.verdict(), Level::Ok);
+        assert!(rep.steps.iter().any(|s| s.name == "Suchindex" && s.level == Level::Info && s.message.contains("markiert")));
+        // PAPERRUST_ name wins, BASE_DIR gives <base>/data/index
+        let env = |k: &str| match k {
+            "PAPERRUST_DATA_DIR" => Some("/rust/data".to_string()),
+            "PAPERLESS_DATA_DIR" => Some("/ngx/data".to_string()),
+            _ => None,
+        };
+        assert_eq!(search_index_dir(&env).path, PathBuf::from("/rust/data").join("index"));
+        let env = |k: &str| (k == "PAPERRUST_BASE_DIR").then(|| "/opt/pr".to_string());
+        assert_eq!(search_index_dir(&env).path, PathBuf::from("/opt/pr").join("data").join("index"));
+
+        // different, not existing path given explicitly: no stale index there, said in the report
+        let gone = d.path().join("gone");
+        let gone_s = gone.to_string_lossy().into_owned();
+        let dir = search_index_dir(&|k| (k == "PAPERRUST_DATA_DIR").then(|| gone_s.clone()));
+        let mut rep = Report::default();
+        let r = mark_search_index_for_rebuild(&dir.path);
+        assert_eq!(r.as_ref().unwrap(), &None);
+        apply_index_marker_result(&mut rep, true, &dir, r);
+        assert_eq!(rep.verdict(), Level::Ok);
+        assert!(rep.steps.iter().any(|s| s.name == "Suchindex" && s.message.contains("noch keinen Suchindex")));
+
+        // nothing known about the data folder and no index at the default place: rebuild pending
+        let dir = IndexDir { path: d.path().join("nowhere").join("data").join("index"), explicit: false };
+        assert!(!search_index_dir(&|_| None).explicit);
+        let mut rep = Report::default();
+        rep.step(Level::Ok, "Umstieg", "ok");
+        let r = mark_search_index_for_rebuild(&dir.path);
+        apply_index_marker_result(&mut rep, true, &dir, r);
+        assert_eq!(rep.verdict(), Level::Warn);
+        assert!(rep.steps.iter().any(|s| s.name == "Suchindex" && s.message.contains("steht aus") && s.message.contains("reindex")));
     }
 
     /// End-to-end without a database: export folder in dry run, one original damaged.

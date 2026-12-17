@@ -394,55 +394,146 @@ pub struct PatchBody {
     pub expected_rev: Option<i64>,
 }
 
-/// Protection against lock-out (§1.4 footnote ²): `DISABLE_REGULAR_LOGIN`/`REDIRECT_LOGIN_TO_SSO` only
-/// if an SSO provider is configured and the saving user has a linked SSO account.
-async fn lockout_check(state: &AppState, s: &Settings, p: &Principal, values: &Map<String, Value>) -> R<()> {
-    let enabling = ["PAPERLESS_DISABLE_REGULAR_LOGIN", "PAPERLESS_REDIRECT_LOGIN_TO_SSO"]
-        .into_iter()
-        .filter(|k| {
-            values.iter().any(|(vk, v)| {
-                pl_settings::schema::find(vk).is_some_and(|d| d.key == *k)
-                    && match v {
-                        Value::Bool(b) => *b,
-                        Value::String(s) => pl_core::config::str_to_bool(s).unwrap_or(false),
-                        _ => false,
-                    }
-            })
-        })
-        .collect::<Vec<_>>();
-    if enabling.is_empty() {
-        return Ok(());
+pub(crate) const KEY_DISABLE_REGULAR_LOGIN: &str = "PAPERLESS_DISABLE_REGULAR_LOGIN";
+pub(crate) const KEY_REDIRECT_LOGIN_TO_SSO: &str = "PAPERLESS_REDIRECT_LOGIN_TO_SSO";
+pub(crate) const KEY_SOCIALACCOUNT_PROVIDERS: &str = "PAPERLESS_SOCIALACCOUNT_PROVIDERS";
+const LOGIN_KEYS: [&str; 3] = [KEY_DISABLE_REGULAR_LOGIN, KEY_REDIRECT_LOGIN_TO_SSO, KEY_SOCIALACCOUNT_PROVIDERS];
+
+/// The part of the configuration that decides how users can log in (PR-012).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct LoginState {
+    /// `DISABLE_REGULAR_LOGIN` or `REDIRECT_LOGIN_TO_SSO`: the local login form is not offered
+    pub sso_only: bool,
+    /// ids a linked account can carry in `socialaccount_socialaccount.provider`
+    pub providers: std::collections::BTreeSet<String>,
+}
+
+/// Provider ids of `SOCIALACCOUNT_PROVIDERS`: the provider classes (top-level keys) and, for providers
+/// with several apps (OpenID Connect), each `APPS[].provider_id` (legacy: `SERVERS[].id`).
+pub(crate) fn provider_ids(v: &Value) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(o) = v.as_object() else { return out };
+    for (class, cfg) in o {
+        out.insert(class.clone());
+        for (list, field) in [("APPS", "provider_id"), ("SERVERS", "id")] {
+            for app in cfg.get(list).and_then(Value::as_array).into_iter().flatten() {
+                if let Some(id) = app.get(field).and_then(Value::as_str).filter(|i| !i.is_empty()) {
+                    out.insert(id.to_string());
+                }
+            }
+        }
     }
-    let providers: Option<Value> = values
-        .iter()
-        .find(|(k, _)| pl_settings::schema::find(k).is_some_and(|d| d.key == "PAPERLESS_SOCIALACCOUNT_PROVIDERS"))
-        .map(|(_, v)| match v {
-            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
-            other => other.clone(),
-        })
-        .or_else(|| s.value("PAPERLESS_SOCIALACCOUNT_PROVIDERS").and_then(|v| serde_json::from_str(v).ok()));
-    let has_provider = providers.as_ref().and_then(Value::as_object).is_some_and(|o| !o.is_empty());
-    let linked: bool = sqlx::query_scalar(
-        "SELECT to_regclass('public.socialaccount_socialaccount') IS NOT NULL
-           AND EXISTS (SELECT 1 FROM socialaccount_socialaccount WHERE user_id = $1)",
-    )
-    .bind(i32::try_from(p.user_id).unwrap_or(-1))
-    .fetch_one(state.db())
-    .await
-    .unwrap_or(false);
-    if has_provider && linked {
-        return Ok(());
-    }
-    let msg = if has_provider {
-        "You would lock yourself out: link an SSO account to your user first."
-    } else {
-        "You would lock yourself out: configure an SSO provider (SOCIALACCOUNT_PROVIDERS) first."
+    out
+}
+
+fn raw_bool(raw: Option<&str>) -> bool {
+    raw.and_then(pl_core::config::str_to_bool).unwrap_or(false)
+}
+
+fn raw_providers(raw: Option<&str>) -> std::collections::BTreeSet<String> {
+    raw.and_then(|r| serde_json::from_str::<Value>(r).ok()).map(|v| provider_ids(&v)).unwrap_or_default()
+}
+
+/// Canonical string of `key` after `changes` were applied to `s`. A key the environment sets (locked)
+/// keeps its effective value whatever is written; a reset falls back to the layer below the database.
+fn value_after(s: &Settings, changes: &[(String, Input)], key: &str) -> Option<String> {
+    let entry = s.get(key);
+    let current = entry.and_then(|e| e.value.clone());
+    let Some((_, input)) = changes.iter().rev().find(|(k, _)| pl_settings::schema::find(k).is_some_and(|d| d.key == key)) else {
+        return current;
     };
-    let mut m = Map::new();
-    for k in enabling {
-        m.insert(k.into(), json!([msg]));
+    let from_db = entry.is_some_and(|e| matches!(e.source, Source::Db | Source::AppConfig));
+    if entry.is_some_and(|e| e.locked) && !from_db {
+        return current;
     }
-    Err(SettingsError::invalid(m))
+    let below = || match entry {
+        Some(e) if from_db => e.shadowed.as_ref().and_then(|sh| sh.value.clone()).or_else(|| e.def.default.map(str::to_string)),
+        _ => current.clone(),
+    };
+    match input {
+        Input::Reset | Input::Json(Value::Null) => below(),
+        Input::Raw(r) => Some(r.clone()),
+        Input::Json(Value::String(v)) => Some(v.clone()),
+        Input::Json(other) => Some(other.to_string()),
+    }
+}
+
+impl LoginState {
+    fn of(value: impl Fn(&str) -> Option<String>) -> Self {
+        LoginState {
+            sso_only: raw_bool(value(KEY_DISABLE_REGULAR_LOGIN).as_deref()) || raw_bool(value(KEY_REDIRECT_LOGIN_TO_SSO).as_deref()),
+            providers: raw_providers(value(KEY_SOCIALACCOUNT_PROVIDERS).as_deref()),
+        }
+    }
+
+    pub(crate) fn current(s: &Settings) -> Self {
+        Self::of(|k| s.value(k).map(str::to_string))
+    }
+
+    pub(crate) fn after(s: &Settings, changes: &[(String, Input)]) -> Self {
+        Self::of(|k| value_after(s, changes, k))
+    }
+}
+
+const LOCKOUT_NO_PROVIDER: &str = "You would lock yourself out: configure an SSO provider (SOCIALACCOUNT_PROVIDERS) first.";
+const LOCKOUT_NOT_LINKED: &str = "You would lock yourself out: link an SSO account of a configured provider to your user first.";
+
+/// Would the change `before` -> `after` leave the saving user (linked SSO accounts `linked`, by provider
+/// id) without a working login? `None` = fine. A write that does not change the login configuration is
+/// never refused (it cannot make things worse).
+pub(crate) fn lockout_message(before: &LoginState, after: &LoginState, linked: &[String]) -> Option<&'static str> {
+    if !after.sso_only || before == after {
+        return None;
+    }
+    if after.providers.is_empty() {
+        return Some(LOCKOUT_NO_PROVIDER);
+    }
+    if !linked.iter().any(|p| after.providers.contains(p)) {
+        return Some(LOCKOUT_NOT_LINKED);
+    }
+    None
+}
+
+/// Protection against lock-out (§1.4 footnote ², PR-012) for **every** write path (PATCH, reset, adopt,
+/// import): the configuration that would result from `changes` must leave the saving user a working
+/// login - with the local login switched off, an SSO provider must remain and the user must have an
+/// account linked to one of the remaining providers.
+///
+/// Returns the rev the write has to be bound to: for a write that touches the login configuration this
+/// is the rev of the checked snapshot `s` (unless the caller gave one), so a concurrent settings change
+/// between this check and the write ends in `rev_conflict` instead of an unchecked result.
+pub(crate) async fn lockout_guard(
+    state: &AppState,
+    s: &Settings,
+    p: &Principal,
+    changes: &[(String, Input)],
+    expected: Option<i64>,
+) -> R<Option<i64>> {
+    let touched: Vec<&'static str> = LOGIN_KEYS
+        .into_iter()
+        .filter(|key| changes.iter().any(|(k, _)| pl_settings::schema::find(k).is_some_and(|d| d.key == *key)))
+        .collect();
+    if touched.is_empty() {
+        return Ok(expected);
+    }
+    let (before, after) = (LoginState::current(s), LoginState::after(s, changes));
+    if !after.sso_only {
+        return Ok(expected);
+    }
+    // No table (allauth never migrated) = no linked account.
+    let linked: Vec<String> = sqlx::query_scalar("SELECT provider::text FROM socialaccount_socialaccount WHERE user_id = $1")
+        .bind(i32::try_from(p.user_id).unwrap_or(-1))
+        .fetch_all(state.db())
+        .await
+        .unwrap_or_default();
+    if let Some(msg) = lockout_message(&before, &after, &linked) {
+        let mut m = Map::new();
+        for k in touched {
+            m.insert(k.into(), json!([msg]));
+        }
+        return Err(SettingsError::invalid(m));
+    }
+    Ok(expected.or(Some(s.rev)))
 }
 
 /// `PATCH /settings` `{"values":{KEY:value,…},"expected_rev":N}` – atomic.
@@ -481,7 +572,7 @@ pub async fn patch(State(state): State<AppState>, Caller(p): Caller, headers: He
     };
     let h = handle(&state);
     let s = snapshot(&state, &h).await?;
-    lockout_check(&state, &s, &p, &body.values).await?;
+    let expected = lockout_guard(&state, &s, &p, &changes, expected).await?;
     let opts = ApplyOptions { expected_rev: expected, env: Some(h.env()), if_unset: false };
     let rev = store::apply(state.db(), h.secret_box(), &changes, &opts, &actor(&p), Action::Set).await?;
     finish_write(&state, &h, &access, &changes, rev).await
@@ -557,12 +648,23 @@ pub async fn reset(State(state): State<AppState>, Caller(p): Caller, headers: He
     }
     let expected = crate::http::if_match(&headers).map_err(|_| SettingsError::field("If-Match", "Expected the settings rev."))?;
     let h = handle(&state);
-    if def.key == "PAPERLESS_APP_LOGO" {
-        remove_logo_file(&state).await;
-    }
     let changes = vec![(def.key.to_string(), Input::Reset)];
+    let expected = if LOGIN_KEYS.contains(&def.key) {
+        let s = snapshot(&state, &h).await?;
+        lockout_guard(&state, &s, &p, &changes, expected).await?
+    } else {
+        expected
+    };
+    // PR-011: the file goes only after the database confirmed the reset (stale If-Match or a database
+    // error keep the active logo), and only if the configuration no longer points at it.
+    let is_logo = def.key == "PAPERLESS_APP_LOGO";
+    let _logo = if is_logo { Some(LOGO_CHANGE.lock().await) } else { None };
+    let old_logo = if is_logo { current_logo(&state).await.ok().flatten() } else { None };
     let opts = ApplyOptions { expected_rev: expected, env: Some(h.env()), if_unset: false };
     let rev = store::apply(state.db(), h.secret_box(), &changes, &opts, &actor(&p), Action::Reset).await?;
+    if let Some(old) = &old_logo {
+        remove_replaced_logo(&state, old).await;
+    }
     finish_write(&state, &h, &access, &changes, rev).await
 }
 
@@ -627,7 +729,7 @@ pub async fn restart(State(state): State<AppState>, Caller(p): Caller, V2Json(bo
     if !access.superuser {
         return Err(SettingsError::forbidden());
     }
-    confirm_password(&p, body.password.as_deref())?;
+    confirm_password(&p, body.password.as_deref()).await?;
     let h = handle(&state);
     if !pl_settings::restart::supported(h.env()) {
         return Err(SettingsError::new(
@@ -645,13 +747,16 @@ pub async fn restart(State(state): State<AppState>, Caller(p): Caller, V2Json(bo
     Ok((StatusCode::ACCEPTED, axum::Json(json!({"restarting": true, "exit_code": pl_settings::restart::EXIT_CODE}))).into_response())
 }
 
-pub(crate) fn confirm_password(p: &Principal, password: Option<&str>) -> R<()> {
+pub(crate) async fn confirm_password(p: &Principal, password: Option<&str>) -> R<()> {
     let Some(pw) = password.filter(|p| !p.is_empty()) else {
         return Err(SettingsError::field("password", "Please confirm with your password."));
     };
     let user = p.ext.downcast_ref::<pl_store::AuthExt>().and_then(|e| e.ctx.user.clone()).ok_or_else(SettingsError::forbidden)?;
-    if !pl_authz::hashers::check_password(pw, &user.password) {
-        return Err(SettingsError::field("password", "Wrong password."));
+    // Off the async threads and under the process-wide hashing limit (DoS audit 2026-12).
+    match pl_authz::hashers::verify_password_gated(pw, &user.password).await {
+        Ok(v) if v.is_correct => {}
+        Ok(_) => return Err(SettingsError::field("password", "Wrong password.")),
+        Err(_) => return Err(SettingsError::field("password", "The server is busy. Please try again in a moment.")),
     }
     Ok(())
 }
@@ -660,14 +765,28 @@ pub(crate) fn confirm_password(p: &Principal, password: Option<&str>) -> R<()> {
 // Logo (multipart, §2.8) – same storage path as v1 (`upload_to="logo/"`, MEDIA_ROOT)
 // ---------------------------------------------------------------------------------------------
 
-async fn remove_logo_file(state: &AppState) {
+/// Serialises logo changes of this process (upload, reset), so "read the old name, write the new
+/// reference, remove the old file" of two requests cannot interleave.
+static LOGO_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The logo the configuration points at (`Err` = could not be read; then nothing may be deleted).
+async fn current_logo(state: &AppState) -> Result<Option<String>, sqlx::Error> {
     let cur: Option<Option<String>> = sqlx::query_scalar("SELECT app_logo FROM paperless_applicationconfiguration ORDER BY id LIMIT 1")
         .fetch_optional(state.db())
-        .await
-        .ok()
-        .flatten();
-    if let Some(Some(name)) = cur.filter(|n| n.as_ref().is_some_and(|n| !n.is_empty()))
-        && let Some(p) = crate::settings_logo::media_path(&state.config().media_root, &name)
+        .await?;
+    Ok(cur.flatten().filter(|n| !n.is_empty()))
+}
+
+/// May the file `candidate` go? Only if the configuration was read and no longer points at it (PR-011).
+pub(crate) fn logo_replaced(candidate: &str, current: Result<Option<&str>, ()>) -> bool {
+    matches!(current, Ok(cur) if cur != Some(candidate))
+}
+
+/// Remove the logo file `name` if the configuration no longer references it.
+async fn remove_replaced_logo(state: &AppState, name: &str) {
+    let current = current_logo(state).await;
+    if logo_replaced(name, current.as_ref().map(|c| c.as_deref()).map_err(|_| ()))
+        && let Some(p) = crate::settings_logo::media_path(&state.config().media_root, name)
     {
         let _ = tokio::fs::remove_file(p).await;
     }
@@ -695,16 +814,22 @@ pub async fn put_logo(State(state): State<AppState>, Caller(p): Caller, mut mp: 
     let max_pixels = h.load().env().int("PAPERLESS_MAX_IMAGE_PIXELS").ok().flatten();
     let (clean_name, bytes) = crate::settings_logo::validate(&name, &data, max_pixels).map_err(|m| SettingsError::field("app_logo", m))?;
     let media = state.config().media_root.clone();
+    // PR-011: the old file is removed only after the new reference is stored, and only the file that
+    // was actually replaced; a failed write removes the new upload and leaves the active logo alone.
+    let _logo = LOGO_CHANGE.lock().await;
+    let old_logo = current_logo(&state).await.ok().flatten();
     let stored = crate::settings_logo::store(&media, &clean_name, &bytes).await.map_err(SettingsError::internal)?;
-    remove_logo_file(&state).await;
     let changes = vec![(def.key.to_string(), Input::Json(Value::String(stored.clone())))];
     let opts = ApplyOptions { expected_rev: None, env: None, if_unset: false };
     match store::apply(state.db(), h.secret_box(), &changes, &opts, &actor(&p), Action::Set).await {
-        Ok(rev) => finish_write(&state, &h, &access, &changes, rev).await,
-        Err(e) => {
-            if let Some(p) = crate::settings_logo::media_path(&media, &stored) {
-                let _ = tokio::fs::remove_file(p).await;
+        Ok(rev) => {
+            if let Some(old) = old_logo.filter(|o| *o != stored) {
+                remove_replaced_logo(&state, &old).await;
             }
+            finish_write(&state, &h, &access, &changes, rev).await
+        }
+        Err(e) => {
+            remove_replaced_logo(&state, &stored).await;
             Err(e.into())
         }
     }
@@ -751,6 +876,78 @@ mod tests {
         assert!(changer.can_write(lang) && !changer.can_write(host));
         let nobody = access(false, false, false, true);
         assert!(!nobody.any() && !nobody.can_read(lang));
+    }
+
+    fn settings_with(pairs: &[(&str, &str)]) -> Settings {
+        let env = pl_core::config::Env::from_pairs(pairs.iter().copied());
+        Settings::build(&pl_settings::layer::Layers::new(env), 0, None)
+    }
+
+    const OIDC: &str = r#"{"openid_connect":{"APPS":[{"provider_id":"keycloak","name":"KC"}]}}"#;
+
+    #[test]
+    fn provider_ids_cover_classes_and_apps() {
+        let ids = provider_ids(&serde_json::from_str(OIDC).unwrap());
+        assert!(ids.contains("openid_connect") && ids.contains("keycloak"));
+        let ids = provider_ids(&json!({"github": {}, "openid_connect": {"SERVERS": [{"id": "old"}]}}));
+        assert!(ids.contains("github") && ids.contains("old"));
+        assert!(provider_ids(&json!({})).is_empty() && provider_ids(&json!("x")).is_empty());
+    }
+
+    /// PR-012: every way to reach "SSO only" without a usable SSO login for the saving user is refused.
+    #[test]
+    fn lockout_is_judged_on_the_resulting_state() {
+        let linked = vec!["keycloak".to_string()];
+        let key = |k: &str| k.to_string();
+
+        // enabling without a provider / without a linked account
+        let s = settings_with(&[]);
+        let ch = vec![(key(KEY_DISABLE_REGULAR_LOGIN), Input::Json(json!(true)))];
+        let (b, a) = (LoginState::current(&s), LoginState::after(&s, &ch));
+        assert_eq!(lockout_message(&b, &a, &linked), Some(LOCKOUT_NO_PROVIDER));
+        let ch = vec![(key(KEY_DISABLE_REGULAR_LOGIN), Input::Json(json!(true))), (key(KEY_SOCIALACCOUNT_PROVIDERS), Input::Raw(OIDC.into()))];
+        let a = LoginState::after(&s, &ch);
+        assert_eq!(lockout_message(&b, &a, &[]), Some(LOCKOUT_NOT_LINKED));
+        assert_eq!(lockout_message(&b, &a, &linked), None);
+
+        // the linked account belongs to a provider that is being removed (import/adopt/PATCH alike)
+        let s = settings_with(&[(KEY_DISABLE_REGULAR_LOGIN, "true"), (KEY_SOCIALACCOUNT_PROVIDERS, OIDC)]);
+        let b = LoginState::current(&s);
+        assert!(b.sso_only && b.providers.contains("keycloak"));
+        let other = r#"{"openid_connect":{"APPS":[{"provider_id":"entra"}]}}"#;
+        let a = LoginState { sso_only: true, providers: provider_ids(&serde_json::from_str(other).unwrap()) };
+        assert_eq!(lockout_message(&b, &a, &linked), Some(LOCKOUT_NOT_LINKED));
+        // removing every provider while the local login stays off
+        let a = LoginState { sso_only: true, providers: Default::default() };
+        assert_eq!(lockout_message(&b, &a, &linked), Some(LOCKOUT_NO_PROVIDER));
+        // switching the local login back on is always fine, and so is a write that changes nothing
+        let a = LoginState { sso_only: false, providers: Default::default() };
+        assert_eq!(lockout_message(&b, &a, &[]), None);
+        assert_eq!(lockout_message(&b, &b, &[]), None);
+    }
+
+    /// A key the environment sets keeps its value whatever the write says.
+    #[test]
+    fn value_after_respects_environment_and_typed_input() {
+        let s = settings_with(&[(KEY_SOCIALACCOUNT_PROVIDERS, OIDC)]);
+        let ch = vec![(KEY_SOCIALACCOUNT_PROVIDERS.to_string(), Input::Raw("{}".into()))];
+        assert!(LoginState::after(&s, &ch).providers.contains("keycloak"));
+        let s = settings_with(&[]);
+        let ch = vec![(KEY_REDIRECT_LOGIN_TO_SSO.to_string(), Input::Json(json!("yes")))];
+        assert!(LoginState::after(&s, &ch).sso_only);
+        let ch = vec![(KEY_REDIRECT_LOGIN_TO_SSO.to_string(), Input::Reset)];
+        assert!(!LoginState::after(&s, &ch).sso_only);
+        let ch = vec![(KEY_SOCIALACCOUNT_PROVIDERS.to_string(), Input::Json(json!({"github": {}})))];
+        assert!(LoginState::after(&s, &ch).providers.contains("github"));
+    }
+
+    /// PR-011: a logo file goes only once the configuration verifiably points elsewhere.
+    #[test]
+    fn logo_file_removed_only_when_replaced() {
+        assert!(logo_replaced("logo/a.png", Ok(Some("logo/b.png"))));
+        assert!(logo_replaced("logo/a.png", Ok(None)));
+        assert!(!logo_replaced("logo/a.png", Ok(Some("logo/a.png"))), "still active (stale rev, failed write)");
+        assert!(!logo_replaced("logo/a.png", Err(())), "configuration unreadable");
     }
 
     #[test]

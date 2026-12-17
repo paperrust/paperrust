@@ -5,8 +5,7 @@
 #   bash verification/folders/run.sh --deep   # plus 3 concurrent requests on tree and documents
 #   bash verification/folders/run.sh --trace Upload_code   # print one full trace
 #
-# Every check has an expected result: the *_code configs must pass (except the reported finding
-# Upload_code, which must fail with NoIngestFkError until the code is fixed), every "Broken_*" /
+# Every check has an expected result: the *_code configs must pass, every "Broken_*" /
 # "Names_broken_*" config must fail with the named invariant (this proves the property can fail).
 # Exit code 0 only if every check behaves as expected.
 #
@@ -54,6 +53,11 @@ checks=(
   "FolderTree  Broken_repeatable_read        Acyclic"
   "FolderTree  Broken_delete_no_for_update   DeleteHonorsContents"
   "FolderTree  Broken_delete_no_locks        NoRawError"
+  "FolderTree  Authz_code                    pass"
+  "FolderTree  Broken_move_no_locks          NoStaleAuthz"
+  "FolderTree  Broken_delete_check_no_locks  NoStaleAuthz"
+  "FolderTree  Broken_parent_no_share        NoStaleAuthz"
+  "FolderTree  Broken_upload_one_statement   UploadHonoursRevoke"
   "FolderNames Names_code                    pass"
   "FolderNames Names_broken_no_index         UniqueSiblingNames"
 )
@@ -65,12 +69,21 @@ tlc() { # spec cfg
 if [[ "${1:-}" == "--trace" ]]; then
   cfg="${2:?config name, e.g. Upload_code}"
   spec="FolderTree"; [[ "$cfg" == Names_* ]] && spec="FolderNames"
-  tlc "$spec" "$cfg" || true
-  exit 0
+  [[ "$cfg" =~ ^[A-Za-z0-9_]+$ && -f "$cfg.cfg" ]] || { echo "unknown config $cfg (no $cfg.cfg in $here)" >&2; exit 2; }
+  # Exit code: 0 = TLC reached a result (no error, or the counterexample asked for is printed),
+  # 2 = unknown config, 3 = technical error (Java missing, parse error, crash) - no usable trace.
+  rc=0; out="$(tlc "$spec" "$cfg")" || rc=$?
+  printf '%s\n' "$out"
+  if grep -qE "Model checking completed\. No error has been found\.|Invariant [A-Za-z0-9_]+ is violated|Temporal properties were violated|Deadlock reached" <<<"$out"; then
+    exit 0
+  fi
+  echo "TLC produced no result for $cfg (exit $rc): technical error, the output above is not a trace." >&2
+  exit 3
 fi
 if [[ "${1:-}" == "--deep" ]]; then
   checks+=("FolderTree  Deep_tree_code                pass")
   checks+=("FolderTree  Deep_docs_code                pass")
+  checks+=("FolderTree  Deep_authz_code               pass")
 fi
 
 fail=0

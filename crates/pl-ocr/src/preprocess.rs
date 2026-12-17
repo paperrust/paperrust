@@ -888,6 +888,39 @@ mod tests {
     use super::testpage::*;
     use super::*;
 
+    /// PR-103: the direction of [`rotate`] that `pdfwrite::DESKEW_KEY` documents. A straightened
+    /// pixel `o` shows the source pixel `c + R(o - c)` with the formula in `rotate`; pl-pdftools
+    /// (`matching::map_rect`) uses the same turn to carry OCR boxes back onto the original.
+    #[test]
+    fn straightening_maps_back_with_the_documented_turn() {
+        let (w, h) = (200u32, 100u32);
+        let mut src = Raster { width: w, height: h, channels: 1, data: vec![255; (w * h) as usize], dpi: 72.0 };
+        let (px, py) = (150usize, 20usize);
+        for y in py - 1..=py + 1 {
+            for x in px - 1..=px + 1 {
+                src.data[y * w as usize + x] = 0;
+            }
+        }
+        let skew = 3.0f64;
+        // what `prepare` does for a page skewed by `skew`
+        let out = rotate(&src, -skew);
+        let (mut sum_x, mut sum_y, mut n) = (0.0, 0.0, 0.0);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let dark = f64::from(255 - out.data[y * w as usize + x]);
+                sum_x += dark * x as f64;
+                sum_y += dark * y as f64;
+                n += dark;
+            }
+        }
+        let (ox, oy) = (sum_x / n, sum_y / n);
+        let (cx, cy) = ((f64::from(w) - 1.0) / 2.0, (f64::from(h) - 1.0) / 2.0);
+        let (s, c) = (-skew).to_radians().sin_cos();
+        let (dx, dy) = (ox - cx, oy - cy);
+        let (sx, sy) = (cx + c * dx + s * dy, cy - s * dx + c * dy);
+        assert!((sx - px as f64).abs() < 0.6 && (sy - py as f64).abs() < 0.6, "({sx:.2}, {sy:.2}) from ({ox:.2}, {oy:.2})");
+    }
+
     fn dark_count(r: &Raster, x0: usize, y0: usize, x1: usize, y1: usize) -> usize {
         let w = r.width as usize;
         let mut c = 0;

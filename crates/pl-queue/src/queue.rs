@@ -177,6 +177,33 @@ pub trait TaskQueue: Send + Sync {
         opts: EnqueueOptions,
     ) -> BoxFuture<'a, Result<Uuid, QueueError>>;
 
+    /// Enqueue inside the caller's PostgreSQL transaction (atomic with the caller's changes, e.g.
+    /// the beat's "last run" record). Default: `Unsupported`; callers then fall back to
+    /// [`Self::enqueue`].
+    fn enqueue_in_conn<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        task_name: &'a str,
+        kwargs: Map<String, Value>,
+        opts: EnqueueOptions,
+    ) -> BoxFuture<'a, Result<Uuid, QueueError>> {
+        let _ = (conn, task_name, kwargs, opts);
+        Box::pin(async { Err(QueueError::Unsupported("enqueue in transaction".into())) })
+    }
+
+    /// Enqueue unless an identical task (same name, queue, args, kwargs) is already waiting and
+    /// not yet started. `Ok(None)` = one is waiting, nothing enqueued. [`crate::PgQueue`] does
+    /// this atomically across processes (audit PR-205); the default (other backends) cannot tell
+    /// and always enqueues.
+    fn enqueue_unless_waiting<'a>(
+        &'a self,
+        task_name: &'a str,
+        kwargs: Map<String, Value>,
+        opts: EnqueueOptions,
+    ) -> BoxFuture<'a, Result<Option<Uuid>, QueueError>> {
+        Box::pin(async move { self.enqueue(task_name, kwargs, opts).await.map(Some) })
+    }
+
     /// State (None = unknown).
     fn status(&self, task_id: Uuid) -> BoxFuture<'_, Result<Option<TaskInfo>, QueueError>>;
 

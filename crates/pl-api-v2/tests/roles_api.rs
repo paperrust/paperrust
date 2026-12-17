@@ -227,3 +227,42 @@ async fn roles_end_to_end() {
     // clean up
     sqlx::raw_sql("UPDATE paperrust_role_config SET mode = 'classic'").execute(&pool).await.unwrap();
 }
+
+/// PR-345: every confirmed assignment appends a row to `paperrust_role_audit` (actor, target, state before
+/// and after); an earlier assignment stays readable after the next one overwrote `paperrust_role_assignment`.
+#[tokio::test]
+#[ignore = "needs a copy of the reference DB (PAPERRUST_ROLES_TEST_DATABASE_URL), see the module comment"]
+async fn assignments_keep_a_history() {
+    let (r, pool, ids) = setup().await;
+    // the first call creates the tables (roles::ensure)
+    let (st, ov) = call(&r, "GET", "/roles", SU_TOKEN, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (read, edit) = (role_id(&ov, "read"), role_id(&ov, "edit"));
+    sqlx::query("DELETE FROM paperrust_role_audit WHERE subject = 'user' AND subject_id = $1").bind(ids.plain).execute(&pool).await.unwrap();
+    for role in [read, edit] {
+        let (st, out) = call(&r, "POST", &format!("/roles/{role}/assign"), SU_TOKEN, Some(json!({"users":[ids.plain]}))).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+    }
+    let rows: Vec<(Option<i64>, Option<i64>, Value, Value)> = sqlx::query_as(
+        "SELECT actor_id, role_id, old_state, new_state FROM paperrust_role_audit
+         WHERE action = 'assign' AND subject = 'user' AND subject_id = $1 ORDER BY id",
+    )
+    .bind(ids.plain)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "one row per assignment, none overwritten");
+    assert_eq!((rows[0].0, rows[0].1), (Some(ids.su), Some(read)));
+    assert_eq!((rows[1].0, rows[1].1), (Some(ids.su), Some(edit)));
+    assert_eq!(rows[1].2, rows[0].3, "state before the second assignment = state after the first");
+    let has = |v: &Value, p: &str| v["permissions"].as_array().is_some_and(|a| a.iter().any(|x| x == p));
+    assert!(!has(&rows[0].3, "documents.add_document") && has(&rows[1].3, "documents.add_document"));
+    assert_eq!(rows[1].3["is_superuser"], false);
+    // only one "current" row, as before
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM paperrust_role_assignment WHERE subject = 'user' AND subject_id = $1")
+        .bind(ids.plain)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}

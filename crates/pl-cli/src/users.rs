@@ -81,8 +81,35 @@ fn split_nonword(s: &str) -> Vec<String> {
     out
 }
 
+/// Default of `PAPERRUST_PASSWORD_MIN_LENGTH` (Django `MinimumLengthValidator.min_length`).
+pub const DEFAULT_PASSWORD_MIN_LENGTH: usize = 8;
+
+/// Parses `PAPERRUST_PASSWORD_MIN_LENGTH` (integer >= 1); anything else falls back to the default.
+pub fn parse_password_min_length(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n >= 1).unwrap_or(DEFAULT_PASSWORD_MIN_LENGTH)
+}
+
+/// Effective minimum password length (PR-320): process environment, then the value saved in the
+/// web UI (when the overlay was loaded, see [`load_saved_settings`]), then 8.
+pub fn password_min_length() -> usize {
+    parse_password_min_length(pl_core::config::var("PAPERRUST_PASSWORD_MIN_LENGTH").as_deref())
+}
+
+/// The commands run without the server: load the values saved in the web UI once, so that a
+/// minimum length configured there also applies on the console (PR-320). Unreachable table: the
+/// environment alone applies.
+async fn load_saved_settings(c: &Ctx) {
+    pl_settings::reload::startup_overlay(&c.cfg).await;
+}
+
 /// `validate_password(password, user)` with the paperless validators; returns the error messages.
+/// The minimum length is [`password_min_length`].
 pub fn validate_password(password: &str, user: Option<&UserAttrs>) -> Vec<String> {
+    validate_password_min(password, user, password_min_length())
+}
+
+/// [`validate_password`] with an explicit minimum length.
+pub fn validate_password_min(password: &str, user: Option<&UserAttrs>, min_length: usize) -> Vec<String> {
     let mut errors = Vec::new();
     if let Some(u) = user {
         let pw: Vec<char> = password.to_lowercase().chars().collect();
@@ -108,8 +135,10 @@ pub fn validate_password(password: &str, user: Option<&UserAttrs>) -> Vec<String
             }
         }
     }
-    if password.chars().count() < 8 {
-        errors.push("This password is too short. It must contain at least 8 characters.".into());
+    if password.chars().count() < min_length {
+        // Django ngettext: singular for exactly one character
+        let unit = if min_length == 1 { "character" } else { "characters" };
+        errors.push(format!("This password is too short. It must contain at least {min_length} {unit}."));
     }
     if common_passwords().contains(password.to_lowercase().trim()) {
         errors.push("This password is too common.".into());
@@ -179,6 +208,19 @@ fn read_line(prompt: &str) -> CliResult<Option<String>> {
     Ok(Some(s.trim_end_matches(['\r', '\n']).to_string()))
 }
 
+/// `getpass.getpass(prompt)` (PR-310): the typed characters are not shown. The previous terminal
+/// mode comes back when the guard is dropped – also on an error – and on Ctrl-C
+/// ([`crate::noecho`]). Without a terminal (piped input) the line is read as before.
+fn read_password(prompt: &str) -> CliResult<Option<String>> {
+    let echo = crate::noecho::EchoOff::new();
+    let line = read_line(prompt);
+    if echo.active() {
+        // the line break typed by the user was not shown either
+        println!();
+    }
+    line
+}
+
 const CSU_OPTS: &[args::Opt] = &[
     value(&["--username"], "username"),
     value(&["--email"], "email"),
@@ -201,7 +243,10 @@ pub async fn createsuperuser(argv: Vec<String>) -> CliResult {
             return Err(CliError::Command("Error: That username is already taken.".into()));
         }
         let email = a.value("email").map(str::to_string).or_else(|| std::env::var("DJANGO_SUPERUSER_EMAIL").ok()).unwrap_or_default();
-        let password = std::env::var("DJANGO_SUPERUSER_PASSWORD").ok();
+        // Finding CLI-1 (Cli.lean): an empty or blank DJANGO_SUPERUSER_PASSWORD (a template that
+        // ships the variable empty) counts as not set, like PAPERRUST_ADMIN_PASSWORD (PR-042):
+        // the superuser gets an unusable password instead of one that HTTP Basic auth accepts empty.
+        let password = admin_password(std::env::var("DJANGO_SUPERUSER_PASSWORD").ok());
         create_superuser(&c.pool, &username, &email, password.as_deref()).await?;
         println!("Superuser created successfully.");
         return Ok(());
@@ -246,9 +291,10 @@ pub async fn createsuperuser(argv: Vec<String>) -> CliResult {
         None => read_line("Email address: ")?.unwrap_or_default(),
     };
     let attrs = UserAttrs { username: username.clone(), email: normalize_email(&email), ..Default::default() };
+    load_saved_settings(&c).await;
     let password = loop {
-        let Some(p1) = read_line("Password: ")? else { return Err(CliError::Command("Operation cancelled.".into())) };
-        let Some(p2) = read_line("Password (again): ")? else { return Err(CliError::Command("Operation cancelled.".into())) };
+        let Some(p1) = read_password("Password: ")? else { return Err(CliError::Command("Operation cancelled.".into())) };
+        let Some(p2) = read_password("Password (again): ")? else { return Err(CliError::Command("Operation cancelled.".into())) };
         if p1 != p2 {
             eprintln!("Error: Your passwords didn't match.");
             continue;
@@ -272,13 +318,20 @@ pub async fn createsuperuser(argv: Vec<String>) -> CliResult {
     Ok(())
 }
 
+/// `PAPERRUST_ADMIN_PASSWORD` as usable password: `None` when missing, empty or only whitespace.
+fn admin_password(raw: Option<String>) -> Option<String> {
+    raw.filter(|p| !p.trim().is_empty())
+}
+
 /// `manage_superuser` (container start): PAPERLESS_ADMIN_USER (admin), _MAIL (root@localhost), _PASSWORD.
 pub async fn manage_superuser(argv: Vec<String>) -> CliResult {
     args::parse(&argv, &[], 0)?;
     let c = Ctx::connect().await?;
     let username = pl_core::config::var("PAPERLESS_ADMIN_USER").unwrap_or_else(|| "admin".into());
     let mail = pl_core::config::var("PAPERLESS_ADMIN_MAIL").unwrap_or_else(|| "root@localhost".into());
-    let password = pl_core::config::var("PAPERLESS_ADMIN_PASSWORD");
+    // PR-042/PR-045: an empty or whitespace-only value counts as not set – never create a superuser
+    // with an empty password (templates ship the variable empty).
+    let password = admin_password(pl_core::config::var("PAPERLESS_ADMIN_PASSWORD"));
     if username_exists(&c.pool, &username).await? {
         println!("Did not create superuser, a user {username} already exists");
         return Ok(());
@@ -318,12 +371,13 @@ pub async fn changepassword(argv: Vec<String>) -> CliResult {
     let id: i32 = row.try_get(0)?;
     let attrs = UserAttrs { username: row.try_get(1)?, first_name: row.try_get(2)?, last_name: row.try_get(3)?, email: row.try_get(4)? };
     println!("Changing password for user '{}'", attrs.username);
+    load_saved_settings(&c).await;
     let max_tries = 3;
     let mut count = 0;
     let mut password = None;
     while count < max_tries {
-        let Some(p1) = read_line("Password: ")? else { break };
-        let Some(p2) = read_line("Password (again): ")? else { break };
+        let Some(p1) = read_password("Password: ")? else { break };
+        let Some(p2) = read_password("Password (again): ")? else { break };
         if p1 != p2 {
             println!("Passwords do not match. Please try again.");
             count += 1;
@@ -341,22 +395,90 @@ pub async fn changepassword(argv: Vec<String>) -> CliResult {
     let Some(p) = password else {
         return Err(CliError::Command(format!("Aborting password change for user '{}' after {count} attempts", attrs.username)));
     };
-    sqlx::query("UPDATE auth_user SET password = $1 WHERE id = $2")
-        .bind(pl_authz::hashers::make_password(&p))
-        .bind(id)
-        .execute(&c.pool)
-        .await?;
-    // Security review 2026-11-19 F13: device tokens do not survive a password change (like reset/profile)
-    if let Err(e) = pl_authz::device::revoke_all_for_user(&c.pool, i64::from(id)).await {
-        eprintln!("warning: could not revoke device tokens: {e}");
-    }
+    set_password_and_revoke(&c.pool, id, &pl_authz::hashers::make_password(&p)).await?;
     println!("Password changed successfully for user '{}'", attrs.username);
     Ok(())
+}
+
+/// Store the new (encoded) password and revoke the user's device tokens in **one** transaction
+/// (security review 2026-11-19 F13, like `pl_auth_api::db::set_password_and_revoke` for reset
+/// and profile): the new password never becomes visible while old device tokens still work, and
+/// a failed revocation leaves the old password in place. A missing `paperrust_device_token`
+/// table (migration not applied) counts as "nothing to revoke"; that statement runs in a
+/// savepoint so its error does not abort the outer transaction (`pl_authz::device::revoke_all_for_user_tx`).
+async fn set_password_and_revoke(pool: &PgPool, user_id: i32, encoded: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE auth_user SET password = $1 WHERE id = $2").bind(encoded).bind(user_id).execute(&mut *tx).await?;
+    pl_authz::device::revoke_all_for_user_tx(&mut tx, i64::from(user_id)).await?;
+    tx.commit().await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pool with one connection whose `search_path` is a fresh schema `schema` (created here),
+    /// so the test tables never touch real data. Needs `PAPERRUST_CLI_USERS_TEST_DATABASE_URL`.
+    async fn scratch_pool(schema: &str) -> Option<PgPool> {
+        let url = std::env::var("PAPERRUST_CLI_USERS_TEST_DATABASE_URL").ok()?;
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))).execute(&pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE SCHEMA {schema}"))).execute(&pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("SET search_path TO {schema}"))).execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE auth_user (id int4 PRIMARY KEY, password text NOT NULL)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO auth_user VALUES (7, 'old')").execute(&pool).await.unwrap();
+        Some(pool)
+    }
+
+    async fn drop_schema(pool: &PgPool, schema: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP SCHEMA {schema} CASCADE"))).execute(pool).await.unwrap();
+    }
+
+    async fn password(pool: &PgPool) -> String {
+        sqlx::query_scalar("SELECT password FROM auth_user WHERE id = 7").fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PAPERRUST_CLI_USERS_TEST_DATABASE_URL (any PostgreSQL; works in its own schema)"]
+    async fn password_change_revokes_device_tokens_atomically() {
+        let schema = "paperrust_cli_users_test_a";
+        let Some(pool) = scratch_pool(schema).await else { return };
+        sqlx::query("CREATE TABLE paperrust_device_token (id serial PRIMARY KEY, user_id int4 NOT NULL, revoked_at timestamptz)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO paperrust_device_token (user_id) VALUES (7), (7), (8)").execute(&pool).await.unwrap();
+        set_password_and_revoke(&pool, 7, "new").await.unwrap();
+        assert_eq!(password(&pool).await, "new");
+        let open: Vec<i32> =
+            sqlx::query_scalar("SELECT user_id FROM paperrust_device_token WHERE revoked_at IS NULL").fetch_all(&pool).await.unwrap();
+        assert_eq!(open, vec![8], "only the other user's token stays active");
+
+        // A failing revocation (here: a trigger raising an error) keeps the old password.
+        sqlx::query("CREATE FUNCTION boom() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER t BEFORE UPDATE ON paperrust_device_token FOR EACH ROW EXECUTE FUNCTION boom()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO paperrust_device_token (user_id) VALUES (7)").execute(&pool).await.unwrap();
+        assert!(set_password_and_revoke(&pool, 7, "newer").await.is_err());
+        assert_eq!(password(&pool).await, "new", "password change rolled back with the failed revocation");
+        drop_schema(&pool, schema).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs PAPERRUST_CLI_USERS_TEST_DATABASE_URL (any PostgreSQL; works in its own schema)"]
+    async fn password_change_without_device_token_table() {
+        let schema = "paperrust_cli_users_test_b";
+        let Some(pool) = scratch_pool(schema).await else { return };
+        // Only the scratch schema is searched, so `paperrust_device_token` is missing (42P01).
+        set_password_and_revoke(&pool, 7, "new").await.unwrap();
+        assert_eq!(password(&pool).await, "new");
+        drop_schema(&pool, schema).await;
+    }
 
     #[test]
     fn validators_like_django() {
@@ -375,6 +497,44 @@ mod tests {
         );
         assert!(validate_password("correct horse battery staple 9", Some(&u)).is_empty());
         assert_eq!(validate_password("98127346501", None), vec!["This password is entirely numeric.".to_string()]);
+    }
+
+    /// PR-320: the configured minimum length is used by the validator and named in its message.
+    #[test]
+    fn min_length_is_configurable() {
+        assert_eq!(parse_password_min_length(None), 8);
+        assert_eq!(parse_password_min_length(Some(" 12 ")), 12);
+        for bad in ["", "0", "-3", "abc", "1.5"] {
+            assert_eq!(parse_password_min_length(Some(bad)), 8, "{bad:?}");
+        }
+        let pw = "correct horse 9"; // 15 characters
+        assert!(validate_password_min(pw, None, 15).is_empty());
+        assert_eq!(
+            validate_password_min(pw, None, 16),
+            vec!["This password is too short. It must contain at least 16 characters.".to_string()]
+        );
+        assert!(validate_password_min("", None, 1).contains(&"This password is too short. It must contain at least 1 character.".to_string()));
+    }
+
+    /// PR-042/PR-045: an empty or blank `PAPERRUST_ADMIN_PASSWORD` is treated like a missing one.
+    #[test]
+    fn empty_admin_password_counts_as_missing() {
+        assert_eq!(admin_password(None), None);
+        assert_eq!(admin_password(Some(String::new())), None);
+        assert_eq!(admin_password(Some("  	
+".into())), None);
+        assert_eq!(admin_password(Some(" s3cret ".into())), Some(" s3cret ".to_string()));
+    }
+
+    /// Finding CLI-1 (Cli.lean): `createsuperuser --noinput` uses the same rule for
+    /// `DJANGO_SUPERUSER_PASSWORD`: empty or blank means "no usable password", never an empty one.
+    #[test]
+    fn noinput_blank_password_is_not_used() {
+        for blank in ["", " ", "	
+"] {
+            assert_eq!(admin_password(Some(blank.to_string())), None, "{blank:?}");
+        }
+        assert_eq!(admin_password(Some("pw".into())).as_deref(), Some("pw"));
     }
 
     #[test]

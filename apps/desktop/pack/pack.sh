@@ -282,7 +282,23 @@ done
 if ! command -v tesseract >/dev/null 2>&1 && [[ ! -x "$here/tesseract/tesseract" ]]; then
 	echo "Hinweis: tesseract fehlt – Scans bekommen keinen Text (z. B. sudo apt install tesseract-ocr tesseract-ocr-deu)." >&2
 fi
-if ((console == 0)) && [[ -x "$here/paperrust-app" ]] && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+# Can the window program start? After `exec` there is no way back: if WebKitGTK (or another library
+# of paperrust-app) is missing, the dynamic loader aborts and the browser fallback is never reached.
+# So the libraries are resolved first; anything missing -> hint and start in the browser.
+window_possible() {
+	[[ -x "$here/paperrust-app" ]] || return 1
+	[[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || return 1
+	command -v ldd >/dev/null 2>&1 || return 0
+	local missing
+	missing="$(ldd "$here/paperrust-app" 2>/dev/null | awk '/not found/ { printf "%s ", $1 }')" || missing=""
+	if [[ -n "$missing" ]]; then
+		echo "Hinweis: Das Fenster kann nicht starten, es fehlt: ${missing}" >&2
+		echo "         PaperRust startet im Browser. Für das Fenster WebKitGTK 4.1 installieren (z. B. sudo apt install libwebkit2gtk-4.1-0)." >&2
+		return 1
+	fi
+	return 0
+}
+if ((console == 0)) && window_possible; then
 	exec "$here/paperrust-app"
 fi
 exec "$here/paperrust-desktop" run

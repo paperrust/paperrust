@@ -385,6 +385,23 @@ pub struct Fetcher {
 
 const UA: &str = concat!("PaperRust-Desktop/", env!("CARGO_PKG_VERSION"));
 
+/// Byte budget for one detection/probe response. The answers that matter (API root, status JSON,
+/// a login page) are far smaller; a configured server that answers with more is cut off here
+/// instead of being read into memory completely.
+const MAX_BODY: usize = 64 * 1024;
+
+/// Appends `chunk` to `body` up to `max` bytes in total. `false` = budget reached, stop reading.
+fn push_limited(body: &mut Vec<u8>, chunk: &[u8], max: usize) -> bool {
+    let room = max.saturating_sub(body.len());
+    if chunk.len() >= room {
+        body.extend_from_slice(&chunk[..room]);
+        false
+    } else {
+        body.extend_from_slice(chunk);
+        true
+    }
+}
+
 impl Fetcher {
     /// `pin` set: system certificate check off, instead the SPKI pin of the
     /// server certificate must match (every response is checked before it is used).
@@ -405,7 +422,7 @@ impl Fetcher {
 
     pub async fn get(&self, path: &str) -> Result<Resp, FetchError> {
         let url = self.base.join(path).map_err(|e| FetchError::Other(e.to_string()))?;
-        let r = self
+        let mut r = self
             .client
             .get(url)
             .header("Accept", "application/json")
@@ -428,8 +445,15 @@ impl Fetcher {
         let hv = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
         let content_type = hv("content-type").unwrap_or_default();
         let x_version = hv("x-version");
-        let body = r.text().await.unwrap_or_default();
-        Ok(Resp { status, content_type, body: body.chars().take(64 * 1024).collect(), x_version })
+        // Read piece by piece and stop at the budget – also without `Content-Length` (the request
+        // timeout only limits the time, not the size). The connection is dropped with `r`.
+        let mut bytes = Vec::new();
+        while let Ok(Some(chunk)) = r.chunk().await {
+            if !push_limited(&mut bytes, &chunk, MAX_BODY) {
+                break;
+            }
+        }
+        Ok(Resp { status, content_type, body: String::from_utf8_lossy(&bytes).into_owned(), x_version })
     }
 
     /// Fetch the server's certificate (without check) – for the confirmation dialog.
@@ -587,6 +611,22 @@ pub fn backoff(attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR-081: the body is collected up to the budget and reading stops there.
+    #[test]
+    fn body_budget() {
+        let mut b = Vec::new();
+        assert!(push_limited(&mut b, &[1; 10], 25));
+        assert!(push_limited(&mut b, &[2; 10], 25));
+        assert!(!push_limited(&mut b, &[3; 10], 25), "budget reached: stop");
+        assert_eq!(b.len(), 25);
+        assert_eq!(&b[20..], &[3; 5]);
+        assert!(!push_limited(&mut b, &[4; 10], 25));
+        assert_eq!(b.len(), 25);
+        let mut exact = Vec::new();
+        assert!(!push_limited(&mut exact, &[0; 8], 8), "exactly full: nothing more is read");
+        assert_eq!(exact.len(), 8);
+    }
 
     #[test]
     fn url_checks() {

@@ -141,8 +141,23 @@ fn validate_path(r: &ApiRoute) -> Result<(), RoutesError> {
     Ok(())
 }
 
+/// Route-id prefixes of optional modules that are **not** part of this build (audit PR-135): the
+/// shipped `routes.toml` lists the AI routes (`ai.*`), and a server built without the feature
+/// `ai` does not register them. Entries with such a prefix are skipped with a warning instead of
+/// failing the start; every other unknown id (a typo) stays a start-up error, as do unknown
+/// `ai.*` ids in a build that has the module.
+pub const ABSENT_MODULE_PREFIXES: &[&str] = &[
+    #[cfg(not(feature = "ai"))]
+    "ai.",
+];
+
 /// Validate all routes against each other and against `routes.toml`, keep the active ones.
 pub fn plan(all: Vec<ApiRoute>, config: &BTreeMap<String, Backend>) -> Result<MountPlan, RoutesError> {
+    plan_with(all, config, ABSENT_MODULE_PREFIXES)
+}
+
+/// [`plan`] with an explicit list of id prefixes whose module is not compiled in.
+pub fn plan_with(all: Vec<ApiRoute>, config: &BTreeMap<String, Backend>, absent_modules: &[&str]) -> Result<MountPlan, RoutesError> {
     let mut ids = HashSet::new();
     let mut by_method_path: HashMap<(Method, String), &'static str> = HashMap::new();
     let mut spelling: HashMap<String, (&'static str, &'static str)> = HashMap::new();
@@ -178,9 +193,20 @@ pub fn plan(all: Vec<ApiRoute>, config: &BTreeMap<String, Backend>) -> Result<Mo
             }
         }
     }
-    let unknown: Vec<String> = config.keys().filter(|k| !ids.contains(k.as_str())).cloned().collect();
+    let (absent, unknown): (Vec<String>, Vec<String>) = config
+        .keys()
+        .filter(|k| !ids.contains(k.as_str()))
+        .cloned()
+        .partition(|k| absent_modules.iter().any(|p| k.starts_with(p)));
     if !unknown.is_empty() {
         return Err(RoutesError::UnknownIds(unknown));
+    }
+    if !absent.is_empty() {
+        tracing::warn!(
+            count = absent.len(),
+            ids = %absent.join(", "),
+            "routes.toml: entries of a module this build does not contain are ignored (built without that feature)"
+        );
     }
     let obsolete: Vec<&str> = config.iter().filter(|(_, v)| **v == Backend::Django).map(|(k, _)| k.as_str()).collect();
     if !obsolete.is_empty() {

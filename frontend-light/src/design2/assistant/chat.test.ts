@@ -108,3 +108,23 @@ describe('Assistent: Zustand außerhalb der Ansicht', () => {
     await p
   })
 })
+
+describe('Assistent: gespeicherte Antwort ohne Text (PR-197)', () => {
+  it('zurückgehaltene Antwort ist kein „keine Antwort erzeugt“', async () => {
+    const f = fakeAsk()
+    const deps: AssistantDeps = {
+      ask: f.ask,
+      conversation: async () => [
+        { role: 'user', content: 'Wann endet der Vertrag?', citations: [], actions: [], notes: [], answerError: null },
+        { role: 'assistant', content: '', citations: [], actions: [], notes: [], answerError: null, withheld: true },
+        { role: 'assistant', content: '', citations: [], actions: [], notes: [], answerError: null },
+      ],
+      conversations: async () => [],
+      mockEnabled: () => false,
+      now: () => 0,
+    }
+    const s = new AssistantStore(deps)
+    await s.openConversation('c-9')
+    expect(s.msgs.map((m) => [m.withheld, m.sourcesOnly])).toEqual([[false, false], [true, false], [false, true]])
+  })
+})

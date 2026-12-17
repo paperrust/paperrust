@@ -24,6 +24,52 @@ use crate::{OcrError, Result};
 
 const FONT_RES_NAME: &[u8] = b"PlOcrGlyphLess";
 
+/// Largest decoded size of one non-content stream (font program, ICC profile, XMP) read from an
+/// input PDF (AUD-1a: a small stream with nested `FlateDecode` filters must not inflate without
+/// limit in the server process).
+pub const MAX_STREAM_DECODED: usize = 64 * 1024 * 1024;
+/// Largest decoded content of one page (all its content streams together) or of one form
+/// XObject / tiling pattern (AUD-1a). Large vector drawings stay far below this.
+pub const MAX_PAGE_CONTENT: usize = 256 * 1024 * 1024;
+
+/// The error for a stream that exceeds its decompression limit: the document fails, nothing is
+/// built from truncated content.
+pub fn stream_bomb(what: &str, limit: usize) -> OcrError {
+    OcrError::DecompressionBomb(format!(
+        "{what} exceeds the decompression limit of {} MiB, could be decompression bomb DOS attack.",
+        limit / (1024 * 1024)
+    ))
+}
+
+/// `true` if `e` is lopdf's decompression limit error.
+pub fn is_limit_error(e: &lopdf::Error) -> bool {
+    matches!(e, lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. }))
+}
+
+/// Decoded content of a form XObject / pattern stream, bounded by [`MAX_PAGE_CONTENT`]. A decode
+/// error other than the limit keeps the previous behaviour (raw bytes); the limit is an error.
+pub fn content_stream_data(s: &Stream) -> Result<Vec<u8>> {
+    content_stream_data_limited(s, MAX_PAGE_CONTENT)
+}
+
+fn content_stream_data_limited(s: &Stream, limit: usize) -> Result<Vec<u8>> {
+    match s.decompressed_content_with_limit(limit) {
+        Ok(c) => Ok(c),
+        Err(e) if is_limit_error(&e) => Err(stream_bomb("A content stream", limit)),
+        Err(_) => Ok(s.content.clone()),
+    }
+}
+
+/// Decoded page content (all content streams), bounded by [`MAX_PAGE_CONTENT`] in total.
+pub fn page_content(doc: &Document, page_id: ObjectId) -> Result<Vec<u8>> {
+    page_content_limited(doc, page_id, MAX_PAGE_CONTENT)
+}
+
+fn page_content_limited(doc: &Document, page_id: ObjectId, limit: usize) -> Result<Vec<u8>> {
+    // the bounded call fails only on the limit (other decode errors fall back to raw bytes)
+    doc.get_page_content_with_limit(page_id, limit).map_err(|_| stream_bomb("The page content", limit))
+}
+
 // ----------------------------------------------------------------------------------------------
 // Loading / helpers
 // ----------------------------------------------------------------------------------------------
@@ -187,7 +233,7 @@ fn analyze_ops(
     depth: u32,
     out: &mut PageAnalysis,
     seen: &mut HashSet<ObjectId>,
-) {
+) -> Result<()> {
     let mut stack: Vec<[f64; 6]> = Vec::new();
     let mut ctm = ctm0;
     for op in ops {
@@ -257,9 +303,9 @@ fn analyze_ops(
                             .filter(|v| v.len() == 6)
                             .map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]])
                             .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-                        let content = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
+                        let content = content_stream_data(stream)?;
                         let sub_res = resources_dict(doc, stream.dict.get(b"Resources").ok()).or(res);
-                        analyze_ops(doc, &ops_of(&content), sub_res, mul(m, ctm), depth + 1, out, seen);
+                        analyze_ops(doc, &ops_of(&content), sub_res, mul(m, ctm), depth + 1, out, seen)?;
                     }
                     _ => {}
                 }
@@ -267,15 +313,18 @@ fn analyze_ops(
             _ => {}
         }
     }
+    Ok(())
 }
 
-pub fn analyze_page(doc: &Document, page_id: ObjectId) -> PageAnalysis {
+/// Page analysis (OCRmyPDF `PageInfo`); a page or form whose content exceeds the decompression
+/// limit fails the document (AUD-1a).
+pub fn analyze_page(doc: &Document, page_id: ObjectId) -> Result<PageAnalysis> {
     let mut out = PageAnalysis::default();
-    let content = doc.get_page_content(page_id);
+    let content = page_content(doc, page_id)?;
     let res = resources_dict(doc, inherited(doc, page_id, b"Resources"));
     let mut seen = HashSet::new();
-    analyze_ops(doc, &ops_of(&content), res, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, &mut out, &mut seen);
-    out
+    analyze_ops(doc, &ops_of(&content), res, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, &mut out, &mut seen)?;
+    Ok(out)
 }
 
 /// OCRmyPDF `PdfInfo`: signature (`/AcroForm /SigFlags & 1`), form, XFA, tagged.
@@ -530,10 +579,22 @@ pub fn overlay_text(doc: &mut Document, page_id: ObjectId, ocr: &PageOcr, font: 
 /// otherwise any text (for rasterizing without visible text, like OCRmyPDF redo).
 pub fn strip_text(content: &[u8], only_invisible: bool) -> Vec<u8> {
     let Ok(c) = Content::decode(content) else { return content.to_vec() };
-    let mut tr = 0i64;
+    let (ops, _, _) = strip_text_ops(c.operations, only_invisible, 0);
+    Content { operations: ops }.encode().unwrap_or_else(|_| content.to_vec())
+}
+
+/// An XObject drawn with `Do`: its resource name and the text render mode in force there.
+type XObjectUse = (Vec<u8>, i64);
+
+/// The filter of [`strip_text`] on decoded operators. `tr0` is the text render mode on entry (a
+/// form XObject inherits it from the place of its `Do`). Returns the remaining operators, whether
+/// a text operator was dropped, and for every `Do` the XObject name with the render mode there.
+fn strip_text_ops(ops: Vec<Operation>, only_invisible: bool, tr0: i64) -> (Vec<Operation>, bool, Vec<XObjectUse>) {
+    let mut tr = tr0;
     let mut stack = Vec::new();
-    let ops: Vec<Operation> = c
-        .operations
+    let mut dropped = false;
+    let mut uses = Vec::new();
+    let ops: Vec<Operation> = ops
         .into_iter()
         .filter(|op| match op.operator.as_str() {
             "q" => {
@@ -541,18 +602,98 @@ pub fn strip_text(content: &[u8], only_invisible: bool) -> Vec<u8> {
                 true
             }
             "Q" => {
-                tr = stack.pop().unwrap_or(0);
+                tr = stack.pop().unwrap_or(tr0);
                 true
             }
             "Tr" => {
                 tr = op.operands.first().and_then(|o| o.as_i64().ok()).unwrap_or(0);
                 true
             }
-            "Tj" | "TJ" | "'" | "\"" => only_invisible && tr != 3,
+            "Tj" | "TJ" | "'" | "\"" => {
+                let keep = only_invisible && tr != 3;
+                dropped |= !keep;
+                keep
+            }
+            "Do" => {
+                if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                    uses.push((name.to_vec(), tr));
+                }
+                true
+            }
             _ => true,
         })
         .collect();
-    Content { operations: ops }.encode().unwrap_or_else(|_| content.to_vec())
+    (ops, dropped, uses)
+}
+
+/// Nesting depth of form XObjects that text stripping follows (same as [`analyze_ops`]).
+const STRIP_FORM_DEPTH: u32 = 8;
+/// Upper bound of form XObjects looked at per page (guards against fan-out in hostile files).
+const STRIP_FORM_BUDGET: u32 = 512;
+
+/// Strips text inside the form XObjects that `uses` reach through `res` (PR-316: an old OCR layer
+/// may sit in a form, not in the page content). A form that changes is written as a **new**
+/// object and `res` (a copy owned by the caller) is pointed at it, so a form shared with other
+/// pages keeps its text there. Returns whether `res` was changed.
+fn strip_forms(
+    doc: &mut Document,
+    res: &mut Dictionary,
+    uses: &[XObjectUse],
+    only_invisible: bool,
+    depth: u32,
+    budget: &mut u32,
+) -> Result<bool> {
+    if uses.is_empty() || depth >= STRIP_FORM_DEPTH {
+        return Ok(false);
+    }
+    let Some(mut xobjects) = res.get(b"XObject").ok().map(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()).cloned() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    let mut done: HashSet<&[u8]> = HashSet::new();
+    for (name, tr) in uses {
+        // One object per name: the render mode of the first use decides.
+        if !done.insert(name.as_slice()) {
+            continue;
+        }
+        if *budget == 0 {
+            break;
+        }
+        let (ops, own_res) = {
+            let Ok(entry) = xobjects.get(name) else { continue };
+            let Ok(stream) = deref(doc, entry).as_stream() else { continue };
+            if !matches!(stream.dict.get(b"Subtype").and_then(Object::as_name), Ok(b"Form")) {
+                continue;
+            }
+            *budget -= 1;
+            let content = content_stream_data(stream)?;
+            let Ok(c) = Content::decode(&content) else { continue };
+            (c.operations, resources_dict(doc, stream.dict.get(b"Resources").ok()).cloned())
+        };
+        let (ops, dropped, sub_uses) = strip_text_ops(ops, only_invisible, *tr);
+        // A form without its own resources uses those of the page (PDF 1.1 style).
+        let mut sub_res = own_res.unwrap_or_else(|| res.clone());
+        let sub_changed = strip_forms(doc, &mut sub_res, &sub_uses, only_invisible, depth + 1, budget)?;
+        if !dropped && !sub_changed {
+            continue;
+        }
+        let Ok(encoded) = Content { operations: ops }.encode() else { continue };
+        let Some(mut dict) = xobjects.get(name).ok().and_then(|e| deref(doc, e).as_stream().ok()).map(|s| s.dict.clone()) else {
+            continue;
+        };
+        if sub_changed {
+            dict.set("Resources", sub_res);
+        }
+        let mut copy = Stream::new(dict, Vec::new());
+        copy.set_plain_content(encoded);
+        let id = doc.add_object(copy);
+        xobjects.set(name.clone(), Object::Reference(id));
+        changed = true;
+    }
+    if changed {
+        res.set("XObject", xobjects);
+    }
+    Ok(changed)
 }
 
 /// Remove vector graphics (OCRmyPDF `--remove-vectors`, for the recognition image only): path painting commands
@@ -572,14 +713,27 @@ pub fn strip_vectors(content: &[u8]) -> Vec<u8> {
 }
 
 pub fn strip_page_vectors(doc: &mut Document, page_id: ObjectId) -> Result<()> {
-    let content = doc.get_page_content(page_id);
+    let content = page_content(doc, page_id)?;
     set_contents(doc, page_id, strip_vectors(&content))
 }
 
-/// Replace page content with `strip_text`.
+/// Replace page content with `strip_text`, including the form XObjects the page draws (PR-316).
+/// Changed forms become copies referenced only from this page's own resources.
 pub fn strip_page_text(doc: &mut Document, page_id: ObjectId, only_invisible: bool) -> Result<()> {
-    let content = doc.get_page_content(page_id);
-    set_contents(doc, page_id, strip_text(&content, only_invisible))
+    let content = page_content(doc, page_id)?;
+    let Ok(c) = Content::decode(&content) else { return set_contents(doc, page_id, content) };
+    let (ops, _, uses) = strip_text_ops(c.operations, only_invisible, 0);
+    let stripped = Content { operations: ops }.encode().unwrap_or(content);
+    set_contents(doc, page_id, stripped)?;
+    if uses.is_empty() {
+        return Ok(());
+    }
+    let mut res = inherited(doc, page_id, b"Resources").and_then(|o| o.as_dict().ok()).cloned().unwrap_or_default();
+    let mut budget = STRIP_FORM_BUDGET;
+    if strip_forms(doc, &mut res, &uses, only_invisible, 0, &mut budget)? {
+        page_dict_mut(doc, page_id)?.set("Resources", res);
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -733,9 +887,16 @@ pub enum PageAction {
     /// Add text layer; `strip_old_ocr` first removes invisible text (redo).
     Overlay { ocr: PageOcr, strip_old_ocr: bool },
     /// Replace the page with an image (force; deskew/clean-final) + text layer. The image is in
-    /// display orientation (incl. `rotate_add`).
-    Replace { image: PageImage, ocr: PageOcr },
+    /// display orientation (incl. `rotate_add`). `deskewed`: skew angle in degrees by which the
+    /// image was straightened (0 = not), written as [`DESKEW_KEY`].
+    Replace { image: PageImage, ocr: PageOcr, deskewed: f64 },
 }
+
+/// Private page key (number, degrees) on pages whose image was straightened (PR-103): the image
+/// and its OCR boxes are the displayed original page turned by this skew angle around the page
+/// centre ([`crate::preprocess::rotate`] with minus this angle). Tools that carry positions from
+/// the archive over to the original (pl-pdftools, redaction by search term) undo the turn with it.
+pub const DESKEW_KEY: &str = "PaperRustDeskew";
 
 #[derive(Debug, Clone)]
 pub struct PageEdit {
@@ -800,7 +961,7 @@ pub fn build_from_pdf(original: &[u8], edits: &[PageEdit], meta: &OutputMeta) ->
                     used_font = true;
                 }
             }
-            PageAction::Replace { image, ocr } => {
+            PageAction::Replace { image, ocr, deskewed } => {
                 let b = display_box(&doc, page_id);
                 let rot = page_rotation(&doc, page_id);
                 let (dw, dh) = display_size(b, rot);
@@ -826,6 +987,9 @@ pub fn build_from_pdf(original: &[u8], edits: &[PageEdit], meta: &OutputMeta) ->
                     pd.set("Resources", res);
                     // Form fields/annotations are rasterized along; links stay.
                     pd.remove(b"Annots");
+                    if *deskewed != 0.0 && deskewed.is_finite() {
+                        pd.set(DESKEW_KEY, Object::Real(*deskewed as f32));
+                    }
                 }
                 set_contents(&mut doc, page_id, content.into_bytes())?;
                 if !ocr.words.is_empty() {
@@ -1231,9 +1395,9 @@ mod tests {
         let doc = load_pdf(&base).unwrap();
         let pid = *doc.get_pages().values().next().unwrap();
         assert_eq!(page_rotation(&doc, pid), 90);
-        assert!(analyze_page(&doc, pid).has_images);
-        assert!(!analyze_page(&doc, pid).has_text);
-        assert_eq!(analyze_page(&doc, pid).image_dpi.map(|d| d.round()), Some(72.0));
+        assert!(analyze_page(&doc, pid).unwrap().has_images);
+        assert!(!analyze_page(&doc, pid).unwrap().has_text);
+        assert_eq!(analyze_page(&doc, pid).unwrap().image_dpi.map(|d| d.round()), Some(72.0));
         // displayed 200x100 px
         let ocr = PageOcr { width: 200, height: 100, words: vec![word("Gedreht", 10.0, 10.0, 90.0, 30.0, 1)], text: String::new() };
         let edit = PageEdit { action: PageAction::Overlay { ocr, strip_old_ocr: false }, rotate_add: 0 };
@@ -1241,7 +1405,144 @@ mod tests {
         assert_eq!(crate::text::post_process_text(extract_text(&out).as_deref()).as_deref(), Some("Gedreht"));
         let doc = load_pdf(&out).unwrap();
         let pid = *doc.get_pages().values().next().unwrap();
-        assert!(analyze_page(&doc, pid).has_text && analyze_page(&doc, pid).has_images);
+        assert!(analyze_page(&doc, pid).unwrap().has_text && analyze_page(&doc, pid).unwrap().has_images);
+    }
+
+    /// AUD-1a: a page whose content stream is a nested-Flate bomb is refused with a clear error
+    /// at the limit instead of inflating without bound; ordinary content still decodes.
+    #[test]
+    fn nested_flate_bomb_is_refused_at_the_limit() {
+        let inner = 8 * 1024 * 1024;
+        let packed = crate::pdfimage::zlib(&crate::pdfimage::zlib(&vec![b' '; inner], 9), 9);
+        assert!(packed.len() < 64 * 1024, "fixture is small: {}", packed.len());
+        let mut dict = Dictionary::new();
+        dict.set("Filter", Object::Array(vec![Object::Name(b"FlateDecode".to_vec()), Object::Name(b"FlateDecode".to_vec())]));
+        let stream = Stream::new(dict, packed);
+        let mut doc = Document::with_version("1.5");
+        let cid = doc.add_object(stream.clone());
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Contents", Object::Reference(cid));
+        let pid = doc.add_object(page);
+        let limit = 1024 * 1024;
+        assert!(matches!(page_content_limited(&doc, pid, limit), Err(OcrError::DecompressionBomb(_))));
+        assert!(matches!(content_stream_data_limited(&stream, limit), Err(OcrError::DecompressionBomb(_))));
+        // below the limit the same stream decodes completely, nothing truncated
+        // lopdf ends the joined page content with a newline; every byte of the stream is there
+        let content = page_content_limited(&doc, pid, 2 * inner).unwrap();
+        assert_eq!(content.iter().filter(|&&b| b == b' ').count(), inner);
+        assert!(content.len() <= inner + 1, "only a separator is added: {}", content.len());
+        assert_eq!(content_stream_data_limited(&stream, 2 * inner).unwrap().len(), inner);
+        // a broken Flate stream decodes exactly like the unbounded decoder used before AUD-1a
+        // (lopdf's lenient Flate decoder yields what it could decode, here nothing)
+        let mut bad = Dictionary::new();
+        bad.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let broken = Stream::new(bad, b"not zlib".to_vec());
+        let unbounded = broken.decompressed_content().unwrap_or_else(|_| broken.content.clone());
+        assert_eq!(content_stream_data_limited(&broken, limit).unwrap(), unbounded);
+    }
+
+    /// PR-103: a straightened page carries its skew angle, other replaced pages do not.
+    #[test]
+    fn straightened_page_is_marked() {
+        let spec = ImagePageSpec { image: PageImage::Raw(gray(100, 200)), dpi_x: 72.0, dpi_y: 72.0, rotate: 0, ocr: None };
+        let base = build_from_images(&[spec.clone(), spec], &OutputMeta { output_type: OutputType::Pdf, ..Default::default() }).unwrap();
+        let ocr = PageOcr { width: 100, height: 200, words: vec![word("Text", 10.0, 10.0, 60.0, 30.0, 1)], text: String::new() };
+        let edit = |deskewed: f64| PageEdit {
+            action: PageAction::Replace { image: PageImage::Raw(gray(100, 200)), ocr: ocr.clone(), deskewed },
+            rotate_add: 0,
+        };
+        let out = build_from_pdf(&base, &[edit(1.5), edit(0.0)], &OutputMeta::default()).unwrap();
+        let doc = load_pdf(&out).unwrap();
+        let pages: Vec<ObjectId> = doc.get_pages().values().copied().collect();
+        let key = |p: ObjectId| doc.get_dictionary(p).unwrap().get(DESKEW_KEY.as_bytes()).ok().and_then(num);
+        assert_eq!(key(pages[0]), Some(1.5));
+        assert_eq!(key(pages[1]), None);
+    }
+
+    /// One page that draws form `/Fm0`; the form holds `inner` and has its own resources.
+    fn form_pdf(page_content: &str, inner: &str, pages: usize) -> (Document, Vec<ObjectId>, ObjectId) {
+        use lopdf::dictionary;
+        let mut d = Document::with_version("1.5");
+        let pages_id = d.new_object_id();
+        let font = d.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+        let form = d.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            },
+            inner.as_bytes().to_vec(),
+        ));
+        // resources shared by all pages through one indirect dictionary
+        let res = d.add_object(dictionary! { "XObject" => dictionary! { "Fm0" => form }, "Font" => dictionary! { "F1" => font } });
+        let mut kids = Vec::new();
+        for _ in 0..pages {
+            let c = d.add_object(Stream::new(Dictionary::new(), page_content.as_bytes().to_vec()));
+            kids.push(d.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => res, "Contents" => c,
+            }));
+        }
+        let n = kids.len() as i64;
+        d.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => kids.iter().map(|k| Object::Reference(*k)).collect::<Vec<_>>(), "Count" => n },
+            ),
+        );
+        let cat = d.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        d.trailer.set("Root", cat);
+        (d, kids, form)
+    }
+
+    fn page_form_text(doc: &Document, page: ObjectId) -> String {
+        let res = inherited(doc, page, b"Resources").and_then(|o| o.as_dict().ok()).unwrap();
+        let xo = deref(doc, res.get(b"XObject").unwrap()).as_dict().unwrap();
+        let s = deref(doc, xo.get(b"Fm0").unwrap()).as_stream().unwrap();
+        String::from_utf8_lossy(&s.decompressed_content().unwrap_or_else(|_| s.content.clone())).into_owned()
+    }
+
+    /// PR-316: an old invisible text layer inside a form XObject goes with redo; a page that
+    /// shares the form (and the resources dictionary) keeps its copy untouched.
+    #[test]
+    fn redo_strips_invisible_text_in_forms_on_that_page_only() {
+        let inner = "BT /F1 12 Tf (sichtbar) Tj ET BT 3 Tr (alteocr) Tj ET";
+        let (mut doc, pages, form) = form_pdf("q /Fm0 Do Q", inner, 2);
+        strip_page_text(&mut doc, pages[0], true).unwrap();
+        let first = page_form_text(&doc, pages[0]);
+        assert!(first.contains("sichtbar") && !first.contains("alteocr"), "{first}");
+        let second = page_form_text(&doc, pages[1]);
+        assert!(second.contains("alteocr"), "shared form must stay as it was: {second}");
+        // the original form object itself is unchanged
+        assert_eq!(doc.get_object(form).unwrap().as_stream().unwrap().content, inner.as_bytes());
+        // through the whole writer: the redone page has no old layer left
+        let (mut fresh, _, _) = form_pdf("q /Fm0 Do Q", inner, 2);
+        let mut buf = Vec::new();
+        fresh.save_to(&mut buf).unwrap();
+        let ocr = PageOcr { width: 612, height: 792, words: vec![word("neu", 10.0, 10.0, 60.0, 30.0, 1)], text: String::new() };
+        let edit = PageEdit { action: PageAction::Overlay { ocr, strip_old_ocr: true }, rotate_add: 0 };
+        let out = build_from_pdf(&buf, &[edit], &OutputMeta { output_type: OutputType::Pdf, ..Default::default() }).unwrap();
+        // (lopdf text extraction does not look into forms: check the forms themselves)
+        let done = load_pdf(&out).unwrap();
+        let done_pages: Vec<ObjectId> = done.get_pages().values().copied().collect();
+        let first = page_form_text(&done, done_pages[0]);
+        assert!(first.contains("sichtbar") && !first.contains("alteocr"), "{first}");
+        assert!(page_form_text(&done, done_pages[1]).contains("alteocr"));
+        assert!(extract_text(&out).unwrap().contains("neu"));
+    }
+
+    /// PR-316: the render mode set on the page carries into the form; all text goes when the page
+    /// is prepared for rasterizing (`only_invisible = false`), also in nested forms.
+    #[test]
+    fn form_inherits_render_mode_and_full_strip() {
+        let (mut doc, pages, _) = form_pdf("BT 3 Tr ET /Fm0 Do", "BT /F1 12 Tf (geerbt) Tj ET", 1);
+        strip_page_text(&mut doc, pages[0], true).unwrap();
+        assert!(!page_form_text(&doc, pages[0]).contains("geerbt"));
+        let (mut doc, pages, _) = form_pdf("/Fm0 Do", "BT /F1 12 Tf (sichtbar) Tj ET", 1);
+        strip_page_text(&mut doc, pages[0], true).unwrap();
+        assert!(page_form_text(&doc, pages[0]).contains("sichtbar"), "visible text stays with redo");
+        strip_page_text(&mut doc, pages[0], false).unwrap();
+        assert!(!page_form_text(&doc, pages[0]).contains("sichtbar"));
     }
 
     #[test]

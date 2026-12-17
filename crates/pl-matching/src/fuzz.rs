@@ -9,38 +9,62 @@
 
 use std::collections::{HashMap, HashSet};
 
+/// Bit masks of one pattern for Hyyrö's bit-parallel LCS (rapidfuzz `BlockPatternMatchVector`).
+/// Built once per pattern and reused for every text window (PR-069): the window loop of
+/// `partial_ratio` no longer rebuilds the map and its vectors for each window.
+struct PatternBlock {
+    len: usize,
+    words: usize,
+    peq: HashMap<char, Vec<u64>>,
+    zero: Vec<u64>,
+    /// scratch state of one run, reset at the start of [`PatternBlock::lcs_len`]
+    v: Vec<u64>,
+}
+
+impl PatternBlock {
+    fn new(s1: &[char]) -> Self {
+        let words = s1.len().div_ceil(64);
+        let mut peq: HashMap<char, Vec<u64>> = HashMap::new();
+        for (i, &c) in s1.iter().enumerate() {
+            peq.entry(c).or_insert_with(|| vec![0u64; words])[i / 64] |= 1u64 << (i % 64);
+        }
+        PatternBlock { len: s1.len(), words, peq, zero: vec![0u64; words], v: vec![u64::MAX; words] }
+    }
+
+    /// LCS length of the pattern and `s2`.
+    fn lcs_len(&mut self, s2: &[char]) -> usize {
+        if self.len == 0 || s2.is_empty() {
+            return 0;
+        }
+        let words = self.words;
+        let v = &mut self.v;
+        v.fill(u64::MAX);
+        for c in s2 {
+            let m = self.peq.get(c).unwrap_or(&self.zero);
+            let mut carry = 0u64;
+            for w in 0..words {
+                let u = v[w] & m[w];
+                // x = v + u + carry (multiword add), v = x | (v - u)
+                let (s1v, c1) = v[w].overflowing_add(u);
+                let (s2v, c2) = s1v.overflowing_add(carry);
+                carry = (c1 || c2) as u64;
+                v[w] = s2v | (v[w] - u);
+            }
+        }
+        // valid bits only
+        let mut ones = 0usize;
+        for (w, &val) in v.iter().enumerate() {
+            let bits = if w == words - 1 && !self.len.is_multiple_of(64) { self.len % 64 } else { 64 };
+            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            ones += ((!val) & mask).count_ones() as usize;
+        }
+        ones
+    }
+}
+
 /// LCS length of `s1` (pattern) and `s2` using Hyyrö's bit-parallel algorithm.
 fn lcs_len(s1: &[char], s2: &[char]) -> usize {
-    if s1.is_empty() || s2.is_empty() {
-        return 0;
-    }
-    let words = s1.len().div_ceil(64);
-    let mut peq: HashMap<char, Vec<u64>> = HashMap::new();
-    for (i, &c) in s1.iter().enumerate() {
-        peq.entry(c).or_insert_with(|| vec![0u64; words])[i / 64] |= 1u64 << (i % 64);
-    }
-    let mut v = vec![u64::MAX; words];
-    let zero = vec![0u64; words];
-    for c in s2 {
-        let m = peq.get(c).unwrap_or(&zero);
-        let mut carry = 0u64;
-        for w in 0..words {
-            let u = v[w] & m[w];
-            // x = v + u + carry (multiword add), v = x | (v - u)
-            let (s1v, c1) = v[w].overflowing_add(u);
-            let (s2v, c2) = s1v.overflowing_add(carry);
-            carry = (c1 || c2) as u64;
-            v[w] = s2v | (v[w] - u);
-        }
-    }
-    // valid bits only
-    let mut ones = 0usize;
-    for (w, &val) in v.iter().enumerate() {
-        let bits = if w == words - 1 && !s1.len().is_multiple_of(64) { s1.len() % 64 } else { 64 };
-        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-        ones += ((!val) & mask).count_ones() as usize;
-    }
-    ones
+    PatternBlock::new(s1).lcs_len(s2)
 }
 
 /// `rapidfuzz.fuzz.ratio(s1, s2, score_cutoff=cutoff)` on already processed strings
@@ -65,9 +89,9 @@ pub fn ratio(s1: &[char], s2: &[char], score_cutoff: f64) -> f64 {
 }
 
 /// Indel `_block_normalized_similarity(block, s1, s2, score_cutoff)`.
-fn indel_normalized_similarity(s1: &[char], s2: &[char], score_cutoff: f64) -> f64 {
-    let maximum = s1.len() + s2.len();
-    let lcs = lcs_len(s1, s2);
+fn indel_normalized_similarity(block: &mut PatternBlock, s2: &[char], score_cutoff: f64) -> f64 {
+    let maximum = block.len + s2.len();
+    let lcs = block.lcs_len(s2);
     let dist = maximum - 2 * lcs;
     let norm_dist = if maximum != 0 { dist as f64 / maximum as f64 } else { 0.0 };
     let norm_sim = 1.0 - norm_dist;
@@ -77,6 +101,9 @@ fn indel_normalized_similarity(s1: &[char], s2: &[char], score_cutoff: f64) -> f
 /// `_partial_ratio_impl` – assumes `s1.len() <= s2.len()`. Returns score in 0..=100.
 fn partial_ratio_impl(s1: &[char], s2: &[char], mut score_cutoff: f64) -> f64 {
     let set: HashSet<char> = s1.iter().copied().collect();
+    // PR-069: pattern masks once for all windows
+    let mut block = PatternBlock::new(s1);
+    let block = &mut block;
     let len1 = s1.len();
     let len2 = s2.len();
     let mut score = 0.0f64;
@@ -89,7 +116,7 @@ fn partial_ratio_impl(s1: &[char], s2: &[char], mut score_cutoff: f64) -> f64 {
         if !set.contains(&s2[i - 1]) {
             continue;
         }
-        let r = indel_normalized_similarity(s1, &s2[..i], score_cutoff);
+        let r = indel_normalized_similarity(block, &s2[..i], score_cutoff);
         if r > score {
             score = r;
             score_cutoff = r;
@@ -102,7 +129,7 @@ fn partial_ratio_impl(s1: &[char], s2: &[char], mut score_cutoff: f64) -> f64 {
         if !set.contains(&s2[i + len1 - 1]) {
             continue;
         }
-        let r = indel_normalized_similarity(s1, &s2[i..i + len1], score_cutoff);
+        let r = indel_normalized_similarity(block, &s2[i..i + len1], score_cutoff);
         if r > score {
             score = r;
             score_cutoff = r;
@@ -115,7 +142,7 @@ fn partial_ratio_impl(s1: &[char], s2: &[char], mut score_cutoff: f64) -> f64 {
         if !set.contains(&s2[i]) {
             continue;
         }
-        let r = indel_normalized_similarity(s1, &s2[i..], score_cutoff);
+        let r = indel_normalized_similarity(block, &s2[i..], score_cutoff);
         if r > score {
             score = r;
             score_cutoff = r;
@@ -159,6 +186,63 @@ mod tests {
         let long: Vec<char> = "x".repeat(130).chars().collect();
         let long2: Vec<char> = "xy".repeat(100).chars().collect();
         assert_eq!(lcs_len(&long, &long2), 100);
+    }
+
+    /// Old per-window implementation (masks rebuilt for every call), kept as the reference.
+    fn partial_ratio_reference(s1: &[char], s2: &[char], cutoff: f64) -> f64 {
+        let sim = |a: &[char], b: &[char], cut: f64| {
+            let maximum = a.len() + b.len();
+            let dist = maximum - 2 * lcs_len(a, b);
+            let n = 1.0 - if maximum != 0 { dist as f64 / maximum as f64 } else { 0.0 };
+            if n >= cut { n } else { 0.0 }
+        };
+        let set: HashSet<char> = s1.iter().copied().collect();
+        let (len1, len2) = (s1.len(), s2.len());
+        let (mut score, mut cut) = (0.0f64, cutoff);
+        let mut windows: Vec<&[char]> = Vec::new();
+        for i in 1..len1 {
+            if set.contains(&s2[i - 1]) {
+                windows.push(&s2[..i]);
+            }
+        }
+        for i in 0..len2.saturating_sub(len1) {
+            if set.contains(&s2[i + len1 - 1]) {
+                windows.push(&s2[i..i + len1]);
+            }
+        }
+        for i in len2.saturating_sub(len1)..len2 {
+            if set.contains(&s2[i]) {
+                windows.push(&s2[i..]);
+            }
+        }
+        for w in windows {
+            let r = sim(s1, w, cut);
+            if r > score {
+                score = r;
+                cut = r;
+                if score == 1.0 {
+                    return 100.0;
+                }
+            }
+        }
+        score * 100.0
+    }
+
+    /// PR-069: one mask build per comparison gives the same scores as a build per window, for
+    /// one-word and multi-word patterns over a long text (many windows).
+    #[test]
+    fn shared_pattern_block_keeps_scores() {
+        let text: Vec<char> = "the quick brown fox jumps over the lazy dog and keeps on running far away "
+            .repeat(40)
+            .chars()
+            .collect();
+        for pat in ["lazy cat and keeps", "over the lzy dog", &"quick brown fax jumps over the lazy dog and keeps on runing ".repeat(2)] {
+            let p: Vec<char> = pat.chars().collect();
+            assert!(p.len() < text.len());
+            for cutoff in [0.0, 0.9] {
+                assert_eq!(partial_ratio_impl(&p, &text, cutoff), partial_ratio_reference(&p, &text, cutoff), "{pat:?} {cutoff}");
+            }
+        }
     }
 
     #[test]

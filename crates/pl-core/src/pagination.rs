@@ -105,9 +105,18 @@ impl PageRequest {
     }
 
     /// Offset, if the page can be determined without the total count (number ≥ 1).
+    ///
+    /// `None` also for a page number or offset that does not fit into the 64-bit offset of
+    /// PostgreSQL (PR-074: never truncate – a truncated number could be a small valid offset
+    /// and fetch rows for a request that can only end in 404). The callers then only count and
+    /// [`resolve`](Self::resolve) answers `Invalid page.`.
     pub fn offset_hint(&self) -> Option<u64> {
         match self.page {
-            PageParam::Number(n) if n >= 1 => (n as u64).checked_sub(1)?.checked_mul(self.page_size),
+            PageParam::Number(n) if n >= 1 => {
+                let offset = u64::try_from(n).ok()?.checked_sub(1)?.checked_mul(self.page_size)?;
+                // LIMIT/OFFSET are bigint
+                i64::try_from(offset).is_ok().then_some(offset)
+            }
             _ => None,
         }
     }
@@ -193,7 +202,7 @@ pub fn count_statement(select: &SelectStatement) -> SelectStatement {
 /// Runs `COUNT(*)` over the (filtered) query.
 pub async fn count(db: &PgPool, select: &SelectStatement) -> Result<i64, ApiError> {
     let (sql, values) = count_statement(select).build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_one(db).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
     Ok(row.try_get::<i64, _>(0)?)
 }
 
@@ -213,7 +222,7 @@ pub async fn fetch_page(db: &PgPool, select: &SelectStatement, req: &PageRequest
         q.expr_as(SimpleExpr::SubQuery(None, Box::new(count_statement(select).into_sub_query_statement())), Alias::new(TOTAL_COUNT_ALIAS));
         q.limit(req.page_size).offset(offset);
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-        let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+        let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
         if let Some(first) = rows.first() {
             let total: i64 = first.try_get(TOTAL_COUNT_ALIAS)?;
             let info = req.resolve(total)?;
@@ -230,7 +239,7 @@ pub async fn fetch_page(db: &PgPool, select: &SelectStatement, req: &PageRequest
     let mut q = select.clone();
     q.limit(info.page_size).offset(info.offset());
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     Ok((rows, info))
 }
 
@@ -256,7 +265,7 @@ pub async fn fetch_page_windowed(db: &PgPool, select: &SelectStatement, req: &Pa
     q.expr_as(Expr::cust("COUNT(*) OVER ()"), Alias::new(TOTAL_COUNT_ALIAS));
     q.limit(req.page_size).offset(offset);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     if let Some(first) = rows.first() {
         let total: i64 = first.try_get(TOTAL_COUNT_ALIAS)?;
         let info = req.resolve(total)?;
@@ -293,17 +302,96 @@ fn window_count_exact(sql: &str) -> bool {
     ![" GROUP BY ", " HAVING ", " UNION ", " INTERSECT ", " EXCEPT "].iter().any(|k| top.contains(k))
 }
 
-/// IDs of all hits in sort order (`get_all_result_ids`, v9 `all`).
-/// `id_expr` e.g. `Expr::col((Document::Table, Document::Id))`.
-pub async fn fetch_all_ids(db: &PgPool, select: &SelectStatement, id_expr: SimpleExpr) -> Result<Vec<i64>, ApiError> {
+/// Column alias of the id in [`all_ids_statement`].
+pub const ALL_IDS_ALIAS: &str = "__pl_all_id";
+
+/// Depth-0 text of `sql` (content of parentheses and of `'…'` literals removed, quoted
+/// identifiers kept), for looking at the clauses of the outer query only.
+fn top_level_sql(sql: &str) -> String {
+    let mut top = String::with_capacity(sql.len());
+    let (mut depth, mut quote) = (0usize, None::<char>);
+    for c in sql.chars() {
+        match quote {
+            Some(q) => {
+                if q == '"' && depth == 0 {
+                    top.push(c);
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    if c == '"' && depth == 0 {
+                        top.push(c);
+                    }
+                }
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => top.push(c),
+                _ => {}
+            },
+        }
+    }
+    top
+}
+
+/// Does the outer `ORDER BY` of `sql` sort by an output alias of its own `SELECT` list
+/// (`expr AS "x" … ORDER BY "x"`)? Such a query cannot lose its select list (PR-073).
+fn orders_by_select_alias(sql: &str) -> bool {
+    let top = top_level_sql(sql);
+    let upper = top.to_ascii_uppercase();
+    let Some(order_at) = upper.rfind(" ORDER BY ") else { return false };
+    let select_list = &top[..upper.find(" FROM ").unwrap_or(order_at).min(order_at)];
+    let mut aliases: Vec<&str> = Vec::new();
+    let mut rest = select_list;
+    while let Some(i) = rest.find(" AS \"") {
+        rest = &rest[i + 5..];
+        let Some(end) = rest.find('"') else { break };
+        aliases.push(&rest[..end]);
+        rest = &rest[end + 1..];
+    }
+    if aliases.is_empty() {
+        return false;
+    }
+    let order = &top[order_at + 10..];
+    let order_upper = &upper[order_at + 10..];
+    let end = [" LIMIT ", " OFFSET ", " FETCH ", " FOR "].iter().filter_map(|k| order_upper.find(k)).min().unwrap_or(order.len());
+    // a bare `"alias"` item (not `"table"."alias"`, not inside an expression)
+    order[..end].split(',').any(|item| {
+        let item = item.trim();
+        item.strip_prefix('"')
+            .and_then(|r| r.split_once('"'))
+            .is_some_and(|(name, tail)| !tail.starts_with('.') && aliases.contains(&name))
+    })
+}
+
+/// The statement of [`fetch_all_ids`]: the id as column [`ALL_IDS_ALIAS`], sorting kept,
+/// `LIMIT`/`OFFSET` removed.
+///
+/// Normally the original select list is dropped (only the id travels). If the query sorts by
+/// one of its own output aliases (`expr AS "x" … ORDER BY "x"`), the select list is kept and the
+/// id appended – dropping it would leave an `ORDER BY` on a column that no longer exists
+/// (PR-073). Callers that need the cheap form sort by expressions, not by aliases.
+pub fn all_ids_statement(select: &SelectStatement, id_expr: SimpleExpr) -> SelectStatement {
     let mut q = select.clone();
-    q.clear_selects();
-    q.expr(Expr::expr(id_expr).cast_as(Alias::new("bigint")));
+    // placeholders instead of values: user text cannot disturb the clause detection
+    if !orders_by_select_alias(&select.build(PostgresQueryBuilder).0) {
+        q.clear_selects();
+    }
+    q.expr_as(Expr::expr(id_expr).cast_as(Alias::new("bigint")), Alias::new(ALL_IDS_ALIAS));
     q.reset_limit();
     q.reset_offset();
-    let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
-    rows.iter().map(|r| r.try_get::<i64, _>(0).map_err(ApiError::from)).collect()
+    q
+}
+
+/// IDs of all hits in sort order (`get_all_result_ids`, v9 `all`).
+/// `id_expr` e.g. `Expr::col((Document::Table, Document::Id))`. See [`all_ids_statement`].
+pub async fn fetch_all_ids(db: &PgPool, select: &SelectStatement, id_expr: SimpleExpr) -> Result<Vec<i64>, ApiError> {
+    let (sql, values) = all_ids_statement(select, id_expr).build_sqlx(PostgresQueryBuilder);
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
+    rows.iter().map(|r| r.try_get::<i64, _>(ALL_IDS_ALIAS).map_err(ApiError::from)).collect()
 }
 
 #[cfg(test)]
@@ -329,6 +417,62 @@ mod tests {
         let mut q = Query::select();
         q.column(Alias::new("id")).from(Alias::new("t")).group_by_col(Alias::new("id"));
         assert!(!window_count_exact(&q.to_string(PostgresQueryBuilder)));
+    }
+
+    /// PR-074: page numbers beyond 64 bit are not truncated into a small offset.
+    #[test]
+    fn huge_pages_have_no_offset_hint() {
+        assert_eq!(req("page=3&page_size=10").offset_hint(), Some(20));
+        // 2^64 + 1 would truncate to page 1, 2^64 + 3 to page 3
+        assert_eq!(req("page=18446744073709551617").offset_hint(), None);
+        assert_eq!(req("page=18446744073709551619&page_size=10").offset_hint(), None);
+        assert_eq!(req("page=18446744073709551615").offset_hint(), None);
+        // fits into u64, but the offset does not fit into bigint
+        assert_eq!(req("page=9223372036854775807&page_size=100").offset_hint(), None);
+        assert_eq!(req("page=0").offset_hint(), None);
+        assert_eq!(req("page=-1").offset_hint(), None);
+        // the answer stays Django's
+        assert_eq!(req("page=18446744073709551617").resolve(30).unwrap_err().body_json().unwrap()["detail"], "Invalid page.");
+    }
+
+    /// PR-073: sorting by an output alias keeps the select list; everything else stays id-only.
+    #[test]
+    fn all_ids_keeps_alias_sort_key() {
+        let id = || -> SimpleExpr { Expr::col((Alias::new("t"), Alias::new("id"))).into() };
+        // sorted by expression/column: only the id travels
+        let mut plain = Query::select();
+        plain
+            .column((Alias::new("t"), Alias::new("id")))
+            .column((Alias::new("t"), Alias::new("name")))
+            .from(Alias::new("t"))
+            .order_by((Alias::new("t"), Alias::new("name")), sea_query::Order::Asc)
+            .limit(5)
+            .offset(10);
+        assert_eq!(
+            all_ids_statement(&plain, id()).to_string(PostgresQueryBuilder),
+            r#"SELECT CAST("t"."id" AS bigint) AS "__pl_all_id" FROM "t" ORDER BY "t"."name" ASC"#
+        );
+        // sorted by a computed output alias: the alias must survive
+        let mut aliased = Query::select();
+        aliased
+            .column((Alias::new("t"), Alias::new("id")))
+            .expr_as(Expr::cust(r#"lower("t"."name")"#), Alias::new("sort_key"))
+            .from(Alias::new("t"))
+            .order_by(Alias::new("sort_key"), sea_query::Order::Desc)
+            .limit(5);
+        assert_eq!(
+            all_ids_statement(&aliased, id()).to_string(PostgresQueryBuilder),
+            r#"SELECT "t"."id", lower("t"."name") AS "sort_key", CAST("t"."id" AS bigint) AS "__pl_all_id" FROM "t" ORDER BY "sort_key" DESC"#
+        );
+        // an alias that is not a sort key, a qualified column of the same name, an alias only
+        // inside a subquery or in a string: id-only
+        assert!(!orders_by_select_alias(r#"SELECT "a" AS "x" FROM "t" ORDER BY "t"."y" ASC"#));
+        assert!(!orders_by_select_alias(r#"SELECT "a" AS "x" FROM "t" ORDER BY "t"."x" ASC"#));
+        assert!(!orders_by_select_alias(r#"SELECT "a" FROM "t" WHERE "a" IN (SELECT "b" AS "x" FROM "u") ORDER BY "x" ASC"#));
+        assert!(!orders_by_select_alias(r#"SELECT "a" AS "x" FROM "t" WHERE "b" = ' ORDER BY "x"'"#));
+        assert!(!orders_by_select_alias(r#"SELECT "a" AS "x" FROM "t""#));
+        assert!(orders_by_select_alias(r#"SELECT "a" AS "x" FROM "t" ORDER BY "t"."y" ASC, "x" DESC NULLS LAST LIMIT $1"#));
+        assert!(orders_by_select_alias(r#"SELECT (SELECT 1 FROM "u" ORDER BY "z") AS "x" FROM "t" ORDER BY "x""#));
     }
 
     #[test]

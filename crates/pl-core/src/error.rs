@@ -278,6 +278,14 @@ impl ApiError {
             .with_header(axum::http::header::RETRY_AFTER, HeaderValue::from_static(crate::dbconn::DB_UNAVAILABLE_RETRY_AFTER))
     }
 
+    /// PaperRust (DoS audit 2026-12): the server is overloaded for this request (a concurrency
+    /// limit stayed full, no pool connection within the acquire timeout, statement timeout) →
+    /// 503 with `Retry-After`. Only this request is affected; the database is not marked down.
+    pub fn busy() -> Self {
+        Self::detail(StatusCode::SERVICE_UNAVAILABLE, crate::overload::BUSY_DETAIL)
+            .with_header(axum::http::header::RETRY_AFTER, HeaderValue::from_static(crate::overload::BUSY_RETRY_AFTER))
+    }
+
     // ---- Access / customization ---------------------------------------------------------------
 
     /// HTTP-Status.
@@ -374,6 +382,12 @@ impl IntoResponse for ApiError {
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         crate::dbconn::note_error(&e);
+        // DoS audit 2026-12: overload (pool timeout, statement timeout) is answered for this
+        // request only, with the "busy" text instead of "database not reachable".
+        if crate::dbconn::is_overload(&e) {
+            tracing::warn!(error = %e, "database overloaded for this request");
+            return ApiError::busy();
+        }
         if crate::dbconn::is_unavailable(&e) {
             tracing::warn!(error = %e, "database not reachable");
             return ApiError::db_unavailable();

@@ -126,7 +126,12 @@ impl AppState {
         if config.db.engine != DbEngine::Postgresql {
             return Err(StateError::UnsupportedEngine(config.db.engine));
         }
-        let pool = pool_options(&config).connect_lazy_with(pg_connect_options(&config.db));
+        let mut opts = pg_connect_options(&config.db);
+        let timeouts = session_timeouts(&config);
+        if !timeouts.is_empty() {
+            opts = opts.options(timeouts);
+        }
+        let pool = pool_options(&config).connect_lazy_with(opts);
         Self::with_pool(config, pool)
     }
 
@@ -233,6 +238,28 @@ pub fn pg_connect_options(db: &DbConfig) -> PgConnectOptions {
     o
 }
 
+/// Optional server-side time limits per pool connection (DoS audit 2026-12), sent as startup
+/// options (`-c name=value`, no cost per query): `PAPERRUST_DB_STATEMENT_TIMEOUT` →
+/// `statement_timeout`, `PAPERRUST_DB_IDLE_IN_TRANSACTION_TIMEOUT` →
+/// `idle_in_transaction_session_timeout`, both in seconds, default 0 = off.
+///
+/// Off by default because HTTP handlers, worker tasks (consumer, export, index, mail), migrations
+/// run by the server and the side pools (long poll, queue control, which copy these options)
+/// share the same connection options: a limit would also cancel legitimate long background work.
+/// An operator who sets it should choose a value above the longest legitimate query. The CLI
+/// (`pl-cli`) builds its own connections without these options.
+pub fn session_timeouts(config: &Config) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for (env, guc) in
+        [("PAPERRUST_DB_STATEMENT_TIMEOUT", "statement_timeout"), ("PAPERRUST_DB_IDLE_IN_TRANSACTION_TIMEOUT", "idle_in_transaction_session_timeout")]
+    {
+        if let Some(secs) = config.env.int(env).ok().flatten().filter(|v| *v > 0) {
+            out.push((guc, format!("{}s", secs.min(86_400))));
+        }
+    }
+    out
+}
+
 /// Pool settings: `PAPERLESS_DB_POOLSIZE` or `PAPERRUST_DB_MAX_CONNECTIONS` (default 10),
 /// `test_before_acquire(false)`, ping only after ≥ 30 s idle or after an observed
 /// connection error ([`crate::dbconn`]).
@@ -285,6 +312,21 @@ mod service_tests {
         assert_eq!(o.get_min_connections(), 0);
         // Idle timeout shorter than maximum age, both short enough for the idle time after ingestion.
         assert!(POOL_IDLE_TIMEOUT < POOL_MAX_LIFETIME && POOL_MAX_LIFETIME <= Duration::from_secs(300));
+    }
+
+    /// DoS audit 2026-12: session time limits are off by default and sent only when set.
+    #[test]
+    fn session_timeouts_off_by_default() {
+        let key = ("PAPERLESS_SECRET_KEY", "pool-test-secret-key-0123456789abcdef");
+        let cfg = Config::from_env_map(crate::config::Env::from_pairs([key])).unwrap();
+        assert!(session_timeouts(&cfg).is_empty());
+        let env = crate::config::Env::from_pairs([
+            key,
+            ("PAPERRUST_DB_STATEMENT_TIMEOUT", "30"),
+            ("PAPERRUST_DB_IDLE_IN_TRANSACTION_TIMEOUT", "0"),
+        ]);
+        let cfg = Config::from_env_map(env).unwrap();
+        assert_eq!(session_timeouts(&cfg), vec![("statement_timeout", "30s".to_string())]);
     }
 
     #[test]

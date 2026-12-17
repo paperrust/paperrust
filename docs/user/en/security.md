@@ -27,6 +27,81 @@ checked against Django). Please report vulnerabilities confidentially: [SECURITY
 - **Proxy headers:** throttling evaluates `X-Forwarded-For` like DRF. Configure the outer reverse
   proxy to replace client-supplied `X-Forwarded-For` values.
 
+<a id="overload"></a>
+
+## Protection against overload
+
+**What the server limits itself** (all values take effect after a restart, see
+[Configuration](configuration.md#paperrust_max_connections)):
+
+- Open connections in total: `PAPERRUST_MAX_CONNECTIONS` (2048). Beyond that a new connection briefly
+  gets a 503 and is closed. 8 slots stay free for callers on the same machine, so the health check
+  `/__rs/health` always gets in.
+- Open connections per client address: `PAPERRUST_MAX_CONNECTIONS_PER_IP` (128; IPv6 per /64).
+  Callers on the same machine and `PAPERRUST_TRUSTED_PROXIES` are exempt.
+- Requests handled at the same time: `PAPERRUST_MAX_REQUESTS_IN_FLIGHT` (512). Beyond that a 503
+  with `Retry-After: 1` at once. Saving requests count until they are finished, even if the client
+  has gone.
+- Slow clients: the first byte must arrive within 10 s, the request headers within 15 s; a
+  connection without traffic is closed after 90 s (while no request is being handled). Request
+  bodies and uploads: at most 60 s of pause at a time and on average at least
+  `PAPERRUST_BODY_MIN_RATE` (16 KiB/s) after the first 60 s.
+- HTTP/2: at most 64 concurrent requests per connection, ping every 30 s.
+- Status WebSocket: at most 16 per account, client messages at most 4 KiB, a client that takes
+  nothing for 10 s is disconnected.
+
+**What belongs in front when reachable from the internet** (reverse proxy):
+
+- **TLS** (HTTPS) with a valid certificate.
+- **Per-address limits:** connections per client and a request rate limit for `/api/token/`,
+  `/accounts/login/` and `/share/`.
+- **Client timeouts:** for headers, request bodies and sending the response.
+- **`PAPERRUST_TRUSTED_PROXIES`** set to the proxy's address, so login throttling and the log see
+  the real client address.
+
+Example for nginx (shortened; add the certificate and your usual proxy lines):
+
+```nginx
+limit_conn_zone $binary_remote_addr zone=perip:10m;
+limit_req_zone  $binary_remote_addr zone=login:10m rate=30r/m;
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name docs.example.org;
+
+    client_header_timeout 15s;
+    client_body_timeout   60s;
+    send_timeout          60s;
+    client_max_body_size  2g;
+    limit_conn perip 64;
+
+    proxy_set_header Host              $host;
+    proxy_set_header X-Forwarded-For   $remote_addr;   # replace, do not append
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_http_version 1.1;
+    proxy_read_timeout 120s;
+
+    location ~ ^/(api/token/|accounts/login/|share/) {
+        limit_req zone=login burst=20 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+    }
+    location /ws/status/ {
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_pass http://127.0.0.1:8000;
+    }
+    location / {
+        proxy_request_buffering off;
+        proxy_pass http://127.0.0.1:8000;
+    }
+}
+```
+
+Plus `PAPERRUST_TRUSTED_PROXIES=127.0.0.1` in PaperRust's environment. Attacks that simply flood the
+line with traffic cannot be fended off by any server; that is the job of the network provider or an
+upstream protection service.
+
 <a id="accounts"></a>
 
 ## Login and permissions

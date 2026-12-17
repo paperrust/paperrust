@@ -102,6 +102,24 @@ pub fn read_file_handle_unicode_errors(path: &Path) -> std::io::Result<String> {
     Ok(decode_text_bytes(&std::fs::read(path)?))
 }
 
+/// [`read_file_handle_unicode_errors`] that reads at most `max` bytes of the file (PR-295). The
+/// flag tells whether the file was longer; a UTF-8 character split by the cut is dropped.
+pub fn read_text_file_limited(path: &Path, max: usize) -> std::io::Result<(String, bool)> {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?.take(max as u64 + 1).read_to_end(&mut raw)?;
+    let cut = raw.len() > max;
+    if cut {
+        raw.truncate(max);
+        if let Err(e) = std::str::from_utf8(&raw)
+            && e.error_len().is_none()
+        {
+            raw.truncate(e.valid_up_to());
+        }
+    }
+    Ok((decode_text_bytes(&raw), cut))
+}
+
 /// `is_born_digital_text(text, path)` with a predetermined tag status.
 pub fn is_born_digital_text(text: Option<&str>, tagged: impl FnOnce() -> bool) -> bool {
     match text {

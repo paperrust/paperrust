@@ -130,14 +130,16 @@ async fn attack_detected_by_scan_only() {
     assert!(base.changed.is_empty());
     attack(t.path(), 25);
     let r = e.scan(now).await;
-    // 25 new .locked files + note; the review only counts the deleted originals
+    // 25 new .locked files + note; the review only counts the deleted originals ...
     assert_eq!(r.changed.len(), 26, "{:?}", r.changed);
     assert_eq!(r.removed, 25);
     let step = e.process_due(now + Duration::from_secs(1)).await;
-    assert_eq!(step.findings, 26);
+    // ... and names them via the catalogue (audit finding PR-162): 26 + 25 missing originals
+    assert_eq!(step.findings, 51);
     assert!(step.triggered);
     let f = rep.findings.lock().unwrap();
     assert!(f.iter().any(|f| f.reason == Reason::RansomNote), "{f:?}");
+    assert_eq!(f.iter().filter(|f| f.reason == Reason::Deleted).count(), 25, "{f:?}");
 }
 
 #[tokio::test]

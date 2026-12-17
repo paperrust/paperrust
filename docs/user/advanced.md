@@ -462,7 +462,21 @@ PAPERRUST_SOCIALACCOUNT_PROVIDERS='{"github": {"APPS": [{"client_id": "<ID>", "s
 ```
 
 Rücksprung-Adresse beim Anbieter: `https://<ihre-paperrust-adresse>/accounts/<anbieter>/login/callback/`
-(z. B. `…/accounts/github/login/callback/`). Andere allauth-Anbieter (etwa Facebook) kennt PaperRust
+(z. B. `…/accounts/github/login/callback/`).
+
+**Eigener Gitea-Server:** Ohne weitere Angabe meldet PaperRust bei `https://gitea.com` an – auch wenn
+die OAuth-Anwendung auf Ihrem eigenen Server angelegt ist. Tragen Sie deshalb die Adresse Ihrer
+Instanz als `GITEA_URL` beim Anbieter ein (neben `APPS`, ohne Schrägstrich am Ende):
+
+```conf
+PAPERRUST_APPS="allauth.socialaccount.providers.gitea"
+PAPERRUST_SOCIALACCOUNT_PROVIDERS='{"gitea": {"GITEA_URL": "https://git.example.org",
+  "APPS": [{"client_id": "<ID>", "secret": "<SECRET>"}]}}'
+```
+
+In Gitea legen Sie die OAuth2-Anwendung mit der Rücksprung-Adresse
+`https://<ihre-paperrust-adresse>/accounts/gitea/login/callback/` an. Entsprechend gibt es
+`GITHUB_URL` (GitHub Enterprise) und `GITLAB_URL` für eigene Server dieser Anbieter. Andere allauth-Anbieter (etwa Facebook) kennt PaperRust
 nicht; sie werden mit einem Hinweis im Log übergangen, die Anmeldung mit Passwort und den übrigen
 Anbietern geht weiter.
 

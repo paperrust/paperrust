@@ -285,17 +285,15 @@ impl Settings {
             entries.push(e);
         }
         // Effective env: DB values of rule N replace file values (process values win anyway).
+        // The origin of every name is kept (`Env::with_overlay`): rebuilt from the bare variables,
+        // a file value under one name would count like a process value and could override the
+        // process environment under another name of the same key (Lean proof Settings.lean,
+        // finding S1).
         let env = if overlay.is_empty() {
             layers.env.clone()
         } else {
-            let mut vars = layers.env.vars().clone();
-            for (def, v) in overlay {
-                for name in def.env_names() {
-                    vars.remove(&name);
-                }
-                vars.insert(def.key.to_string(), v);
-            }
-            Env::from_pairs(vars)
+            let values: BTreeMap<String, String> = overlay.into_iter().map(|(def, v)| (def.key.to_string(), v)).collect();
+            layers.env.with_overlay(&values)
         };
         Self { rev, entries, env }
     }
@@ -373,6 +371,32 @@ mod tests {
         // Alias name finds the entry
         assert!(std::ptr::eq(s.get("PAPERRUST_EMAIL_HOST").unwrap().def, h.def));
         assert_eq!(s.rev, 7);
+    }
+
+    /// Lean proof Settings.lean, finding S1: the effective environment agrees with the entries
+    /// also when the process environment and the configuration file use different names of one
+    /// key, with and without database values of other keys.
+    #[test]
+    fn effective_env_keeps_process_over_file_across_names() {
+        let env = || {
+            Env::from_pairs_with_file(
+                [("PAPERLESS_EMAIL_PORT", "2525")],
+                Path::new("/etc/paperrust.conf"),
+                [("PAPERRUST_EMAIL_PORT", "26"), ("PAPERRUST_EMAIL_HOST", "file.example")],
+            )
+        };
+        let mut l = Layers::new(env());
+        let s = Settings::build(&l, 1, None);
+        let p = s.get("PAPERLESS_EMAIL_PORT").unwrap();
+        assert_eq!((p.value.as_deref(), p.source, p.locked), (Some("2525"), Source::Env, true));
+        assert_eq!(s.env().get("PAPERLESS_EMAIL_PORT"), Some("2525"));
+        // a database value of another key must not change that
+        l.db.insert("PAPERLESS_EMAIL_HOST".into(), db("db.example"));
+        let s = Settings::build(&l, 2, None);
+        assert_eq!(s.value("PAPERLESS_EMAIL_PORT"), Some("2525"));
+        assert_eq!(s.env().get("PAPERLESS_EMAIL_PORT"), Some("2525"));
+        assert_eq!(s.env().get("PAPERLESS_EMAIL_HOST"), Some("db.example"));
+        assert_eq!(s.value("PAPERLESS_EMAIL_HOST"), Some("db.example"));
     }
 
     #[test]

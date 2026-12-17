@@ -212,6 +212,30 @@ async fn load(db: &sqlx::PgPool, user_id: i64) -> Result<Loaded, sqlx::Error> {
     })
 }
 
+/// Settings shown to a user who has no `UiSettings` row yet (PR-368; upstream: `{}`).
+///
+/// `PAPERRUST_UI_DEFAULTS` (a JSON object) is the starting point; anything else in that setting is
+/// ignored. `PAPERRUST_DEFAULT_LANGUAGE` fills `language` unless the defaults already name one.
+/// Nothing is written: the row is created by the user's first save, and a stored record always
+/// wins over both settings (personal choices keep precedence).
+fn new_user_settings(ui_defaults: Option<&str>, default_language: Option<&str>) -> Map<String, Value> {
+    let mut settings = match ui_defaults.map(str::trim).filter(|s| !s.is_empty()).map(serde_json::from_str::<Value>) {
+        Some(Ok(Value::Object(m))) => m,
+        Some(_) => {
+            tracing::warn!(target: "paperless.ui_settings", "PAPERRUST_UI_DEFAULTS is not a JSON object, ignored");
+            Map::new()
+        }
+        None => Map::new(),
+    };
+    if let Some(lang) = default_language.map(str::trim).filter(|l| !l.is_empty()) {
+        let chosen = settings.get("language").and_then(Value::as_str).is_some_and(|l| !l.is_empty());
+        if !chosen {
+            settings.insert("language".into(), Value::String(lang.to_string()));
+        }
+    }
+    settings
+}
+
 /// Python `a or b` on optional strings (empty string is falsy).
 fn or_env(db: Option<String>, env: Option<String>) -> Option<String> {
     db.filter(|s| !s.is_empty()).or(env)
@@ -230,7 +254,8 @@ pub async fn get(State(state): State<AppState>, req: Request) -> Response {
 
             let Loaded { stored, ac } = load(db, user.id).await?;
             let mut settings: Map<String, Value> = match stored {
-                None => Map::new(),
+                // PR-368: a user without a stored record starts from the central defaults.
+                None => new_user_settings(cfg.env.get("PAPERRUST_UI_DEFAULTS"), cfg.env.get("PAPERRUST_DEFAULT_LANGUAGE")),
                 Some(None) => return Err(server_error("TypeError: argument of type 'NoneType' is not iterable")),
                 Some(Some(sqlx::types::Json(Value::Object(m)))) => m,
                 Some(Some(_)) => return Err(server_error("TypeError: stored ui settings are not a dict")),
@@ -270,6 +295,9 @@ pub async fn get(State(state): State<AppState>, req: Request) -> Response {
 
             // PaperlessMailOAuth2Manager(): new state per request, stored in the session (standalone,
             // docs/STANDALONE-GAPS.md; consumed by `/api/oauth/callback/` in pl-mail).
+            // PR-453: the state is added to the session list `oauth_states` instead of replacing the
+            // single `oauth_state`, so a second load of the settings (another tab, a reload) does
+            // not invalidate an authorization that is already under way.
             let mut set_cookie = None;
             if mail_oauth_enabled(&cfg) {
                 let oauth_state = token_urlsafe_32();
@@ -282,8 +310,12 @@ pub async fn get(State(state): State<AppState>, req: Request) -> Response {
                     let url = outlook_authorization_url(cfg.outlook_oauth_client_id.as_deref().unwrap_or(""), &callback, &oauth_state);
                     settings.insert("outlook_oauth_url".into(), Value::String(url));
                 }
-                set_cookie =
-                    Some(crate::session::set_session_value(&state, &r.parts.headers, "oauth_state", Value::String(oauth_state)).await?);
+                set_cookie = Some(
+                    crate::session::update_session(&state, &r.parts.headers, |data, now| {
+                        pl_authz::session::add_oauth_state(data, &oauth_state, now.timestamp());
+                    })
+                    .await?,
+                );
             }
 
             settings.insert("email_enabled".into(), Value::Bool(cfg.email_enabled));
@@ -368,7 +400,7 @@ pub async fn post(State(state): State<AppState>, req: Request) -> Response {
                 .map_err(crate::db::qerr)?
                 .on_conflict(sea_query::OnConflict::column(a("user_id")).update_column(a("settings")).to_owned())
                 .build_sqlx(PostgresQueryBuilder);
-            sqlx::query_with(&sql, values).execute(state.db()).await?;
+            sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(state.db()).await?;
             Ok(Drf::ok(json!({ "success": true })).into_response())
         }
         .await,
@@ -410,6 +442,24 @@ mod tests {
             ("PAPERLESS_GMAIL_OAUTH_CLIENT_SECRET", "s"),
         ])));
         assert!(!mail_oauth_enabled(&mk(&[("PAPERLESS_GMAIL_OAUTH_CLIENT_ID", "id"), ("PAPERLESS_GMAIL_OAUTH_CLIENT_SECRET", "s")])));
+    }
+
+    /// PR-368: central defaults for users without a stored record.
+    #[test]
+    fn defaults_for_new_users() {
+        assert!(new_user_settings(None, None).is_empty());
+        assert_eq!(Value::Object(new_user_settings(None, Some("de-de"))), json!({"language": "de-de"}));
+        assert_eq!(
+            Value::Object(new_user_settings(Some(r#"{"dark_mode": {"enabled": true}, "documentListSize": 100}"#), Some(" fr-fr "))),
+            json!({"dark_mode": {"enabled": true}, "documentListSize": 100, "language": "fr-fr"})
+        );
+        // a language named in the defaults wins over the default language; an empty one does not
+        assert_eq!(Value::Object(new_user_settings(Some(r#"{"language": "it-it"}"#), Some("de-de"))), json!({"language": "it-it"}));
+        assert_eq!(Value::Object(new_user_settings(Some(r#"{"language": ""}"#), Some("de-de"))), json!({"language": "de-de"}));
+        // anything but a JSON object is ignored
+        for bad in ["[1,2]", "\"x\"", "{broken", "  "] {
+            assert!(new_user_settings(Some(bad), None).is_empty(), "{bad}");
+        }
     }
 
     #[test]

@@ -1,10 +1,11 @@
 // "Automation" area: client for /rs/api/v2/automation (contract docs/contract/automation.md §3) and the
 // v1 paths that the automation also uses (deleting a workflow, mail accounts/rules, groups).
 // Types and thin calls only – logic is in model.ts / sentence.ts.
+import { withPrefix } from '../../lib/script-prefix'
 import { api } from '../../api/client'
 import { ApiError, queryString } from '../../api/v1'
 
-export const AUTO = '/rs/api/v2/automation'
+export const AUTO = withPrefix('/rs/api/v2/automation')
 
 // ---- Shapes ---------------------------------------------------------------------------------------
 

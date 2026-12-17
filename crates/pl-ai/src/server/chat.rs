@@ -33,6 +33,21 @@ use crate::vector_store::{DocFilter, VecStore};
 /// `CSRF_COOKIE_AGE` (Django default, one year).
 const CSRF_COOKIE_AGE: i64 = 31_449_600;
 
+/// Chat requests per user and minute (audit AUD-4a; same limit as `/rs/api/v2/ask`,
+/// `pl_api_v2::ask::ASK_PER_MINUTE`). Each request spawns a task and at least one embedding and
+/// LLM call. In-process: several PaperRust processes count separately.
+pub const CHAT_PER_MINUTE: u32 = 20;
+/// Window of [`CHAT_PER_MINUTE`].
+const CHAT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+static CHAT_LIMITER: std::sync::LazyLock<crate::mcp::ratelimit::Budget> =
+    std::sync::LazyLock::new(|| crate::mcp::ratelimit::Budget::new(CHAT_PER_MINUTE, CHAT_WINDOW));
+
+/// One chat request of `user`; `Err` = 429 with the wait time (DRF `Throttled`).
+fn throttle(limiter: &crate::mcp::ratelimit::Budget, user: i64) -> Result<(), ApiError> {
+    limiter.try_take(&user.to_string(), 1).map_err(|wait| ApiError::throttled(Some(wait as f64)))
+}
+
 fn http_date(t: chrono::DateTime<chrono::Utc>) -> String {
     t.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
@@ -52,7 +67,9 @@ fn csrf_cookie(state: &AppState, headers: &HeaderMap) -> Option<HeaderValue> {
         _ => pl_authz::hashers::get_random_string(pl_authz::csrf::CSRF_SECRET_LENGTH),
     };
     let exp = http_date(chrono::Utc::now() + chrono::Duration::seconds(CSRF_COOKIE_AGE));
-    HeaderValue::from_str(&format!("{name}={secret}; expires={exp}; Max-Age={CSRF_COOKIE_AGE}; Path=/; SameSite=Lax")).ok()
+    // PR-363: HTTPS-only with `PAPERRUST_COOKIE_SECURE` (read like `pl_auth_api::session::cookie_secure`).
+    let secure = if state.config().env.bool("PAPERRUST_COOKIE_SECURE", "false").unwrap_or(false) { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{name}={secret}; expires={exp}; Max-Age={CSRF_COOKIE_AGE}; Path=/; SameSite=Lax{secure}")).ok()
 }
 
 fn decorate(state: &AppState, headers: &HeaderMap, mut r: Response) -> Response {
@@ -194,6 +211,8 @@ async fn chat_inner(state: &AppState, ctx: &RequestContext, auth: &MaybeUser, bo
     }
     let data = request_data(&ctx.headers, body).await?;
     let (q, doc_id) = validate(&data)?;
+    // AUD-4a: only valid requests count, before any database lookup or spawned work
+    throttle(&CHAT_LIMITER, user.id)?;
     let db = state.db();
     let (docs, unrestricted): (Vec<i64>, bool) = match doc_id.filter(|d| *d != 0) {
         Some(id) => {
@@ -263,12 +282,16 @@ async fn run(
     } else {
         (None, Some(docs.iter().copied().collect()))
     };
+    // PR-250: the query embedding is a network call and happens before the index read lock, so a
+    // slow provider never keeps a compaction waiting.
+    let emb = Embedder::from_config(cfg).map_err(|e| e.to_string())?;
+    let qv = emb.embed_query(q).await.map_err(|e| e.to_string())?;
     let dir = super::index::index_dir(state);
     let d2 = dir.clone();
     // Shared read lock only while reading the index (upstream fix a4543c03d / #14674, after
     // v3.4.2): everything after retrieval works on the nodes in memory, so a slow LLM stream
     // never holds the lock (a compaction swap waiting for exclusive access is not starved).
-    let top = {
+    let mut top = {
         let _r = tokio::task::spawn_blocking(move || crate::locks::RwGuard::read(&d2))
             .await
             .map_err(|e| e.to_string())?
@@ -279,8 +302,6 @@ async fn run(
             (None, Some(p)) => vec![permitted_documents_filter(&st.indexed_document_ids().map_err(|e| e.to_string())?, p)],
             (None, None) => Vec::new(),
         };
-        let emb = Embedder::from_config(cfg).map_err(|e| e.to_string())?;
-        let qv = emb.embed_query(q).await.map_err(|e| e.to_string())?;
         let mut top = st.query(&qv, CHAT_RETRIEVER_TOP_K, &filters).map_err(|e| e.to_string())?;
         drop(st);
         if let Some(p) = &permitted {
@@ -289,6 +310,14 @@ async fn run(
         }
         top
     };
+    // PR-249: before any passage goes to the model, every source must be a document that lives now
+    // and that this user may see. Index entries of deleted documents (late or failed index cleanup)
+    // are dropped here; the unrestricted path only excluded the trash before.
+    let cand: Vec<i64> = top.iter().filter_map(|h| h.node.document_id()).collect();
+    let allowed_ids: Vec<i64> = cand.iter().copied().filter(|c| docs.contains(c)).collect();
+    let allowed = data::doc_titles(db, &allowed_ids).await.map_err(|e| e.status().to_string())?;
+    let live: std::collections::HashSet<i64> = allowed.keys().copied().collect();
+    retain_permitted(&mut top, &live);
     if top.is_empty() {
         tracing::warn!(target: "pl_ai", "No nodes found for the given documents.");
         return send(CHAT_NO_CONTENT_MESSAGE.into()).await;
@@ -296,9 +325,6 @@ async fn run(
     // PaperRust: own system text (template `chat_system`), otherwise LLM_SYSTEM_PROMPT
     let system = super::store::load_prompts(db).await.custom(crate::prompt_store::PromptKind::ChatSystem).map(str::to_string);
     let client = LlmClient::from_config(cfg).map_err(|e| e.to_string())?.with_system_text(system.as_deref());
-    let cand: Vec<i64> = top.iter().filter_map(|h| h.node.document_id()).collect();
-    let allowed_ids: Vec<i64> = cand.iter().copied().filter(|c| docs.contains(c)).collect();
-    let allowed = data::doc_titles(db, &allowed_ids).await.map_err(|e| e.status().to_string())?;
     let node_refs: Vec<(Option<i64>, Option<String>)> =
         top.iter().map(|h| (h.node.document_id(), h.node.metadata.get("title").and_then(Value::as_str).map(str::to_string))).collect();
     let refs = document_references(&node_refs, &allowed);
@@ -339,6 +365,18 @@ async fn run(
 #[cfg(test)]
 mod request_data_tests {
     use super::*;
+
+    /// AUD-4a: at most `CHAT_PER_MINUTE` chat requests per user and minute, users counted apart.
+    #[test]
+    fn chat_is_throttled_per_user() {
+        let limiter = crate::mcp::ratelimit::Budget::new(CHAT_PER_MINUTE, CHAT_WINDOW);
+        for _ in 0..CHAT_PER_MINUTE {
+            assert!(throttle(&limiter, 7).is_ok());
+        }
+        let e = throttle(&limiter, 7).err().map(|e| e.status());
+        assert_eq!(e, Some(StatusCode::TOO_MANY_REQUESTS));
+        assert!(throttle(&limiter, 8).is_ok());
+    }
 
     fn h(ct: &str) -> HeaderMap {
         let mut m = HeaderMap::new();

@@ -3,7 +3,7 @@
 //! Supports what imaplib/imap_tools and pl-mail send on fetch: CAPABILITY, LOGIN,
 //! AUTHENTICATE PLAIN/XOAUTH2, SELECT, STATUS, LIST, UID SEARCH (subset of the criteria),
 //! UID FETCH (BODY[]/BODY.PEEK[], UID, FLAGS, RFC822.SIZE), UID STORE ±FLAGS / +X-GM-LABELS,
-//! UID COPY, UID MOVE, EXPUNGE, NOOP, LOGOUT. Every command is recorded (without tag).
+//! UID COPY, UID MOVE, UID EXPUNGE, EXPUNGE, NOOP, LOGOUT. Every command is recorded (without tag).
 
 #![allow(dead_code)]
 
@@ -42,11 +42,31 @@ pub struct Config {
     pub capabilities: String,
     pub user: String,
     pub pass: String,
+    /// Capabilities announced in the tagged LOGIN reply (OK [CAPABILITY ...]), if any.
+    pub login_capabilities: Option<String>,
+    /// Answer UID STORE ... +X-GM-LABELS with NO (label rejected).
+    pub reject_gmail_labels: bool,
+    /// SELECT answers without the `[UIDVALIDITY n]` response code.
+    pub select_without_uidvalidity: bool,
+    /// STATUS: `Some(false)` answers NO, `Some(true)` drops the connection.
+    pub status_failure: Option<bool>,
+    /// After the tagged LOGIN reply was read, answer every further command with endless
+    /// untagged `* OK` lines (one every 50 ms) and never complete it.
+    pub chatter_after_login: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { capabilities: "IMAP4rev1 AUTH=PLAIN MOVE".into(), user: "user".into(), pass: "pass".into() }
+        Self {
+            capabilities: "IMAP4rev1 AUTH=PLAIN MOVE".into(),
+            user: "user".into(),
+            pass: "pass".into(),
+            login_capabilities: None,
+            reject_gmail_labels: false,
+            select_without_uidvalidity: false,
+            status_failure: None,
+            chatter_after_login: false,
+        }
     }
 }
 
@@ -211,6 +231,8 @@ fn matches(t: &[String], i: &mut usize, m: &Msg) -> bool {
         "SEEN" => m.flags.contains("\\Seen"),
         "UNSEEN" => !m.flags.contains("\\Seen"),
         "FLAGGED" => m.flags.contains("\\Flagged"),
+        "DELETED" => m.flags.contains("\\Deleted"),
+        "UNDELETED" => !m.flags.contains("\\Deleted"),
         "UNFLAGGED" => !m.flags.contains("\\Flagged"),
         "KEYWORD" | "UNKEYWORD" => {
             let k = t[*i].clone();
@@ -272,6 +294,7 @@ async fn serve(sock: tokio::net::TcpStream, st: Shared, cfg: Config, conn_no: us
     let mut buf: Vec<u8> = Vec::new();
     let mut selected: Option<String> = None;
     let mut deleted_pending = false;
+    let mut logged_in = false;
     loop {
         // read line
         let line = loop {
@@ -295,6 +318,12 @@ async fn serve(sock: tokio::net::TcpStream, st: Shared, cfg: Config, conn_no: us
         st.lock().unwrap().log.push((conn_no, logged));
         let mut out = String::new();
         let ok = |out: &mut String, text: &str| out.push_str(&format!("{tag} OK {text}\r\n"));
+        if cfg.chatter_after_login && logged_in {
+            loop {
+                w.write_all(b"* OK still working\r\n").await?;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
         match cmd.as_str() {
             "CAPABILITY" => {
                 out.push_str(&format!("* CAPABILITY {}\r\n", cfg.capabilities));
@@ -304,7 +333,11 @@ async fn serve(sock: tokio::net::TcpStream, st: Shared, cfg: Config, conn_no: us
             "LOGIN" => {
                 let t = tokens(args);
                 if t.len() == 2 && unquote(&t[0]) == cfg.user && unquote(&t[1]) == cfg.pass {
-                    ok(&mut out, "LOGIN completed");
+                    logged_in = true;
+                    match &cfg.login_capabilities {
+                        Some(caps) => ok(&mut out, &format!("[CAPABILITY {caps}] LOGIN completed")),
+                        None => ok(&mut out, "LOGIN completed"),
+                    }
                 } else {
                     out.push_str(&format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n"));
                 }
@@ -341,11 +374,10 @@ async fn serve(sock: tokio::net::TcpStream, st: Shared, cfg: Config, conn_no: us
                 let s = st.lock().unwrap();
                 match s.folders.get(&name) {
                     Some(f) => {
-                        out.push_str(&format!(
-                            "* {} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {}] UIDs valid\r\n",
-                            f.msgs.len(),
-                            f.uidvalidity
-                        ));
+                        out.push_str(&format!("* {} EXISTS\r\n* 0 RECENT\r\n", f.msgs.len()));
+                        if !cfg.select_without_uidvalidity {
+                            out.push_str(&format!("* OK [UIDVALIDITY {}] UIDs valid\r\n", f.uidvalidity));
+                        }
                         out.push_str(&format!("{tag} OK [READ-WRITE] SELECT completed\r\n"));
                         selected = Some(name);
                     }
@@ -355,6 +387,8 @@ async fn serve(sock: tokio::net::TcpStream, st: Shared, cfg: Config, conn_no: us
                     }
                 }
             }
+            "STATUS" if cfg.status_failure == Some(true) => return Ok(()),
+            "STATUS" if cfg.status_failure == Some(false) => out.push_str(&format!("{tag} NO STATUS not possible\r\n")),
             "STATUS" => {
                 let t = tokens(args);
                 let name = unquote(&t[0]);
@@ -417,6 +451,18 @@ async fn serve(sock: tokio::net::TcpStream, st: Shared, cfg: Config, conn_no: us
                         out.push_str(&format!("* SEARCH{}{}\r\n", if hits.is_empty() { "" } else { " " }, hits.join(" ")));
                         ok(&mut out, "SEARCH completed");
                     }
+                    "FETCH" if !sargs.to_uppercase().contains("BODY") => {
+                        // sizes only: `UID FETCH <set> (UID RFC822.SIZE)`
+                        let (set, _items) = sargs.split_once(' ').unwrap_or((sargs, ""));
+                        let uids = uid_set(set);
+                        let s = st.lock().unwrap();
+                        for (seq, m) in s.folders[&folder].msgs.iter().enumerate() {
+                            if uids.contains(&m.uid) {
+                                out.push_str(&format!("* {} FETCH (UID {} RFC822.SIZE {})\r\n", seq + 1, m.uid, m.raw.len()));
+                            }
+                        }
+                        ok(&mut out, "FETCH completed");
+                    }
                     "FETCH" => {
                         let (set, _items) = sargs.split_once(' ').unwrap_or((sargs, ""));
                         let uids = uid_set(set);
@@ -453,6 +499,17 @@ async fn serve(sock: tokio::net::TcpStream, st: Shared, cfg: Config, conn_no: us
                             "{tag} BAD Missing arguments
 "
                         ));
+                    }
+                    "STORE" if cfg.reject_gmail_labels && tokens(sargs)[1].eq_ignore_ascii_case("+X-GM-LABELS") => {
+                        out.push_str(&format!("{tag} NO [CANNOT] label rejected\r\n"));
+                    }
+                    "EXPUNGE" => {
+                        let uids = uid_set(sargs.trim());
+                        let mut s = st.lock().unwrap();
+                        if let Some(fo) = s.folders.get_mut(&folder) {
+                            fo.msgs.retain(|m| !(uids.contains(&m.uid) && m.flags.contains("\\Deleted")));
+                        }
+                        ok(&mut out, "UID EXPUNGE completed");
                     }
                     "STORE" => {
                         let t = tokens(sargs);

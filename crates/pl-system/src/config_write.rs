@@ -920,23 +920,38 @@ pub fn ai_index_enabled(row: &Map<String, Value>, emb: &EmbeddingConfig) -> bool
     ai && emb.backend.is_some()
 }
 
-async fn maybe_rebuild_llm_index(state: &AppState, old: &Map<String, Value>, new: &Map<String, Value>) {
-    let old_emb = embedding_config(old);
+/// `perform_update`: does this change need `llmindex_index(rebuild=True)`? Index enabled in the
+/// new configuration and (no index yet or the embedding configuration changed).
+pub fn needs_llm_index_rebuild(old: &Map<String, Value>, new: &Map<String, Value>, index_exists: bool) -> bool {
     let new_emb = embedding_config(new);
-    if !ai_index_enabled(new, &new_emb) {
-        return;
+    ai_index_enabled(new, &new_emb) && !(index_exists && embedding_config(old) == new_emb)
+}
+
+/// Task of the AI index rebuild.
+const LLMINDEX_INDEX: &str = "documents.tasks.llmindex_index";
+
+/// Enqueue `llmindex_index(rebuild=True)` **in the transaction of the configuration change**
+/// (audit PR-202). upstream sends the task after the save; here a failed or never executed send
+/// (queue trouble, process end between COMMIT and send) lost the rebuild for good, because the
+/// next identical save compares the already stored configuration with itself and sees an
+/// existing index. Now the change and its rebuild task commit together or not at all.
+///
+/// Same task as `pl_core::tasks::send_task` would enqueue (kwargs `rebuild`, header
+/// `trigger_source=system`, default queue; the queue records the `PaperlessTask`). Without a
+/// plugged-in queue (tools, tests) there is nothing to enqueue into: logged as before.
+async fn enqueue_llm_index_rebuild(state: &AppState, conn: &mut sqlx::PgConnection) -> Result<()> {
+    if pl_core::tasks::dispatcher(state).is_none() {
+        tracing::error!("could not queue llmindex_index after a configuration change: no task queue");
+        return Ok(());
     }
-    let exists = match state.service::<LlmIndexExists>() {
-        Some(LlmIndexExists(f)) => f(state.clone()).await,
-        None => false,
-    };
-    if exists && old_emb == new_emb {
-        return;
-    }
-    let req = pl_core::tasks::TaskRequest::new("documents.tasks.llmindex_index").kwarg("rebuild", true).trigger_source("system");
-    if let Err(e) = pl_core::tasks::send_task(state, req).await {
-        tracing::error!(error = %e, "could not queue llmindex_index after a configuration change");
-    }
+    let mut kwargs = Map::new();
+    kwargs.insert("rebuild".into(), Value::Bool(true));
+    // Enqueueing needs no delivery settings; `1` is only the queue's lower bound.
+    pl_queue::PgQueue::new(state.db().clone(), 1)
+        .enqueue_in(conn, LLMINDEX_INDEX, kwargs, pl_queue::EnqueueOptions::trigger("system"))
+        .await
+        .map_err(|e| ApiError::internal(format!("could not queue {LLMINDEX_INDEX} with the configuration change: {e}")))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -952,12 +967,12 @@ async fn get_object(state: &AppState, pk: &str) -> Result<i32> {
         return Err(ApiError::not_found_model("ApplicationConfiguration").into());
     };
     let exists: Option<i32> =
-        sqlx::query_scalar(&format!("SELECT id FROM {TABLE} WHERE id = $1")).bind(id).fetch_optional(state.db()).await?;
+        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT id FROM {TABLE} WHERE id = $1"))).bind(id).fetch_optional(state.db()).await?;
     exists.ok_or_else(|| Error::Api(ApiError::not_found_model("ApplicationConfiguration")))
 }
 
 async fn row_json(conn: &mut sqlx::PgConnection, sql: &str, id: Option<i32>) -> Result<Option<Map<String, Value>>> {
-    let q = sqlx::query_scalar::<_, Value>(sql);
+    let q = sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(sql));
     let q = match id {
         Some(i) => q.bind(i),
         None => q,
@@ -978,6 +993,12 @@ async fn remove_media_file(state: &AppState, name: &str) {
     {
         tracing::warn!(error = %e, "could not delete the old app logo");
     }
+}
+
+/// Is the old logo file to be removed after a committed update? Only when the request set
+/// `app_logo`, there was a file, and the stored configuration now names another one (or none).
+fn replaced_logo(logo_given: bool, old_logo: &str, new_logo: &str) -> bool {
+    logo_given && !old_logo.is_empty() && old_logo != new_logo
 }
 
 async fn update_impl(state: AppState, ctx: RequestContext, auth: AuthUser, pk: String, req: Request, partial: bool) -> Result<Response> {
@@ -1002,11 +1023,11 @@ async fn update_impl(state: AppState, ctx: RequestContext, auth: AuthUser, pk: S
     let old_logo = instance.get("app_logo").and_then(Value::as_str).unwrap_or("").to_string();
     let mut stored_logo: Option<String> = None;
     let logo_given = validated.iter().any(|(n, _)| *n == "app_logo");
-    // ApplicationConfigurationSerializer.update: `instance.app_logo.delete()` before the new file
-    // is stored (a re-upload with the same name gets the same storage name, like Django).
-    if logo_given && !old_logo.is_empty() {
-        remove_media_file(&state, &old_logo).await;
-    }
+    // PaperRust (Known difference, audit PR-011): upstream deletes the old logo file before the
+    // new one is stored (`instance.app_logo.delete()`); a failing store, write or COMMIT then left
+    // the configuration pointing at a deleted file. Here the old file goes only after the COMMIT
+    // and only if the configuration no longer points at it. Consequence: a re-upload under the
+    // same name gets a free name (`_<7 characters>`), not the same storage name.
     for (name, v) in validated {
         match v {
             Validated::Value(x) => {
@@ -1029,20 +1050,32 @@ async fn update_impl(state: AppState, ctx: RequestContext, auth: AuthUser, pk: S
     let cols: Vec<&str> = crate::config::model_field_names().collect();
     let set = cols.iter().map(|c| format!("{c} = EXCLUDED.{c}")).collect::<Vec<_>>().join(", ");
     let sql = format!("INSERT INTO {TABLE} SELECT * FROM jsonb_populate_record(NULL::{TABLE}, $1) ON CONFLICT (id) DO UPDATE SET {set}");
-    let res = sqlx::query(&sql).bind(Value::Object(instance.clone())).execute(&mut *tx).await;
+    let res: Result<()> = async {
+        sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(Value::Object(instance.clone())).execute(&mut *tx).await?;
+        // PR-202: the rebuild task is part of this transaction.
+        let index_exists = match state.service::<LlmIndexExists>() {
+            Some(LlmIndexExists(f)) => f(state.clone()).await,
+            None => false,
+        };
+        if needs_llm_index_rebuild(&old_first, &instance, index_exists) {
+            enqueue_llm_index_rebuild(&state, &mut tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
     if let Err(e) = res {
+        // Nothing was committed: the new upload goes, the active logo stays.
         if let Some(s) = &stored_logo {
             remove_media_file(&state, s).await;
         }
-        return Err(e.into());
+        return Err(e);
     }
-    if let Err(e) = tx.commit().await {
-        if let Some(s) = &stored_logo {
-            remove_media_file(&state, s).await;
-        }
-        return Err(e.into());
+    // PR-011: only now, and only a file the configuration no longer references.
+    let new_logo = instance.get("app_logo").and_then(Value::as_str).unwrap_or("");
+    if replaced_logo(logo_given, &old_logo, new_logo) {
+        remove_media_file(&state, &old_logo).await;
     }
-    maybe_rebuild_llm_index(&state, &old_first, &instance).await;
     let body = crate::config::serialize_by_id(&state, &ctx, SINGLETON_ID).await?;
     Ok(Drf::ok(body).into_response())
 }
@@ -1086,7 +1119,7 @@ pub async fn destroy(
         return Err(pl_authz::AuthError::permission_denied().into());
     }
     let id = get_object(&state, &pk).await?;
-    sqlx::query(&format!("DELETE FROM {TABLE} WHERE id = $1")).bind(id).execute(state.db()).await?;
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DELETE FROM {TABLE} WHERE id = $1"))).bind(id).execute(state.db()).await?;
     Ok(pl_core::json::drf_no_content())
 }
 
@@ -1097,6 +1130,39 @@ mod tests {
 
     fn env() -> ValidationEnv {
         ValidationEnv { max_image_pixels: None, llm_allow_internal: true, remote_ocr_allow_internal: true }
+    }
+
+    /// Audit PR-011 (v1 path): the old logo file goes only when the committed configuration
+    /// names another file (or none), never for an untouched or re-stored same name.
+    #[test]
+    fn old_logo_is_removed_only_when_replaced() {
+        assert!(replaced_logo(true, "logo/a.png", "logo/a_x1y2z3q.png"));
+        assert!(replaced_logo(true, "logo/a.png", ""));
+        assert!(!replaced_logo(true, "logo/a.png", "logo/a.png"));
+        assert!(!replaced_logo(false, "logo/a.png", ""));
+        assert!(!replaced_logo(true, "", "logo/a.png"));
+    }
+
+    /// Audit PR-202: when a change needs the AI index rebuild (the task is then enqueued in the
+    /// transaction of the change).
+    #[test]
+    fn rebuild_needed_for_model_change_or_missing_index() {
+        let row = |model: &str| -> Map<String, Value> {
+            json!({"ai_enabled": true, "llm_embedding_backend": "ollama", "llm_embedding_model": model})
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+        };
+        // model changed, index present
+        assert!(needs_llm_index_rebuild(&row("a"), &row("b"), true));
+        // unchanged, index present: nothing to do
+        assert!(!needs_llm_index_rebuild(&row("a"), &row("a"), true));
+        // unchanged but no index yet
+        assert!(needs_llm_index_rebuild(&row("a"), &row("a"), false));
+        // AI off in the new configuration: never
+        let mut off = row("b");
+        off.insert("ai_enabled".into(), Value::Bool(false));
+        assert!(!needs_llm_index_rebuild(&row("a"), &off, false));
     }
 
     async fn run(v: Value, partial: bool) -> std::result::Result<Vec<(&'static str, Validated)>, Value> {

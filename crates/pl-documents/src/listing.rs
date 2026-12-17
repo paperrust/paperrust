@@ -43,8 +43,18 @@ pub async fn filtered_documents_ext(
     user: &User,
     params: &QueryParams,
 ) -> ApiResult<(SelectStatement, bool)> {
-    let fctx = FilterContext::new(tz);
+    let fctx = filter_context(tz, user, params.pairs().iter().map(|(k, _)| k.as_str()));
     Ok(pl_store::docsql::v1_list(db, &fctx, user, params).await?)
+}
+
+/// Filter context of a request of `user` with the filter parameter names `keys`.
+///
+/// The caller is attached (`FilterContext::for_user`) only if a filter is present whose result
+/// depends on what the caller may see beyond the listed documents: document link back references
+/// (`custom_field_query`, audit PR-106) and folders (`folder__*`, audit PR-342). Every other list
+/// request keeps the plain context and pays nothing for it.
+pub(crate) fn filter_context<'k>(tz: chrono_tz::Tz, user: &User, mut keys: impl Iterator<Item = &'k str>) -> FilterContext {
+    if keys.any(|k| k == "custom_field_query" || k.starts_with("folder__")) { FilterContext::for_user(tz, user) } else { FilterContext::new(tz) }
 }
 
 /// Convert a pl-search response (400/403) into an `ApiError` with an identical body.
@@ -56,7 +66,13 @@ pub fn view_response(r: ViewResponse) -> ApiError {
 }
 
 fn view_error(e: ViewError) -> ApiError {
-    ApiError::internal(e)
+    match e {
+        // DoS audit 2026-12: no search slot in time → 503 for this request; database errors via
+        // pl-core's mapping (pool timeout → 503 busy).
+        ViewError::Busy => ApiError::busy(),
+        ViewError::Db(e) => ApiError::from(e),
+        e => ApiError::internal(e),
+    }
 }
 
 /// `filtered_qs` for pl-search (intersection index ∩ ORM).
@@ -141,4 +157,25 @@ fn with_hit(mut d: Value, h: &pl_search::SearchHit) -> Value {
         m.insert("__search_hit__".into(), h.to_json());
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-106 / PR-342: the caller reaches the filters that need it, and only those.
+    #[test]
+    fn caller_is_attached_for_link_and_folder_filters() {
+        let tz: chrono_tz::Tz = "Europe/Zurich".parse().unwrap();
+        let u = crate::db::test_user(7);
+        let ctx = |keys: &[&str]| filter_context(tz, &u, keys.iter().copied());
+        assert!(ctx(&["title__icontains", "ordering"]).viewer.is_none());
+        assert!(ctx(&[]).viewer.is_none());
+        assert!(ctx(&["custom_field_query"]).viewer.is_some());
+        assert!(ctx(&["page", "folder__id__tree"]).viewer.is_some());
+        assert!(ctx(&["folder__isnull"]).viewer.is_some());
+        let mut su = crate::db::test_user(1);
+        su.is_superuser = true;
+        assert!(filter_context(tz, &su, ["folder__id"].into_iter()).viewer.is_none());
+    }
 }

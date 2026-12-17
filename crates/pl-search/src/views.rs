@@ -20,8 +20,8 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
-use crate::backend::{SearchBackend, SearchHit, SearchMode, is_sortable_field};
-use crate::db::{self, MoreLikeLookup, RequestUser};
+use crate::backend::{AUTOCOMPLETE_MAX_LIMIT, AclPatch, SearchBackend, SearchHit, SearchMode, is_sortable_field};
+use crate::db::{self, IndexAclState, MoreLikeLookup, RequestUser};
 use crate::error::SearchError;
 
 pub const SEARCH_PARAM_NAMES: [&str; 4] = ["text", "title_search", "query", "more_like_id"];
@@ -99,6 +99,10 @@ pub enum ViewError {
     Search(SearchError),
     #[error("internal: {0}")]
     Internal(String),
+    /// PaperRust (DoS audit 2026-12): no search slot within [`SEARCH_WAIT`] → 503 with
+    /// `Retry-After` for this request.
+    #[error("server busy")]
+    Busy,
 }
 
 fn bad_request_text(msg: impl Into<String>) -> ViewResponse {
@@ -172,38 +176,128 @@ pub fn get_query_and_mode(lookup: impl Fn(&str) -> Option<String>) -> Result<Opt
     Ok(Some(QueryAndMode { raw, mode, filter_query }))
 }
 
+/// Longest time a search request waits for a search slot before it is answered with 503.
+pub const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Search computations (tantivy, on the blocking pool) running at the same time in this process
+/// (DoS audit 2026-12): one per CPU thread; more would not finish sooner, and without a bound a
+/// burst of searches could occupy the whole blocking pool (shared with file I/O and hashing).
+fn search_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Arc::new(tokio::sync::Semaphore::new(cores))
+    })
+}
+
+/// Take a search slot: at once when one is free (normal case, no timer), otherwise wait up to
+/// [`SEARCH_WAIT`], then [`ViewError::Busy`].
+async fn search_slot() -> Result<tokio::sync::OwnedSemaphorePermit, ViewError> {
+    if let Ok(p) = search_slots().clone().try_acquire_owned() {
+        return Ok(p);
+    }
+    match tokio::time::timeout(SEARCH_WAIT, search_slots().clone().acquire_owned()).await {
+        Ok(Ok(p)) => Ok(p),
+        _ => Err(ViewError::Busy),
+    }
+}
+
+/// Run search work on the blocking pool under a search slot (the slot moves into the task, so a
+/// cancelled request keeps it until the work ends).
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, SearchError> + Send + 'static,
 ) -> Result<Result<T, SearchError>, ViewError> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| ViewError::Internal(format!("search task failed: {e}")))
+    let slot = search_slot().await?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        f()
+    })
+    .await
+    .map_err(|e| ViewError::Internal(format!("search task failed: {e}")))
 }
 
 // ---------------------------------------------------------------------------
 // /api/search/autocomplete/  (SearchAutoCompleteView.get)
 // ---------------------------------------------------------------------------
 
+/// Autocomplete requests computed at the same time in this process (PR-234); further ones wait.
+pub const AUTOCOMPLETE_CONCURRENCY: usize = 4;
+
+fn autocomplete_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(AUTOCOMPLETE_CONCURRENCY))
+}
+
+/// `limit` of the autocomplete request: default 10, at most [`AUTOCOMPLETE_MAX_LIMIT`];
+/// `Err` = the 400 response.
+///
+/// PR-315: a value that is not an integer answers 400 "Invalid limit" like a non-positive one
+/// (upstream lets `int()` raise → 500).
+pub fn autocomplete_limit(params: &Params) -> Result<usize, ViewResponse> {
+    match param(params, "limit") {
+        None => Ok(10),
+        Some(raw) => match py_int(raw) {
+            Some(l) if l > 0 => Ok(usize::try_from(l).unwrap_or(usize::MAX).min(AUTOCOMPLETE_MAX_LIMIT)),
+            _ => Err(bad_request_text("Invalid limit")),
+        },
+    }
+}
+
 /// GET /api/search/autocomplete/. Permission classes
 /// (IsAuthenticated, ViewDocumentsPermissions) are checked by the caller via
 /// [`autocomplete_permitted`].
-pub async fn autocomplete_view(backend: Arc<SearchBackend>, user: &RequestUser, params: &Params) -> Result<ViewResponse, ViewError> {
+///
+/// PR-231: which documents may contribute words is decided by the database at request time: the
+/// permission columns of the index are used only for documents without a pending change in
+/// `paperrust_search_dirty` and only with a reader that shows the last commit; otherwise the
+/// set comes from SQL (one query, never one per document).
+pub async fn autocomplete_view(
+    db: &PgPool,
+    backend: Arc<SearchBackend>,
+    user: &RequestUser,
+    params: &Params,
+) -> Result<ViewResponse, ViewError> {
     let Some(term) = param(params, "term") else {
         return Ok(bad_request_text("Term required"));
     };
     let term = py_strip(term).to_string();
-    let limit = match param(params, "limit") {
-        Some(raw) => match py_int(raw) {
-            // int() ValueError is unhandled upstream -> 500
-            None => {
-                return Err(ViewError::Internal(format!("invalid literal for int() with base 10: {raw:?}")));
-            }
-            Some(l) if l <= 0 => return Ok(bad_request_text("Invalid limit")),
-            Some(l) => usize::try_from(l).unwrap_or(usize::MAX),
-        },
-        None => 10,
+    let limit = match autocomplete_limit(params) {
+        Ok(l) => l,
+        Err(resp) => return Ok(resp),
     };
+    let _slot = autocomplete_slots().acquire().await.map_err(|e| ViewError::Internal(format!("autocomplete slots closed: {e}")))?;
     // backend.autocomplete filters unless user.is_superuser
     let search_user = if user.is_superuser { None } else { Some(crate::SearchUser { id: user.id, group_ids: user.group_ids.clone() }) };
-    let words = blocking(move || backend.autocomplete(&term, limit, search_user.as_ref())).await?.map_err(ViewError::Search)?;
+    // Database state first, then (in the blocking part) the reader refresh: the reader then shows
+    // every index commit that removed a row from the dirty list before this read.
+    let acl = if user.is_superuser {
+        AclPatch::Index
+    } else {
+        match db::index_acl_state(db, user).await? {
+            IndexAclState::Clean => AclPatch::Index,
+            IndexAclState::Dirty { dirty, visible } => AclPatch::Patch { deny: dirty, allow: visible },
+            IndexAclState::Untracked => AclPatch::Only(db::visible_root_ids(db, user).await?),
+        }
+    };
+    let needs_fresh_reader = search_user.is_some() && !matches!(acl, AclPatch::Only(_));
+    let (b, t, su) = (backend.clone(), term.clone(), search_user.clone());
+    let first = blocking(move || {
+        if needs_fresh_reader && let Err(e) = b.ensure_fresh() {
+            tracing::warn!(target: "paperless.search", error = %e, "search reader not current; autocomplete uses the permissions from the database");
+            return Ok(None);
+        }
+        b.autocomplete_checked(&t, limit, su.as_ref(), &acl).map(Some)
+    })
+    .await?
+    .map_err(ViewError::Search)?;
+    let words = match first {
+        Some(words) => words,
+        None => {
+            // reader possibly stale: nothing stored in the index decides, only the database
+            let only = AclPatch::Only(db::visible_root_ids(db, user).await?);
+            blocking(move || backend.autocomplete_checked(&term, limit, search_user.as_ref(), &only)).await?.map_err(ViewError::Search)?
+        }
+    };
     Ok(ViewResponse::Json(StatusCode::OK, Value::Array(words.into_iter().map(Value::String).collect())))
 }
 
@@ -389,6 +483,15 @@ pub enum DocumentSearchOutcome {
     Page(SearchResultPage),
     /// Respond with this as-is (400 / 403).
     Response(ViewResponse),
+}
+
+/// Rank (1-based) of the first hit of the page that starts at `page_offset`.
+///
+/// `page_offset` saturates at `usize::MAX` for an absurd `page` (e.g. `page=18446744073709551615`),
+/// which the paginator answers with 404 afterwards; a plain `page_offset + 1` overflowed there
+/// (panic in builds with overflow checks) before the paginator was reached.
+pub fn first_rank(page_offset: usize) -> usize {
+    page_offset.saturating_add(1)
 }
 
 /// `int(request.query_params.get("page", 1))`, invalid -> 1.
@@ -614,7 +717,7 @@ pub async fn document_search_with(
         if let Some(fast) = fast {
             let page_ids = fast.page_ids;
             let b = backend.clone();
-            let hits = match blocking(move || b.highlight_hits(&qm.raw, &page_ids, qm.mode, page_offset + 1)).await? {
+            let hits = match blocking(move || b.highlight_hits(&qm.raw, &page_ids, qm.mode, first_rank(page_offset))).await? {
                 Ok(h) => h,
                 Err(e) => {
                     return match query_error_response(&e) {
@@ -652,7 +755,7 @@ pub async fn document_search_with(
         }
         let page_ids: Vec<i64> = ordered_ids.iter().skip(page_offset).take(page_size).copied().collect();
         let b = backend.clone();
-        let hits = match blocking(move || b.highlight_hits(&qm.raw, &page_ids, qm.mode, page_offset + 1)).await? {
+        let hits = match blocking(move || b.highlight_hits(&qm.raw, &page_ids, qm.mode, first_rank(page_offset))).await? {
             Ok(h) => h,
             Err(e) => {
                 return match query_error_response(&e) {
@@ -704,7 +807,11 @@ struct NativeResult {
 ///    to the user/current groups),
 /// 3. the index is current for permissions and liveness: no open row in
 ///    `paperrust_search_dirty` (triggers on owner/trash/versions/guardian, drained
-///    by the drainer in the server, pl-indexer `dirty`).
+///    by the drainer in the server, pl-indexer `dirty`), AND the reader of this process shows the
+///    last index commit ([`SearchBackend::ensure_fresh`], called after the dirty list was read:
+///    PR-232 – the automatic reload is delayed, can fail, and other processes have their own
+///    reader). Count, all ids and the page then belong to one permission state, the one at the
+///    time the dirty list was read.
 ///
 /// Then every index hit (with permission filter) is in the ORM set, so the intersection is the
 /// index hits themselves: hit count = `Count`, page = top (offset + size). The page is
@@ -729,15 +836,29 @@ async fn native_window(
     }
     let window = if opts.need_all_ids || !page_param_is_number(params) { None } else { Some(page_offset.saturating_add(page_size)) };
     let su = user.search_user();
+    // `None` = the reader could not be brought up to the last commit → exact path
     let res = match kind {
         NativeKind::Text { backend, qm, sort_field, sort_reverse } => blocking(move || {
-            backend.search_window(&qm.raw, su.as_ref(), sort_field.as_deref(), sort_reverse, qm.mode, qm.filter_query.as_deref(), window)
+            if reader_stale(&backend) {
+                return Ok(None);
+            }
+            backend
+                .search_window(&qm.raw, su.as_ref(), sort_field.as_deref(), sort_reverse, qm.mode, qm.filter_query.as_deref(), window)
+                .map(Some)
         })
         .await?
         .map_err(NativeError::Query)?,
-        NativeKind::MoreLike { backend, doc_id } => blocking(move || backend.more_like_this_window(doc_id, su.as_ref(), window))
-            .await?
-            .map_err(|e| NativeError::View(ViewError::Search(e)))?,
+        NativeKind::MoreLike { backend, doc_id } => blocking(move || {
+            if reader_stale(&backend) {
+                return Ok(None);
+            }
+            backend.more_like_this_window(doc_id, su.as_ref(), window).map(Some)
+        })
+        .await?
+        .map_err(|e| NativeError::View(ViewError::Search(e)))?,
+    };
+    let Some(res) = res else {
+        return Ok(None);
     };
     let page_ids: Vec<i64> = res.ids.iter().skip(page_offset).take(page_size).copied().collect();
     if !page_ids.is_empty() {
@@ -752,6 +873,18 @@ async fn native_window(
         }
     }
     Ok(Some(NativeResult { window: res, page_ids }))
+}
+
+/// The reader cannot be shown to be at the last index commit (then the index permissions are not
+/// used: exact path).
+fn reader_stale(backend: &SearchBackend) -> bool {
+    match backend.ensure_fresh() {
+        Ok(()) => false,
+        Err(e) => {
+            tracing::warn!(target: "paperless.search", error = %e, "search reader not current; using the exact path");
+            true
+        }
+    }
 }
 
 /// `intersect_and_order`.
@@ -907,10 +1040,37 @@ mod tests {
         );
     }
 
+    /// PR-315: a limit that is not an integer is a client error, not a 500; PR-234: capped.
+    #[test]
+    fn autocomplete_limit_values() {
+        assert_eq!(autocomplete_limit(&p(&[("term", "a")])), Ok(10), "default");
+        assert_eq!(autocomplete_limit(&p(&[("limit", "3")])), Ok(3));
+        assert_eq!(autocomplete_limit(&p(&[("limit", " 7 ")])), Ok(7));
+        assert_eq!(autocomplete_limit(&p(&[("limit", "100000")])), Ok(AUTOCOMPLETE_MAX_LIMIT));
+        let bad = ViewResponse::Text(StatusCode::BAD_REQUEST, "Invalid limit".into());
+        for raw in ["abc", "", "1.5", "0", "-1", "ten"] {
+            assert_eq!(autocomplete_limit(&p(&[("limit", raw)])), Err(bad.clone()), "{raw:?}");
+        }
+    }
+
     #[test]
     fn last_value_wins() {
         let params = p(&[("term", "a"), ("term", "b")]);
         assert_eq!(param(&params, "term"), Some("b"));
+    }
+
+    /// A page number at the end of the integer range must reach the paginator (404), not overflow.
+    #[test]
+    fn huge_page_number_does_not_overflow() {
+        let page = page_num_param(&p(&[("page", "18446744073709551615")]));
+        assert_eq!(page, usize::MAX);
+        let page_offset = page.saturating_sub(1).saturating_mul(25);
+        assert_eq!(page_offset, usize::MAX);
+        assert_eq!(first_rank(page_offset), usize::MAX);
+        assert_eq!(first_rank(0), 1);
+        assert_eq!(first_rank(50), 51);
+        // beyond usize: treated as page 0, like a non-positive page
+        assert_eq!(page_num_param(&p(&[("page", "18446744073709551616")])), 0);
     }
 
     #[test]

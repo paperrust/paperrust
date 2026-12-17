@@ -15,6 +15,11 @@ use chrono::{DateTime, Utc};
 use crate::backup::s3;
 use crate::config::Target;
 
+/// Largest object [`Store::get`] loads into memory. It is used for the small control files
+/// (`config.json`, `keys/repo.key.age`); everything else is streamed with
+/// [`Store::get_to_file`].
+pub const MAX_GET_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Open target.
 #[derive(Clone)]
 pub enum Store {
@@ -86,22 +91,54 @@ impl Store {
                 .await
                 .map_err(|e| e.to_string())?
             }
-            Store::S3(c) => {
-                // S3 needs Content-MD5 + SHA-256 beforehand; objects are single files
-                let data = tokio::fs::read(src).await.map_err(|e| io(src, e))?;
-                c.put(key, data, until).await.map_err(|e| e.to_string())
-            }
+            // S3 needs Content-MD5 + SHA-256 beforehand: computed in a streaming pass, then the
+            // body is streamed from the file (no full copy in memory)
+            Store::S3(c) => c.put_file(key, src, until).await.map_err(|e| e.to_string()),
         }
     }
 
+    /// Load a small object into memory (at most [`MAX_GET_BYTES`]; larger is an error).
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         match self {
-            Store::Local(root) => match tokio::fs::read(Self::local(root, key)).await {
-                Ok(b) => Ok(Some(b)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(io(&Self::local(root, key), e)),
-            },
+            Store::Local(root) => {
+                let p = Self::local(root, key);
+                match tokio::fs::metadata(&p).await {
+                    Ok(m) if m.len() > MAX_GET_BYTES => return Err(format!("{}: larger than {MAX_GET_BYTES} bytes", p.display())),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(io(&p, e)),
+                }
+                match tokio::fs::read(&p).await {
+                    Ok(b) => Ok(Some(b)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(io(&p, e)),
+                }
+            }
             Store::S3(c) => c.get(key).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Download into `dest` without holding the object in memory; `Ok(false)` if it does not exist.
+    pub async fn get_to_file(&self, key: &str, dest: &Path) -> Result<bool, String> {
+        match self {
+            Store::Local(root) => {
+                let p = Self::local(root, key);
+                match tokio::fs::copy(&p, dest).await {
+                    Ok(_) => {
+                        // the copy inherits the read-only flag of stored objects; temp files must stay deletable
+                        if let Ok(m) = std::fs::metadata(dest) {
+                            let mut perm = m.permissions();
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perm.set_readonly(false);
+                            let _ = std::fs::set_permissions(dest, perm);
+                        }
+                        Ok(true)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.exists() => Ok(false),
+                    Err(e) => Err(io(&p, e)),
+                }
+            }
+            Store::S3(c) => c.get_to_file(key, dest).await.map_err(|e| e.to_string()),
         }
     }
 
@@ -143,6 +180,12 @@ impl Store {
 
     /// Keys under `prefix` (e.g. `snapshots/`), relative to the root of the target.
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        Ok(self.list_sized(prefix).await?.into_iter().map(|(k, _)| k).collect())
+    }
+
+    /// Keys under `prefix` with their stored (encrypted) sizes. A listing is complete or an
+    /// error: unreadable folders (local) or a truncated listing (S3) are never skipped silently.
+    pub async fn list_sized(&self, prefix: &str) -> Result<Vec<(String, u64)>, String> {
         match self {
             Store::Local(root) => {
                 let root = root.clone();
@@ -150,30 +193,81 @@ impl Store {
                 tokio::task::spawn_blocking(move || {
                     let dir = Self::local(&root, prefix.trim_end_matches('/'));
                     let mut out = Vec::new();
-                    list_rec(&root, &dir, &mut out);
+                    list_rec(&root, &dir, &dir, &mut Vec::new(), &mut out)?;
                     out.sort();
-                    out
+                    Ok(out)
                 })
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?
             }
-            Store::S3(c) => c.list(prefix).await.map_err(|e| e.to_string()),
+            Store::S3(c) => c.list_sized(prefix).await.map_err(|e| e.to_string()),
         }
     }
 }
 
-fn list_rec(root: &Path, dir: &Path, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+/// Lists the regular files below `dir` (first call: `dir` = `top`, the prefix folder, with
+/// empty `ancestors`). A missing prefix folder is an empty listing (new target); below it,
+/// everything that cannot be listed reliably is an error, so that no caller prunes on a
+/// partial listing: an unreadable folder or entry, unreadable metadata (a size is never
+/// guessed), a link that cannot be resolved, a link that leaves the backup target, and a
+/// folder link that leads back into a folder currently being listed (loop). Links that stay
+/// inside the target are followed.
+fn list_rec(root: &Path, top: &Path, dir: &Path, ancestors: &mut Vec<PathBuf>, out: &mut Vec<(String, u64)>) -> Result<(), String> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if ancestors.is_empty() && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(dir, e)),
+    };
+    ancestors.push(dir.to_path_buf());
+    let res = list_entries(root, top, dir, rd, ancestors, out);
+    ancestors.pop();
+    res
+}
+
+fn list_entries(
+    root: &Path,
+    top: &Path,
+    dir: &Path,
+    rd: std::fs::ReadDir,
+    ancestors: &mut Vec<PathBuf>,
+    out: &mut Vec<(String, u64)>,
+) -> Result<(), String> {
+    for e in rd {
+        let e = e.map_err(|e| io(dir, e))?;
+        // our own files in transit (another upload may finish or remove them at any moment)
+        if e.file_name().to_string_lossy().ends_with(".paperrust-tmp") {
+            continue;
+        }
         let p = e.path();
-        if p.is_dir() {
-            list_rec(root, &p, out);
-        } else if !e.file_name().to_string_lossy().ends_with(".paperrust-tmp")
+        let ft = e.file_type().map_err(|e| io(&p, e))?;
+        let meta = if ft.is_symlink() {
+            // symbolic link or Windows junction: resolve it before trusting it
+            let canon = std::fs::canonicalize(&p).map_err(|e| format!("{}: link cannot be resolved ({e})", p.display()))?;
+            let inside = [root, top].iter().any(|base| std::fs::canonicalize(base).is_ok_and(|b| canon.starts_with(b)));
+            if !inside {
+                return Err(format!("{}: link points outside the backup target; listing aborted", p.display()));
+            }
+            let m = std::fs::metadata(&p).map_err(|e| io(&p, e))?;
+            if m.is_dir() {
+                for a in ancestors.iter() {
+                    if std::fs::canonicalize(a).map_err(|e| io(a, e))? == canon {
+                        return Err(format!("{}: link loop in the backup target; listing aborted", p.display()));
+                    }
+                }
+            }
+            m
+        } else {
+            e.metadata().map_err(|e| io(&p, e))?
+        };
+        if meta.is_dir() {
+            list_rec(root, top, &p, ancestors, out)?;
+        } else if meta.is_file()
             && let Some(rel) = crate::guard::rel_path(root, &p)
         {
-            out.push(rel);
+            out.push((rel, meta.len()));
         }
     }
+    Ok(())
 }
 
 fn tmp_name(_root: &Path, p: &Path) -> PathBuf {
@@ -225,7 +319,59 @@ mod tests {
         assert_eq!(s.get("objects/ab/abc").await.unwrap().as_deref(), Some(&b"x"[..]));
         assert_eq!(s.get("nope").await.unwrap(), None);
         assert_eq!(s.list("objects/").await.unwrap(), vec!["objects/ab/abc"]);
+        assert_eq!(s.list_sized("objects/").await.unwrap(), vec![("objects/ab/abc".to_string(), 1)]);
+        assert_eq!(s.list("missing/").await.unwrap(), Vec::<String>::new());
+        let dl = t.path().join("dl.bin");
+        assert!(s.get_to_file("objects/ab/abc", &dl).await.unwrap());
+        assert_eq!(std::fs::read(&dl).unwrap(), b"x");
+        assert!(!s.get_to_file("objects/zz/none", &t.path().join("none.bin")).await.unwrap());
         assert!(s.delete("objects/ab/abc").await.unwrap());
         assert!(!s.exists("objects/ab/abc").await.unwrap());
+    }
+
+    /// Folder link: symlink (Unix), symlink or junction (Windows, junctions need no privilege).
+    fn dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+                || std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+        }
+    }
+
+    /// PR-163: the listing never follows a link out of the target or around a loop; both are
+    /// errors (the callers then neither back up nor prune). A link inside the target is fine.
+    #[tokio::test]
+    async fn local_listing_refuses_foreign_links_and_loops() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"not a backup object").unwrap();
+        let s = Store::Local(root.clone());
+        s.put("objects/ab/abc", b"x".to_vec(), None).await.unwrap();
+        std::fs::create_dir_all(root.join("elsewhere/cd")).unwrap();
+        std::fs::write(root.join("elsewhere/cd/cde"), b"yy").unwrap();
+        if !dir_link(&root.join("elsewhere/cd"), &root.join("objects/cd")) {
+            eprintln!("folder links not supported here; test skipped");
+            return;
+        }
+        assert_eq!(s.list_sized("objects/").await.unwrap(), vec![("objects/ab/abc".to_string(), 1), ("objects/cd/cde".to_string(), 2)]);
+        assert!(dir_link(&outside, &root.join("objects/zz")));
+        let e = s.list("objects/").await.unwrap_err();
+        assert!(e.contains("outside the backup target"), "{e}");
+        std::fs::remove_dir(root.join("objects/zz")).or_else(|_| std::fs::remove_file(root.join("objects/zz"))).unwrap();
+        assert!(dir_link(&root.join("objects"), &root.join("objects/ab/loop")));
+        let e = s.list("objects/").await.unwrap_err();
+        assert!(e.contains("link loop"), "{e}");
     }
 }

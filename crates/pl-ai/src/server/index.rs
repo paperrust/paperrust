@@ -151,7 +151,7 @@ pub async fn load_index_docs(state: &AppState, ids: Option<&[i64]>, after_id: i6
          ORDER BY d.id LIMIT $3",
         crate::server::data::EFFECTIVE_CONTENT
     );
-    let rows = sqlx::query(&sql).bind(after_id as i32).bind(ids32).bind(limit).fetch_all(db).await.map_err(store_err)?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(after_id as i32).bind(ids32).bind(limit).fetch_all(db).await.map_err(store_err)?;
     let doc_ids: Vec<i32> = rows.iter().filter_map(|r| r.try_get::<i32, _>("id").ok()).collect();
     // notes (Note.objects, ordering created)
     let notes =
@@ -225,20 +225,76 @@ pub async fn embed_document(cfg: &AiConfig, emb: &Embedder, d: &IndexDoc) -> Res
     Ok(nodes.into_iter().zip(embs).map(|(node, embedding)| VRow { node, embedding }).collect())
 }
 
+/// What a compaction attempt did (audit PR-250).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactOutcome {
+    /// The index file was rewritten.
+    Done,
+    /// Nothing to do (no index, pending migration, or not bloated enough without `force`).
+    NotNeeded,
+    /// Readers were active for the whole lock timeout; the index is unchanged.
+    Deferred,
+    /// The compaction or its lock failed; the index is unchanged.
+    Failed(String),
+}
+
 /// Compaction under exclusive access; skip if there are active readers.
-fn compact_excl(dir: &std::path::Path, st: &mut VecStore, force: bool) {
+fn compact_excl(dir: &std::path::Path, st: &mut VecStore, force: bool) -> CompactOutcome {
     match RwGuard::exclusive(dir, COMPACTION_LOCK_TIMEOUT) {
-        Ok(_g) => {
-            if let Err(e) = st.compact(force) {
+        Ok(_g) => match st.compact(force) {
+            Ok(true) => CompactOutcome::Done,
+            Ok(false) => CompactOutcome::NotNeeded,
+            Err(e) => {
                 tracing::warn!(target: "pl_ai", error = %e, "LLM index compaction failed");
+                CompactOutcome::Failed(e.to_string())
             }
-        }
+        },
         Err(locks::RwError::Timeout) => {
-            tracing::info!(target: "pl_ai", "Skipping LLM index compaction: index readers are active; will retry next run.")
+            tracing::info!(target: "pl_ai", "Skipping LLM index compaction: index readers are active; will retry next run.");
+            CompactOutcome::Deferred
         }
-        Err(e) => tracing::warn!(target: "pl_ai", error = %e, "LLM index compaction lock failed"),
+        Err(e) => {
+            tracing::warn!(target: "pl_ai", error = %e, "LLM index compaction lock failed");
+            CompactOutcome::Failed(e.to_string())
+        }
     }
 }
+
+/// Result of an explicit compaction as the task result: only a compaction that ran (or had nothing
+/// to do) is a success; a deferred or failed one is an error the caller sees.
+pub fn compact_result(o: CompactOutcome) -> Result<(), AiTaskError> {
+    match o {
+        CompactOutcome::Done | CompactOutcome::NotNeeded => Ok(()),
+        CompactOutcome::Deferred => {
+            Err(AiTaskError::new("LLMIndexBusy", "LLM index compaction deferred: index readers are active; run it again later."))
+        }
+        CompactOutcome::Failed(m) => Err(AiTaskError::new("OperationalError", format!("LLM index compaction failed: {m}"))),
+    }
+}
+
+/// What to do with an embedded document snapshot once the index write lock is held (audit PR-248).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexWrite {
+    /// The snapshot is still the current revision: write it.
+    Write,
+    /// The document is gone or in the trash: remove its entries, write nothing.
+    Remove,
+    /// The document changed after the snapshot: the embedding is outdated, embed again.
+    Stale,
+}
+
+/// Compares the embedded `snapshot` with the document as it is in the database now (`None` = no
+/// living root document with this id).
+pub fn index_write_decision(snapshot: &IndexDoc, current: Option<&IndexDoc>) -> IndexWrite {
+    match current {
+        None => IndexWrite::Remove,
+        Some(c) if c.modified_iso == snapshot.modified_iso && c.text == snapshot.text && c.metadata == snapshot.metadata => IndexWrite::Write,
+        Some(_) => IndexWrite::Stale,
+    }
+}
+
+/// Attempts of [`update_document_in_llm_index`] to catch up with a document that keeps changing.
+const UPDATE_ATTEMPTS: usize = 3;
 
 /// upstream `update_llm_index(rebuild=, document_ids=)` → message text.
 pub async fn update_llm_index(
@@ -283,17 +339,38 @@ pub async fn update_llm_index(
     let mut st = VecStore::open(&dir, Some(&model_name)).map_err(store_err)?;
     let msg: String = if rebuild || !st.table_exists().map_err(store_err)? {
         tracing::info!(target: "pl_ai", "Rebuilding LLM index.");
-        st.drop_table().map_err(store_err)?;
+        // PR-247: the rebuild is one SQLite transaction. The last complete index stays queryable
+        // until the commit; a provider or database error in the middle rolls back to it.
+        st.begin_rebuild().map_err(store_err)?;
         let mut after = 0i64;
-        loop {
-            let docs = load_index_docs(state, None, after, STREAM_CHUNK).await?;
+        let mut failed: Option<AiTaskError> = None;
+        'rebuild: loop {
+            let docs = match load_index_docs(state, None, after, STREAM_CHUNK).await {
+                Ok(d) => d,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
             let Some(last) = docs.last() else { break };
             after = last.id;
             for d in &docs {
-                let rows = embed_document(cfg, &emb, d).await?;
-                st.add(&rows).map_err(store_err)?;
+                let added = match embed_document(cfg, &emb, d).await {
+                    Ok(rows) => st.rebuild_add(&rows).map_err(store_err),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = added {
+                    failed = Some(e);
+                    break 'rebuild;
+                }
             }
         }
+        if let Some(e) = failed {
+            st.rollback_rebuild();
+            tracing::warn!(target: "pl_ai", error = %e, "LLM index rebuild failed; the previous index stays active");
+            return Err(e);
+        }
+        st.commit_rebuild().map_err(store_err)?;
         "LLM index rebuilt successfully.".to_string()
     } else {
         let scoped: Option<Vec<i64>> = match document_ids {
@@ -330,7 +407,8 @@ pub async fn update_llm_index(
     };
     let d2 = dir.clone();
     st = blocking(move || {
-        compact_excl(&d2, &mut st, false);
+        // opportunistic: outcome is logged, the index update itself succeeded
+        let _ = compact_excl(&d2, &mut st, false);
         st
     })
     .await?;
@@ -357,18 +435,39 @@ pub async fn update_document_in_llm_index(state: &AppState, document_id: i64) ->
     let root = crate::server::data::root_id(state.db(), document_id)
         .await
         .map_err(|e| AiTaskError::new("DatabaseError", e.status().to_string()))?;
-    let docs = load_index_docs(state, Some(&[root]), 0, 1).await?;
-    let Some(d) = docs.first() else { return Ok(()) };
-    let emb = Embedder::from_config(&cfg)?;
-    let rows = embed_document(&cfg, &emb, d).await?;
-    let dir = index_dir(state);
-    let _w = write_lock(dir.clone()).await?;
-    let st = VecStore::open(&dir, Some(&cfg.configured_embedding_model_name())).map_err(store_err)?;
-    if st.has_pending_migration().map_err(store_err)? {
-        tracing::warn!(target: "pl_ai", document = d.id, "Skipping incremental LLM index update: the index requires a rebuild first.");
+    let mut docs = load_index_docs(state, Some(&[root]), 0, 1).await?;
+    if docs.is_empty() {
         return Ok(());
     }
-    st.upsert_document(d.id, &rows).map_err(store_err)
+    let emb = Embedder::from_config(&cfg)?;
+    let dir = index_dir(state);
+    // PR-248: the embedding is computed without the lock (network), so the document can change or
+    // be deleted meanwhile. Under the write lock the snapshot is compared with the database again:
+    // only the current revision is written, a deleted document is removed instead of re-created,
+    // an outdated snapshot is embedded again (a slow old task never overwrites a newer one).
+    for _ in 0..UPDATE_ATTEMPTS {
+        let Some(d) = docs.first() else { break };
+        let rows = embed_document(&cfg, &emb, d).await?;
+        let _w = write_lock(dir.clone()).await?;
+        let current = load_index_docs(state, Some(&[root]), 0, 1).await?;
+        let decision = index_write_decision(d, current.first());
+        if decision == IndexWrite::Stale {
+            drop(_w);
+            docs = current;
+            continue;
+        }
+        let st = VecStore::open(&dir, Some(&cfg.configured_embedding_model_name())).map_err(store_err)?;
+        if st.has_pending_migration().map_err(store_err)? {
+            tracing::warn!(target: "pl_ai", document = d.id, "Skipping incremental LLM index update: the index requires a rebuild first.");
+            return Ok(());
+        }
+        return match decision {
+            IndexWrite::Remove => st.delete(root).map_err(store_err),
+            _ => st.upsert_document(d.id, &rows).map_err(store_err),
+        };
+    }
+    tracing::info!(target: "pl_ai", document = root, "LLM index update skipped: the document kept changing; its newest change updates the index");
+    Ok(())
 }
 
 /// `llm_index_remove_document(document)`.
@@ -386,8 +485,14 @@ pub async fn remove_document_from_llm_index(state: &AppState, document_id: i64) 
     st.delete(document_id).map_err(store_err)
 }
 
-/// `llm_index_compact()`.
+/// `llm_index_compact()`. PR-250: an explicit compaction that was deferred (readers active) or that
+/// failed is reported as an error instead of looking successful ([`compact_result`]).
 pub async fn llm_index_compact(state: &AppState) -> Result<(), AiTaskError> {
+    compact_result(llm_index_compact_report(state).await?)
+}
+
+/// Explicit compaction with its outcome (done, not needed, deferred, failed).
+pub async fn llm_index_compact_report(state: &AppState) -> Result<CompactOutcome, AiTaskError> {
     let dir = index_dir(state);
     let _w = write_lock(dir.clone()).await?;
     let mut st = VecStore::open(&dir, None).map_err(store_err)?;
@@ -416,8 +521,58 @@ pub async fn enqueue(state: &AppState, name: &str, kwargs: Map<String, Value>, t
     pl_core::tasks::send_task(state, req).await.map(|_| ()).map_err(|e| e.status().to_string())
 }
 
+/// Key of the claim row in `paperrust_ai_option` (not an option: [`crate::options::KEYS`] ignores it).
+pub const QUEUE_CLAIM_KEY: &str = "_claim.llm_index_queue";
+
+/// Atomic claim "I enqueue the index build" (audit PR-254): one statement, won by exactly one caller
+/// per five minutes across all processes (same window as the "recently created" check below).
+pub const QUEUE_CLAIM_SQL: &str = "INSERT INTO paperrust_ai_option (key, value, updated) VALUES ($1, to_jsonb($2::text), now()) \
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated = now() \
+     WHERE paperrust_ai_option.updated < now() - interval '5 minutes' RETURNING key";
+
+/// Serializes check and enqueue inside this process.
+fn queue_gate() -> &'static tokio::sync::Mutex<()> {
+    static G: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    G.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// `queue_llm_index_update_if_needed(rebuild=, reason=)`.
+///
+/// PR-254: check and enqueue are one unit. Concurrent first requests (chat, MCP, similar
+/// documents) share one build: inside the process a mutex serializes them, across processes the
+/// claim row [`QUEUE_CLAIM_SQL`] is won by one caller only.
 pub async fn queue_llm_index_update_if_needed(state: &AppState, rebuild: bool, reason: &str) -> bool {
+    let _gate = queue_gate().lock().await;
+    let token = uuid::Uuid::new_v4().to_string();
+    let claim: Result<Option<String>, sqlx::Error> =
+        sqlx::query_scalar(QUEUE_CLAIM_SQL).bind(QUEUE_CLAIM_KEY).bind(&token).fetch_optional(state.db()).await;
+    let claimed = match claim {
+        Ok(Some(_)) => true,
+        // another process enqueued within the window
+        Ok(None) => return false,
+        // table not installed yet: the process-wide gate and the task check below still apply
+        Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some("42P01") => false,
+        Err(e) => {
+            tracing::warn!(target: "pl_ai", error = %e, "could not claim the LLM index build");
+            return false;
+        }
+    };
+    let queued = queue_llm_index_update_checked(state, rebuild, reason).await;
+    if !queued && claimed {
+        // nothing was enqueued by us: give the claim back so the next request can try again
+        if let Err(e) = sqlx::query("DELETE FROM paperrust_ai_option WHERE key = $1 AND value = to_jsonb($2::text)")
+            .bind(QUEUE_CLAIM_KEY)
+            .bind(&token)
+            .execute(state.db())
+            .await
+        {
+            tracing::warn!(target: "pl_ai", error = %e, "could not release the LLM index build claim");
+        }
+    }
+    queued
+}
+
+async fn queue_llm_index_update_checked(state: &AppState, rebuild: bool, reason: &str) -> bool {
     let busy: Result<bool, sqlx::Error> = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM documents_paperlesstask WHERE task_type = 'llm_index' AND status IN ('PENDING','STARTED')) \
          OR EXISTS(SELECT 1 FROM documents_paperlesstask WHERE task_type = 'llm_index' AND date_created >= now() - interval '5 minutes')",
@@ -470,11 +625,81 @@ pub async fn retrieve_similar_nodes(
     filters.push(DocFilter::Ne(doc_id));
     let query = truncate_embedding_query(&format!("{title}\n{content}"), cfg.llm_embedding_chunk_size as usize);
     let emb = Embedder::from_config(cfg)?;
+    // PR-250: network call before the index read lock
+    let qv = emb.embed_query(&query).await?;
     let dir = index_dir(state);
     let _r = read_lock(dir.clone()).await?;
     let st = VecStore::open(&dir, None).map_err(store_err)?;
-    let qv = emb.embed_query(&query).await?;
     let hits = st.query(&qv, top_k, &filters).map_err(store_err)?;
     let Some(a) = allowed else { return Ok(hits) };
     Ok(hits.into_iter().filter(|h| h.node.document_id().is_some_and(|d| a.contains(&d))).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(modified: &str, text: &str) -> IndexDoc {
+        let mut m = Map::new();
+        m.insert("title".into(), json!("T"));
+        IndexDoc { id: 7, modified_iso: modified.into(), text: text.into(), metadata: m }
+    }
+
+    /// PR-248: only the current revision is written; a deleted document is removed, not re-created.
+    #[test]
+    fn stale_or_deleted_snapshots_are_not_written() {
+        let snap = doc("2026-01-01T10:00:00+00:00", "old text");
+        assert_eq!(index_write_decision(&snap, Some(&snap.clone())), IndexWrite::Write);
+        // a newer revision exists (slow old task)
+        assert_eq!(index_write_decision(&snap, Some(&doc("2026-01-01T10:00:05+00:00", "new text"))), IndexWrite::Stale);
+        // same timestamp but other content (note or custom field changed)
+        assert_eq!(index_write_decision(&snap, Some(&doc("2026-01-01T10:00:00+00:00", "old text + note"))), IndexWrite::Stale);
+        let mut renamed = snap.clone();
+        renamed.metadata.insert("title".into(), json!("Other"));
+        assert_eq!(index_write_decision(&snap, Some(&renamed)), IndexWrite::Stale);
+        // deleted or moved to the trash while the embedding was computed
+        assert_eq!(index_write_decision(&snap, None), IndexWrite::Remove);
+    }
+
+    /// PR-250: an explicit compaction says what happened.
+    #[test]
+    fn compaction_outcome_is_reported() {
+        assert!(compact_result(CompactOutcome::Done).is_ok());
+        assert!(compact_result(CompactOutcome::NotNeeded).is_ok());
+        let d = compact_result(CompactOutcome::Deferred).unwrap_err();
+        assert_eq!(d.error_type, "LLMIndexBusy");
+        assert!(d.message.contains("deferred"), "{}", d.message);
+        let f = compact_result(CompactOutcome::Failed("disk full".into())).unwrap_err();
+        assert!(f.message.contains("failed") && f.message.contains("disk full"), "{}", f.message);
+    }
+
+    /// PR-250: the lock path reports its outcome (here: no index yet, nothing to do).
+    #[test]
+    fn compaction_without_index_is_not_needed() {
+        let dir = std::env::temp_dir().join(format!("pl-ai-idx-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = VecStore::open(&dir, Some("m")).unwrap();
+        assert_eq!(compact_excl(&dir, &mut st, true), CompactOutcome::NotNeeded);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PR-254: the claim is one conditional upsert (atomic across processes).
+    #[test]
+    fn queue_claim_is_one_statement() {
+        assert!(QUEUE_CLAIM_SQL.contains("ON CONFLICT (key) DO UPDATE"), "{QUEUE_CLAIM_SQL}");
+        assert!(QUEUE_CLAIM_SQL.contains("WHERE paperrust_ai_option.updated < now() - interval '5 minutes'"), "{QUEUE_CLAIM_SQL}");
+        assert!(QUEUE_CLAIM_SQL.ends_with("RETURNING key"), "{QUEUE_CLAIM_SQL}");
+        assert!(!crate::options::KEYS.contains(&QUEUE_CLAIM_KEY), "the claim row must not be read as an option");
+    }
+
+    /// PR-254: concurrent callers inside one process pass the gate one after the other.
+    #[tokio::test]
+    async fn queue_gate_serializes_callers() {
+        let g = queue_gate().lock().await;
+        assert!(queue_gate().try_lock().is_err());
+        drop(g);
+        assert!(queue_gate().try_lock().is_ok());
+    }
 }

@@ -97,12 +97,29 @@ pub fn escape_html(s: &str) -> String {
 /// Spreadsheet document as HTML: one heading and one bordered table per sheet, from the
 /// second sheet on a new page. Also returns whether to set it in landscape.
 pub fn sheet_html(bytes: &[u8]) -> Result<(String, bool), String> {
+    sheet_html_within(bytes, MAX_SHEET_CELLS)
+}
+
+/// [`sheet_html`] with an explicit cell budget. Once the budget is used up (a sheet was cut or
+/// no cell is left), the remaining sheets are **not read at all** (PR-105): they are listed in one
+/// note. A single sheet is read by WordCraft under its own caps (`sheet::MAX_CELLS`,
+/// `MAX_TEXT_BYTES`); there is no row-by-row reader to stop it earlier.
+fn sheet_html_within(bytes: &[u8], cells: usize) -> Result<(String, bool), String> {
     use wordcraft_formats::sheet;
     let names = sheet::sheet_names(bytes)?;
     let mut html = String::from("<html><body>");
-    let mut budget = MAX_SHEET_CELLS;
+    let mut budget = cells;
+    let mut exhausted = false;
     let mut widest = 0usize;
     for (i, name) in names.iter().enumerate() {
+        if exhausted || budget == 0 {
+            let left = names.len() - i;
+            html.push_str(&format!(
+                "<p><i>({left} more sheet{} not shown: the limit of {cells} cells is reached)</i></p>",
+                if left == 1 { "" } else { "s" }
+            ));
+            break;
+        }
         let brk = if i > 0 { " style=\"page-break-before:always\"" } else { "" };
         html.push_str(&format!("<h2{brk}>{}</h2>", escape_html(name)));
         let rows = match sheet::read_rows(bytes, sheet::Pick::Index(i)) {
@@ -138,6 +155,7 @@ pub fn sheet_html(bytes: &[u8]) -> Result<(String, bool), String> {
         html.push_str("</table>");
         if shown < rows.len() {
             html.push_str(&format!("<p><i>({} more rows not shown)</i></p>", rows.len() - shown));
+            exhausted = true;
         }
     }
     if names.is_empty() {
@@ -222,6 +240,29 @@ mod tests {
         // whole chain up to the PDF
         let pdf = export(&import("xls", &xls).unwrap()).unwrap();
         assert!(pdf.starts_with(b"%PDF"));
+    }
+
+    /// PR-105: after the cell budget is used up no further sheet is read; the output says so.
+    #[test]
+    fn sheets_after_the_budget_are_not_read() {
+        let xls = wordcraft_formats::sheet::xls_fixture(&[
+            ("Eins", rows(&[&["a", "b"], &["c", "d"], &["e", "f"]])),
+            ("Zwei", rows(&[&["geheim-zwei"]])),
+            ("Drei", rows(&[&["geheim-drei"]])),
+        ])
+        .unwrap();
+        // 4 cells: two rows of sheet one, the third row is cut
+        let (html, _) = sheet_html_within(&xls, 4).unwrap();
+        assert!(html.contains("<td>c</td>") && !html.contains("<td>e</td>"), "{html}");
+        assert!(html.contains("(1 more rows not shown)"), "{html}");
+        assert!(html.contains("(2 more sheets not shown: the limit of 4 cells is reached)"), "{html}");
+        assert!(!html.contains("Zwei") && !html.contains("geheim-zwei") && !html.contains("Drei"), "{html}");
+        // budget used up exactly at the end of a sheet
+        let (html, _) = sheet_html_within(&xls, 6).unwrap();
+        assert!(html.contains("<td>e</td>") && html.contains("(2 more sheets not shown"), "{html}");
+        // enough budget: everything, no note
+        let (html, _) = sheet_html_within(&xls, 100).unwrap();
+        assert!(html.contains("geheim-zwei") && html.contains("geheim-drei") && !html.contains("not shown"), "{html}");
     }
 
     #[test]

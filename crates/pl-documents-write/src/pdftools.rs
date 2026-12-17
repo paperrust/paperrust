@@ -209,27 +209,74 @@ pub(crate) fn s(p: &FsPath) -> String {
 }
 
 fn hit_json(h: &Hit) -> Value {
-    json!({"page": h.page + 1, "term": h.term, "context": h.context, "rects": h.rects})
+    json!({"page": h.page + 1, "term": h.term, "context": h.context, "rects": h.rects, "from_ocr": h.from_ocr})
 }
 
-/// Search: first in the original; if nothing is found there and there is an archive PDF (OCR text layer
-/// of a scan), then there. Page geometry of original and archive is the same (OCRmyPDF).
-async fn search_both(
-    src: &FsPath,
-    archive: Option<&FsPath>,
-    terms: &[String],
-    max_hits: usize,
-) -> Result<(Vec<Hit>, bool, &'static str), RunError> {
-    let r = pl_pdftools::runner::run(Op::Search { input: s(src), terms: terms.to_vec(), max_hits }).await?;
-    let Reply::Hits { hits, truncated } = r else { return Err(RunError::Protocol("unexpected reply".into())) };
-    if !hits.is_empty() || archive.is_none() {
-        return Ok((hits, truncated, "original"));
-    }
-    let Some(a) = archive else { return Ok((hits, truncated, "original")) };
-    let r = pl_pdftools::runner::run(Op::Search { input: s(a), terms: terms.to_vec(), max_hits }).await?;
-    let Reply::Hits { hits, truncated } = r else { return Err(RunError::Protocol("unexpected reply".into())) };
-    Ok((hits, truncated, "archive"))
+/// `source` of the search answer: `archive` as soon as a hit comes only from the OCR text layer
+/// (the UI then says the hits come from text recognition), otherwise `original`.
+pub fn search_source(hits: &[Hit]) -> &'static str {
+    if hits.iter().any(|h| h.from_ocr) { "archive" } else { "original" }
 }
+
+/// Search per page in the original **and** in the archive PDF (OCR text layer of scanned pages),
+/// merged in the child process (archive hits mapped onto the original's pages, duplicates once).
+async fn search_both(src: &FsPath, archive: Option<&FsPath>, terms: &[String], max_hits: usize) -> Result<(Vec<Hit>, bool), RunError> {
+    let op = Op::Search { input: s(src), terms: terms.to_vec(), max_hits, ocr_input: archive.map(s) };
+    match pl_pdftools::runner::run(op).await? {
+        Reply::Hits { hits, truncated } => Ok((hits, truncated)),
+        _ => Err(RunError::Protocol("unexpected reply".into())),
+    }
+}
+
+/// Audit PR-388: the version the client looked at when it drew the marks (`source_version` of the
+/// search answer / the version shown in the viewer). `Ok(None)` = not sent.
+pub fn parse_source_version(v: Option<&Value>) -> Result<Option<i64>, Value> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) if n.as_i64().is_some_and(|i| i >= 1) => Ok(n.as_i64()),
+        Some(_) => Err(drf::msg("A valid integer is required.")),
+    }
+}
+
+/// Audit PR-388: do marks made on version `shown` still belong to the version that would be
+/// redacted now (`current`, the latest)? A newer version may have other pages and text positions.
+pub fn same_source_version(shown: Option<i64>, current: i64) -> bool {
+    shown.is_none_or(|s| s == current)
+}
+
+/// Share of `hit` (area) covered by `area`; both as `[x0, y0, x1, y1]` in either corner order.
+fn covered_share(hit: &pl_pdftools::job::Rect, area: &pl_pdftools::job::Rect) -> f64 {
+    let norm = |r: &pl_pdftools::job::Rect| (r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3]));
+    let (hx0, hy0, hx1, hy1) = norm(hit);
+    let (ax0, ay0, ax1, ay1) = norm(area);
+    let size = (hx1 - hx0) * (hy1 - hy0);
+    if size <= 0.0 {
+        return 0.0;
+    }
+    let w = (hx1.min(ax1) - hx0.max(ax0)).max(0.0);
+    let h = (hy1.min(ay1) - hy0.max(ay0)).max(0.0);
+    w * h / size
+}
+
+/// Audit PR-389: hits of the confirmed terms that are still found in the RESULT under a redacted
+/// area (at least half of one of the hit's rectangles lies inside an area of the same page).
+/// Hits elsewhere are the ones the user deliberately left unmarked and do not count.
+pub fn surviving_hits<'a>(areas: &[Area], hits_in_result: &'a [Hit]) -> Vec<&'a Hit> {
+    hits_in_result
+        .iter()
+        .filter(|h| h.rects.iter().any(|r| areas.iter().any(|a| a.page == h.page && covered_share(r, &a.rect) >= 0.5)))
+        .collect()
+}
+
+/// Audit PR-390: only a run that removed content under at least one mark makes a version
+/// "redacted". A pure metadata clean-up does not: the page content is unchanged.
+pub fn content_redacted(report: &pl_pdftools::job::RedactReport) -> bool {
+    report.marks > 0
+}
+
+/// Audit PR-276: answer (503) when the mark of a finished redaction could not be stored.
+pub const MSG_REDACTION_NOT_RECORDED: &str =
+    "The redaction could not be recorded, so no version was created. Nothing was changed; please try again.";
 
 /// `consume_file` with `root_document_id` (new version), returns the task id.
 pub(crate) async fn queue_version(state: &AppState, user_id: i64, root_id: i64, file: &FsPath, label: Option<String>) -> ApiResult<String> {
@@ -303,10 +350,10 @@ async fn redact_search(state: &AppState, ctx: &RequestContext, auth: &AuthUser, 
     }
     let t = target(state, auth, pk).await?;
     let (src, archive) = paths(state, &t.source)?;
-    let (hits, truncated, from) = search_both(&src, archive.as_deref(), &terms, 500).await.map_err(run_error)?;
+    let (hits, truncated) = search_both(&src, archive.as_deref(), &terms, 500).await.map_err(run_error)?;
     Ok(ok(
         ctx,
-        json!({"document": t.root.id, "version": t.source.id, "source": from, "truncated": truncated, "hits": hits.iter().map(hit_json).collect::<Vec<_>>()}),
+        json!({"document": t.root.id, "version": t.source.id, "source": search_source(&hits), "truncated": truncated, "hits": hits.iter().map(hit_json).collect::<Vec<_>>()}),
     ))
 }
 
@@ -329,7 +376,7 @@ pub async fn redact_handler(
 async fn redact(state: &AppState, ctx: &RequestContext, auth: &AuthUser, pk: &str, body: &axum::body::Bytes) -> ApiResult<Response> {
     let m = body_map(ctx, body)?;
     let mut errors = Errors::default();
-    let mut areas = parse_areas(m.get("areas")).unwrap_or_else(|e| {
+    let areas = parse_areas(m.get("areas")).unwrap_or_else(|e| {
         errors.add("areas", e);
         Vec::new()
     });
@@ -338,34 +385,43 @@ async fn redact(state: &AppState, ctx: &RequestContext, auth: &AuthUser, pk: &st
         Vec::new()
     });
     let remove_metadata = bool_of(&m, "remove_metadata", &mut errors);
-    let label = label_of(&m, &mut errors).or_else(|| Some("Redacted".to_string()));
+    // PR-389: terms whose hits the user confirmed in the dialog and sent as `areas`
+    let verify_terms = parse_terms(m.get("verify_terms")).unwrap_or_else(|e| {
+        errors.add("verify_terms", e);
+        Vec::new()
+    });
+    // PR-388: the version the marks were drawn on
+    let shown_version = parse_source_version(m.get("source_version")).unwrap_or_else(|e| {
+        errors.add("source_version", e);
+        None
+    });
+    let given_label = label_of(&m, &mut errors);
     if !errors.is_empty() {
         return Err(ApiError::Validation(Value::Object(errors.0)));
     }
     if areas.is_empty() && terms.is_empty() && !remove_metadata {
         return Err(ApiError::Validation(drf::non_field("Nothing to redact: give areas, search terms or remove_metadata.")));
     }
+    // PR-390: a version without content marks is not called "Redacted"
+    let label =
+        given_label.or_else(|| Some(if areas.is_empty() && terms.is_empty() { "Metadata removed" } else { "Redacted" }.to_string()));
     let t = target(state, auth, pk).await?;
-    let (src, archive) = paths(state, &t.source)?;
-    let mut tool_terms = terms.clone();
-    if !terms.is_empty() {
-        // Terms only in the archive (scan with OCR text): hits there as areas on the original
-        let (hits, truncated, from) = search_both(&src, archive.as_deref(), &terms, 10_000).await.map_err(run_error)?;
-        if truncated {
-            return Err(detail(StatusCode::BAD_REQUEST, "Too many matches for the search terms; nothing was changed."));
-        }
-        if from == "archive" {
-            for h in &hits {
-                areas.extend(h.rects.iter().map(|r| Area { page: h.page, rect: *r }));
-            }
-            tool_terms.clear();
-            if areas.is_empty() && !remove_metadata {
-                return Err(detail(StatusCode::BAD_REQUEST, "The search terms were not found; nothing was changed."));
-            }
-        }
+    // Audit PR-388: marks and search hits belong to the version the client saw. If a newer
+    // version exists by now, they may point at other content there – refuse instead of redacting
+    // the wrong places and calling the result redacted.
+    if !same_source_version(shown_version, t.source.id) {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "The document has a newer version than the one the marks were made on. Reload the document and check the marks again.",
+        ));
     }
+    let verify_areas = if verify_terms.is_empty() { Vec::new() } else { areas.clone() };
+    let (src, archive) = paths(state, &t.source)?;
     let out = scratch_file(state, &output_name(t.source.original_filename.as_deref(), t.root.id, "redacted"))?;
-    let op = Op::Redact { input: s(&src), output: s(&out), areas, terms: tool_terms, remove_metadata };
+    // The child searches the terms per page in the original and in the archive PDF (OCR text of
+    // scanned pages), redacts every hit and verifies both text layers (fail-closed).
+    let ocr_input = if terms.is_empty() { None } else { archive.as_deref().map(s) };
+    let op = Op::Redact { input: s(&src), output: s(&out), areas, terms, remove_metadata, ocr_input };
     let report = match pl_pdftools::runner::run(op).await {
         Ok(Reply::Redacted(r)) => r,
         Ok(_) => {
@@ -377,17 +433,57 @@ async fn redact(state: &AppState, ctx: &RequestContext, auth: &AuthUser, pk: &st
             return Err(run_error(e));
         }
     };
-    // Watch list (§4.1): checksum of the redacted file before it is ingested as a new version.
-    // Errors here do not abort – without an entry the version counts as not redacted when sharing.
-    let sum_path = out.clone();
-    match tokio::task::spawn_blocking(move || pl_consumer::compute_checksum(&sum_path)).await.map_err(std::io::Error::other).and_then(|r| r)
-    {
-        Ok(sum) => {
-            if let Err(e) = crate::redaction_marks::record(state.db(), t.root.id, t.source.id, &sum, auth.user().id).await {
-                tracing::warn!(target: LOG, "recording redaction mark for document {} failed: {e}", t.root.id);
+    // Audit PR-389: the dialog sends confirmed search hits as plain areas, so the child's own
+    // term verification (only for `terms`) does not run for them. Search the RESULT for the
+    // confirmed terms: none of them may be found under a redacted area any more (fail-closed; hits
+    // the user left unmarked lie outside the areas and are not touched).
+    if !verify_terms.is_empty() {
+        let check = Op::Search { input: s(&out), terms: verify_terms, max_hits: 2000, ocr_input: None };
+        let left = match pl_pdftools::runner::run(check).await {
+            Ok(Reply::Hits { hits, .. }) => surviving_hits(&verify_areas, &hits).len(),
+            Ok(_) => {
+                cleanup(&out);
+                return Err(run_error(RunError::Protocol("unexpected reply".into())));
             }
+            Err(e) => {
+                cleanup(&out);
+                return Err(run_error(e));
+            }
+        };
+        if left > 0 {
+            cleanup(&out);
+            tracing::warn!(target: LOG, "Redaction of document {} refused: {left} confirmed hit(s) still readable in the result", t.root.id);
+            return Err(detail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The redaction could not be verified: confirmed text is still readable under the marks. No version was created.",
+            ));
         }
-        Err(e) => tracing::warn!(target: LOG, "checksum of redacted file for document {} failed: {e}", t.root.id),
+    }
+    // Watch list (§4.1): checksum of the redacted file before it is ingested as a new version.
+    // Audit PR-276: without the entry the new version would count as an ordinary one and the
+    // sharing dialog would preselect the readable original without a hint. A redaction whose mark
+    // cannot be stored is therefore not reported as done: nothing is queued, the result is removed.
+    // Audit PR-390: only if content was really removed (`report.marks`); a pure metadata clean-up
+    // leaves all text and images in place and must not be offered as the redacted version.
+    let redacted = content_redacted(&report);
+    if redacted {
+        let sum_path = out.clone();
+        let sum = tokio::task::spawn_blocking(move || pl_consumer::compute_checksum(&sum_path))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|r| r)
+            .map_err(|e| format!("checksum of the redacted file: {e}"));
+        let recorded = match sum {
+            Ok(sum) => crate::redaction_marks::record(state.db(), t.root.id, t.source.id, &sum, auth.user().id)
+                .await
+                .map_err(|e| format!("recording the redaction mark: {e}")),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = recorded {
+            cleanup(&out);
+            tracing::error!(target: LOG, "Redaction of document {} not completed, no version was created: {e}", t.root.id);
+            return Err(detail(StatusCode::SERVICE_UNAVAILABLE, MSG_REDACTION_NOT_RECORDED));
+        }
     }
     let task_id = match queue_version(state, auth.user().id, t.root.id, &out, label).await {
         Ok(id) => id,
@@ -397,7 +493,10 @@ async fn redact(state: &AppState, ctx: &RequestContext, auth: &AuthUser, pk: &st
         }
     };
     tracing::info!(target: LOG, "Redacted document {} (version {}): {} marks, {} glyphs; new version queued", t.root.id, t.source.id, report.marks, report.glyphs);
-    Ok(ok(ctx, json!({"task_id": task_id, "document": t.root.id, "source_version": t.source.id, "report": report})))
+    Ok(ok(
+        ctx,
+        json!({"task_id": task_id, "document": t.root.id, "source_version": t.source.id, "content_redacted": redacted, "report": report}),
+    ))
 }
 
 // ------------------------------------------------------------------ shrink/
@@ -495,6 +594,60 @@ mod tests {
         assert!(detail.contains("not installed") && detail.contains("paperrust-pdftool"), "{detail}");
         let ApiError::Core(e) = run_error(RunError::Timeout(5)) else { panic!("expected core error") };
         assert_eq!(e.status(), StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    /// Review finding 2026-11-27: hits of the original and of the OCR archive are reported together;
+    /// `source` says `archive` as soon as one comes from text recognition, each hit says it itself.
+    #[test]
+    fn search_answer_marks_ocr_hits() {
+        let h = |page, from_ocr| Hit { page, term: "x".into(), context: String::new(), rects: vec![], from_ocr };
+        assert_eq!(search_source(&[h(0, false)]), "original");
+        assert_eq!(search_source(&[]), "original");
+        let both = [h(0, false), h(1, true)];
+        assert_eq!(search_source(&both), "archive");
+        assert_eq!(hit_json(&both[1])["from_ocr"], json!(true));
+        assert_eq!(hit_json(&both[1])["page"], json!(2));
+    }
+
+    /// Audit PR-388: a confirmation made on an older version is refused; without the field
+    /// (older clients) the behaviour is unchanged.
+    #[test]
+    fn stale_source_version_is_refused() {
+        assert_eq!(parse_source_version(None), Ok(None));
+        assert_eq!(parse_source_version(Some(&Value::Null)), Ok(None));
+        assert_eq!(parse_source_version(Some(&json!(12))), Ok(Some(12)));
+        assert!(parse_source_version(Some(&json!("12"))).is_err());
+        assert!(parse_source_version(Some(&json!(0))).is_err());
+        assert!(same_source_version(None, 12));
+        assert!(same_source_version(Some(12), 12));
+        assert!(!same_source_version(Some(11), 12), "a newer version exists");
+    }
+
+    /// Audit PR-389: a confirmed hit that is still found under its mark fails the run; a hit the
+    /// user deliberately left unmarked (elsewhere, or on another page) does not.
+    #[test]
+    fn confirmed_hits_are_checked_in_the_result() {
+        let hit = |page, rect: [f64; 4]| Hit { page, term: "secret".into(), context: String::new(), rects: vec![rect], from_ocr: false };
+        let areas = [Area { page: 0, rect: [100.0, 700.0, 160.0, 712.0] }];
+        // still there, under the mark (the dialog sends the hit rectangle itself as the area)
+        let still = [hit(0, [100.0, 700.0, 160.0, 712.0])];
+        assert_eq!(surviving_hits(&areas, &still).len(), 1);
+        // same place, corners in the other order
+        assert_eq!(surviving_hits(&areas, &[hit(0, [160.0, 712.0, 100.0, 700.0])]).len(), 1);
+        // deselected hit further down the page, the same spot on another page, a neighbour that
+        // only touches the mark
+        let other = [hit(0, [100.0, 300.0, 160.0, 312.0]), hit(1, [100.0, 700.0, 160.0, 712.0]), hit(0, [158.0, 700.0, 220.0, 712.0])];
+        assert!(surviving_hits(&areas, &other).is_empty());
+        assert!(surviving_hits(&[], &still).is_empty());
+    }
+
+    /// Audit PR-390: metadata-only runs are not "redacted".
+    #[test]
+    fn metadata_only_is_not_content_redaction() {
+        let meta_only = pl_pdftools::job::RedactReport { metadata_removed: 3, ..Default::default() };
+        assert!(!content_redacted(&meta_only));
+        assert!(!content_redacted(&pl_pdftools::job::RedactReport::default()));
+        assert!(content_redacted(&pl_pdftools::job::RedactReport { marks: 1, glyphs: 6, ..Default::default() }));
     }
 
     #[test]

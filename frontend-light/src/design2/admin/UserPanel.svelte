@@ -1,6 +1,7 @@
 <!-- Edit/create user (docs/DESIGN2-ENTWIRREN.md §2): person / login / access. Saved via v1
      (/api/users/, like UserEditDialog), role hint via POST /rs/api/v2/roles/{id}/assign. -->
 <script lang="ts">
+  import { withPrefix } from '../../lib/script-prefix'
   import { t } from '../../lib/i18n'
   import { api } from '../../api/client'
   import { createOf, deleteOf, patchOf } from '../../api/admin'
@@ -181,7 +182,7 @@
       }
       if (isSelf && form.password) {
         onsaved(saved, t('admin.users.password_changed_logged_out'))
-        setTimeout(() => (location.href = `${location.origin}/accounts/logout/?next=/accounts/login/?next=/`), 2500)
+        setTimeout(() => (location.href = `${location.origin}${withPrefix('/accounts/logout/')}?next=${withPrefix('/accounts/login/')}?next=${withPrefix('/')}`), 2500)
         return
       }
       onsaved(saved, t('m.admin.saved_user', { PH: saved.username ?? form.username }))
@@ -311,6 +312,7 @@
     {#if confirmDelete}
       <div class="ad-confirm danger" role="group" aria-labelledby="ad-u-del-q">
         <p id="ad-u-del-q">{t('m.admin.delete_user_q', { PH: user.username })}</p>
+        <p class="ad-hint" data-testid="delete-user-handover">{t('admin.users.delete_user_handover')}</p>
         <div class="ad-line">
           <button type="button" class="d2-btn" onclick={() => (confirmDelete = false)} disabled={busy}>{t('common.cancel')}</button>
           <button type="button" class="d2-btn ad-danger-solid" onclick={doDelete} disabled={busy}>{t('common.delete')}</button>

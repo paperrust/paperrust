@@ -49,9 +49,31 @@ pub async fn enqueue_consume(
     doc: &ConsumableDocument,
     overrides: &DocumentMetadataOverrides,
 ) -> Result<uuid::Uuid, String> {
+    enqueue_consume_with_id(queue, doc, overrides, None).await
+}
+
+/// Like [`enqueue_consume`] with a fixed task id: enqueueing the same id again changes nothing
+/// (PR-018: parts of a barcode split of a task that is delivered again).
+pub async fn enqueue_consume_with_id(
+    queue: &dyn pl_queue::TaskQueue,
+    doc: &ConsumableDocument,
+    overrides: &DocumentMetadataOverrides,
+    task_id: Option<uuid::Uuid>,
+) -> Result<uuid::Uuid, String> {
     let kwargs = consume_kwargs(doc, overrides)?;
-    let opts = pl_queue::EnqueueOptions { trigger_source: Some(trigger_source_for(doc.source()).to_string()), ..Default::default() };
+    let opts =
+        pl_queue::EnqueueOptions { trigger_source: Some(trigger_source_for(doc.source()).to_string()), task_id, ..Default::default() };
     queue.enqueue(TASK_NAME, kwargs, opts).await.map_err(|e| e.to_string())
+}
+
+/// Task id for follow-up task number `index` of kind `purpose` of the task `parent`: always the
+/// same for the same input, so a redelivered parent task enqueues nothing twice.
+pub fn derived_task_id(parent: &str, purpose: &str, index: usize) -> uuid::Uuid {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(format!("paperrust:{purpose}:{parent}:{index}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
 /// Reads the kwargs of a `consume_file` task.
@@ -75,6 +97,11 @@ pub fn handler(consumer: Arc<Consumer>) -> impl pl_queue::TaskHandler + 'static 
                 doc.mime_type = pl_parsers::mime::detect_file(&doc.original_file).unwrap_or_default();
             }
             let doc_file = doc.original_file.clone();
+            // Audit 2026-12 D: one free-space check per task, before anything is written.
+            let dirs = vec![consumer.settings.scratch_dir.clone(), consumer.settings.media_root.clone()];
+            if let Err(low) = crate::diskspace::check_async(dirs, crate::diskspace::min_free_bytes()).await {
+                return Err(low_space_error(&low, ctx.retries));
+            }
             match consumer.consume_file(doc, overrides, Some(ctx.task_id.clone())).await {
                 Ok(outcome) => Ok(outcome.to_value()),
                 // tests/chaos C1: database gone – file is still there, retry in 15 s. If enqueueing
@@ -104,6 +131,26 @@ pub fn handler(consumer: Arc<Consumer>) -> impl pl_queue::TaskHandler + 'static 
     }
 }
 
+/// Task error for too little free disk space: retried like a transient failure (the file stays
+/// where it is), final after [`TRANSIENT_MAX_RETRIES`] (file still kept). Path only in the log.
+fn low_space_error(low: &crate::diskspace::LowSpace, retries: i32) -> pl_queue::TaskError {
+    tracing::error!(
+        target: "paperless.consumer",
+        "Not consuming yet: {} has {} bytes free, PAPERRUST_MIN_FREE_BYTES requires {}",
+        low.path.display(),
+        low.available,
+        low.required
+    );
+    let msg = low.public_message();
+    if retries >= TRANSIENT_MAX_RETRIES as i32 {
+        return pl_queue::TaskError::fail(LOW_SPACE_ERROR, format!("{msg} Retries exhausted; the file was kept on the server."));
+    }
+    pl_queue::TaskError::retry(LOW_SPACE_ERROR, msg, Some(transient_countdown(retries)))
+}
+
+/// `exception_type` of a task stopped by the free-space check.
+pub const LOW_SPACE_ERROR: &str = "InsufficientStorage";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +172,28 @@ mod tests {
         assert_eq!(d2, doc);
         assert_eq!(o2.unwrap().tag_ids, Some(vec![1]));
         assert_eq!(trigger_source_for(DocumentSource::MailFetch), "email_consume");
+    }
+
+    /// PR-018 / PR-017: follow-up ids are stable per (parent, purpose, index) and distinct otherwise.
+    #[test]
+    fn derived_task_ids_are_stable_and_distinct() {
+        let a = derived_task_id("7d0c9c1e-0000-4000-8000-000000000001", "barcode-split", 0);
+        assert_eq!(a, derived_task_id("7d0c9c1e-0000-4000-8000-000000000001", "barcode-split", 0));
+        assert_ne!(a, derived_task_id("7d0c9c1e-0000-4000-8000-000000000001", "barcode-split", 1));
+        assert_ne!(a, derived_task_id("7d0c9c1e-0000-4000-8000-000000000001", "post", 0));
+        assert_ne!(a, derived_task_id("7d0c9c1e-0000-4000-8000-000000000002", "barcode-split", 0));
+        assert_eq!(a.get_version_num(), 4);
+    }
+
+    /// Audit 2026-12 D: too little free space is retried, then final; the text has no path.
+    #[test]
+    fn low_space_is_retryable_then_final() {
+        let low = crate::diskspace::LowSpace { path: "/srv/secret".into(), available: 5, required: 10 };
+        let first = format!("{:?}", low_space_error(&low, 0));
+        assert!(first.contains(LOW_SPACE_ERROR) && !first.contains("/srv/secret"), "{first}");
+        let last = format!("{:?}", low_space_error(&low, TRANSIENT_MAX_RETRIES as i32));
+        assert!(last.contains("Retries exhausted"), "{last}");
+        assert_ne!(first, last);
     }
 
     #[test]

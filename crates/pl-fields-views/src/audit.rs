@@ -110,23 +110,25 @@ fn dump_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// `AuditlogMiddleware._get_remote_addr`
+/// Client address for the audit log. Audit PR-305 (contract "Known differences"): the TCP peer,
+/// unless it is a trusted proxy - only then `X-Forwarded-For` is read, from the right
+/// (`pl_core::client::audit_remote_addr_trusted`). Upstream (`AuditlogMiddleware._get_remote_addr`)
+/// takes the header from anyone.
 pub fn remote_addr(ctx: &Ctx) -> Option<String> {
-    let xff = ctx.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty());
-    let Some(xff) = xff else {
-        return ctx.remote_ip.clone();
-    };
-    let mut addr = xff.split(',').next().unwrap_or("").to_string();
-    if addr.contains('.') && addr.contains(':') {
-        addr = addr.split(':').next().unwrap_or("").to_string();
-    } else if addr.contains('[') {
-        addr = addr.get(1..).unwrap_or("").split(']').next().unwrap_or("").to_string();
-    }
-    Some(addr)
+    remote_addr_from(&ctx.headers, ctx.remote_ip.as_deref(), &ctx.trusted_proxies)
 }
 
+fn peer_ip(remote_ip: Option<&str>) -> Option<std::net::IpAddr> {
+    remote_ip.and_then(|s| s.parse().ok())
+}
+
+fn remote_addr_from(headers: &axum::http::HeaderMap, remote_ip: Option<&str>, trusted_proxies: &[String]) -> Option<String> {
+    pl_core::client::audit_remote_addr_trusted(headers, peer_ip(remote_ip), trusted_proxies).map(|a| a.to_string())
+}
+
+/// `X-Forwarded-Port`, only from a trusted proxy and only `0..=65535` (audit PR-305).
 fn remote_port(ctx: &Ctx) -> Option<i32> {
-    ctx.headers.get("x-forwarded-port").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<i32>().ok())
+    pl_core::client::audit_remote_port_trusted(&ctx.headers, peer_ip(ctx.remote_ip.as_deref()), &ctx.trusted_proxies)
 }
 
 /// A change list `{field: [old, new]}` (insertion order; jsonb normalises anyway).
@@ -149,7 +151,9 @@ pub async fn log(
     for (k, a, b) in changes {
         m.insert(k.clone(), Value::Array(vec![Value::String(a.clone()), Value::String(b.clone())]));
     }
-    let (actor_id, actor_email) = if ctx.user.via_session { (Some(ctx.user.id), Some(ctx.user.email.clone())) } else { (None, None) };
+    // Audit PR-374 (contract "Known differences"): the authenticated user is the actor whatever
+    // the authentication method (upstream: only with a session).
+    let (actor_id, actor_email) = pl_core::client::audit_actor_attributed(ctx.user.id, &ctx.user.email);
     let cid = ctx.headers.get("x-correlation-id").and_then(|v| v.to_str().ok()).map(str::to_string);
     sqlx::query(
         "INSERT INTO auditlog_logentry \
@@ -270,6 +274,18 @@ pub fn cfi_delete_changes(old: &CfiState) -> Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit PR-305: forwarding headers are only believed from a trusted proxy.
+    #[test]
+    fn remote_addr_needs_a_trusted_proxy() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        assert_eq!(remote_addr_from(&h, Some("192.0.2.10"), &[]).as_deref(), Some("192.0.2.10"));
+        assert_eq!(remote_addr_from(&h, Some("192.0.2.10"), &["198.51.100.1".to_string()]).as_deref(), Some("192.0.2.10"));
+        assert_eq!(remote_addr_from(&h, Some("192.0.2.10"), &["192.0.2.10".to_string()]).as_deref(), Some("203.0.113.7"));
+        assert_eq!(remote_addr_from(&h, None, &[]), None);
+        assert_eq!(remote_addr_from(&axum::http::HeaderMap::new(), Some("192.0.2.10"), &[]).as_deref(), Some("192.0.2.10"));
+    }
     use serde_json::json;
 
     #[test]

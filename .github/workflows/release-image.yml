@@ -9,7 +9,14 @@
 #
 # Procedure ("push by digest"): one native runner per architecture builds and uploads only the layers
 # (without a tag); then one job combines both digests into a manifest with the tags x.y.z, x.y,
-# latest (or edge for a manual run).
+# latest (or edge for a manual run without a version).
+#
+# A release version is only published from the commit of its git tag: the job "plan" stops the run
+# when the tag v<version> is missing or points at another commit than the one being built. To build
+# the image of an existing release later, start the workflow by hand ON THE TAG (Run workflow ->
+# "Use workflow from" -> Tags -> v<version>); the version input is then optional. The moving tags
+# "latest" and x.y are only set when the version is the newest stable one (of all / of its x.y line),
+# so re-building an older release cannot move them back.
 
 name: Release-Image
 
@@ -19,21 +26,73 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Publish as this release version (e.g. 0.1.0) instead of edge; builds the selected branch"
+        description: "Publish as this release version (e.g. 0.1.0) instead of edge; the run must be started on the tag v<version>"
         required: false
         default: ""
 
 permissions:
   contents: read
 
+# One group for all refs: every run may write the same registry tags (latest, x.y, edge), so the runs
+# are put in order instead of running side by side. (GitHub keeps one waiting run per group; a third
+# run started meanwhile replaces the waiting one, which then has to be started again.)
 concurrency:
-  group: release-image-${{ github.ref }}
+  group: release-image
   cancel-in-progress: false
 
 jobs:
+  plan:
+    if: vars.PAPERRUST_IMAGE != ''
+    name: Version, tag commit and moving tags
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+      latest: ${{ steps.v.outputs.latest }}
+      minor: ${{ steps.v.outputs.minor }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version, tag commit and moving tags
+        id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF_TYPE" == tag ]] || v="0.0.0-edge"
+          [[ -z "$INPUT_VERSION" ]] || v="$INPUT_VERSION"
+          release=false
+          latest=false
+          minor=false
+          if [[ "$GITHUB_REF_TYPE" == tag || -n "$INPUT_VERSION" ]]; then
+            release=true
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad version: $v"; exit 1; }
+            # All tags of the repository. An annotated tag is listed twice: the tag object and, as
+            # "<ref>^{}", the commit it points to.
+            refs=$(git ls-remote --tags origin)
+            commit=$(awk -v t="refs/tags/v$v" '$2 == t"^{}" {p=$1} $2 == t {d=$1} END {print (p != "" ? p : d)}' <<<"$refs")
+            [ -n "$commit" ] || { echo "tag v$v does not exist: create the release first (release.yml)"; exit 1; }
+            [ "$commit" = "$GITHUB_SHA" ] || { echo "tag v$v is commit $commit, but this run builds $GITHUB_SHA: start the workflow on the tag v$v"; exit 1; }
+            if [[ "$v" != *-* ]]; then
+              # Stable versions x.y.z that have a tag, oldest first (v itself is among them).
+              stable=$(awk '{print $2}' <<<"$refs" | sed -n -E 's#^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -uV)
+              line="${v%.*}"
+              if [ "$(tail -n 1 <<<"$stable")" = "$v" ]; then latest=true; fi
+              if [ "$(awk -F. -v l="$line" '$1"."$2 == l' <<<"$stable" | tail -n 1)" = "$v" ]; then minor=true; fi
+            fi
+          fi
+          echo "version=$v release=$release latest=$latest minor=$minor"
+          {
+            echo "version=$v"
+            echo "release=$release"
+            echo "latest=$latest"
+            echo "minor=$minor"
+          } >>"$GITHUB_OUTPUT"
+
   build:
     if: vars.PAPERRUST_IMAGE != ''
     name: Build linux/${{ matrix.arch }}
+    needs: plan
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     permissions:
@@ -58,15 +117,6 @@ jobs:
           registry: ${{ startsWith(vars.PAPERRUST_IMAGE, 'ghcr.io/') && 'ghcr.io' || 'docker.io' }}
           username: ${{ startsWith(vars.PAPERRUST_IMAGE, 'ghcr.io/') && github.actor || secrets.REGISTRY_USERNAME }}
           password: ${{ startsWith(vars.PAPERRUST_IMAGE, 'ghcr.io/') && secrets.GITHUB_TOKEN || secrets.REGISTRY_TOKEN }}
-      - name: Version
-        id: v
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          v="${GITHUB_REF_NAME#v}"
-          [[ "$GITHUB_REF_TYPE" == tag ]] || v="0.0.0-edge"
-          [[ -z "$INPUT_VERSION" ]] || v="$INPUT_VERSION"
-          echo "version=$v" >>"$GITHUB_OUTPUT"
       - name: Build + push (digest only)
         id: build
         uses: docker/build-push-action@v7
@@ -76,7 +126,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           build-args: |
             VCS_REF=${{ github.sha }}
-            PAPERRUST_VERSION=${{ steps.v.outputs.version }}
+            PAPERRUST_VERSION=${{ needs.plan.outputs.version }}
           outputs: type=image,name=${{ vars.PAPERRUST_IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
@@ -96,11 +146,14 @@ jobs:
   manifest:
     if: vars.PAPERRUST_IMAGE != ''
     name: Multi-arch manifest + tags
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
+      archs: ${{ steps.verify.outputs.archs }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -118,11 +171,15 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ vars.PAPERRUST_IMAGE }}
+          # latest only from the explicit rule below (the default "auto" would add it for every
+          # stable semver tag, also for an older release that is built again)
+          flavor: |
+            latest=false
           tags: |
-            type=semver,pattern={{version}},value=${{ inputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }}
-            type=raw,value=latest,enable=${{ (github.ref_type == 'tag' && !contains(github.ref_name, '-')) || (inputs.version != '' && !contains(inputs.version, '-')) }}
-            type=raw,value=edge,enable=${{ github.ref_type != 'tag' && inputs.version == '' }}
+            type=semver,pattern={{version}},value=${{ needs.plan.outputs.version }},enable=${{ needs.plan.outputs.release == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.plan.outputs.version }},enable=${{ needs.plan.outputs.minor == 'true' }}
+            type=raw,value=latest,enable=${{ needs.plan.outputs.latest == 'true' }}
+            type=raw,value=edge,enable=${{ needs.plan.outputs.release != 'true' }}
       - name: Create manifest
         working-directory: ${{ runner.temp }}/digests
         run: |
@@ -130,7 +187,26 @@ jobs:
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<<"$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf '${{ vars.PAPERRUST_IMAGE }}@sha256:%s ' *)
       - name: Verify
-        run: docker buildx imagetools inspect "${{ vars.PAPERRUST_IMAGE }}:${{ steps.meta.outputs.version }}"
+        id: verify
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ vars.PAPERRUST_IMAGE }}
+          TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE:$TAG"
+          # Digest of the manifest list just published; it must consist of exactly the images of this
+          # run. Everything after this step (mirror, release notes) refers to this digest, not to a tag.
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no manifest digest for $IMAGE:$TAG: '$digest'"; exit 1; }
+          raw=$(docker buildx imagetools inspect --raw "$IMAGE@$digest")
+          for d in *; do
+            jq -e --arg d "sha256:$d" 'any(.manifests[]; .digest == $d)' <<<"$raw" >/dev/null \
+              || { echo "$IMAGE:$TAG ($digest) does not contain sha256:$d of this run"; exit 1; }
+          done
+          archs=$(jq -r '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | unique | join(", ")' <<<"$raw")
+          echo "digest=$digest archs=$archs"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "archs=$archs" >>"$GITHUB_OUTPUT"
       # Optional mirror to Docker Hub (same multi-arch manifest, copied registry to registry). Active only
       # when the repository variable DOCKERHUB_IMAGE (e.g. "docker.io/paperrust/paperrust") and the secrets
       # DOCKERHUB_USERNAME / DOCKERHUB_TOKEN (access token, read/write) are set.
@@ -146,9 +222,41 @@ jobs:
         env:
           SRC: ${{ vars.PAPERRUST_IMAGE }}
           DST: ${{ vars.DOCKERHUB_IMAGE }}
+          DIGEST: ${{ steps.verify.outputs.digest }}
+          TAG: ${{ steps.meta.outputs.version }}
         run: |
+          # Source is the verified digest, never the (moving) tag name.
           for t in $(jq -r '.tags[]' <<<"$DOCKER_METADATA_OUTPUT_JSON"); do
             tag="${t##*:}"
-            docker buildx imagetools create -t "$DST:$tag" "$SRC:$tag"
+            docker buildx imagetools create -t "$DST:$tag" "$SRC@$DIGEST"
           done
-          docker buildx imagetools inspect "$DST:${{ steps.meta.outputs.version }}"
+          docker buildx imagetools inspect "$DST:$TAG"
+          got=$(docker buildx imagetools inspect "$DST:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          if [ "$got" != "$DIGEST" ]; then echo "::warning::mirror $DST:$TAG has digest $got, source is $DIGEST"; fi
+
+  # The release notes name the image only after it was verified here (release.yml runs before the
+  # image exists and lists no image it cannot find). Own job: only this one may write the release.
+  release-notes:
+    if: vars.PAPERRUST_IMAGE != '' && needs.plan.outputs.release == 'true'
+    name: Add the image to the release notes
+    needs: [plan, manifest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ${{ vars.PAPERRUST_IMAGE }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      ARCHS: ${{ needs.manifest.outputs.archs }}
+    steps:
+      - name: Append the Docker line (once)
+        run: |
+          if ! gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body >notes.md; then
+            echo "no release v$VERSION: nothing to update"
+            exit 0
+          fi
+          if grep -qF "$IMAGE:$VERSION" notes.md; then echo "release notes name $IMAGE:$VERSION already"; exit 0; fi
+          [ -n "$ARCHS" ] || { echo "no architectures from the manifest check"; exit 1; }
+          echo "- Docker: \`$IMAGE:$VERSION\` ($ARCHS)" >>notes.md
+          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file notes.md

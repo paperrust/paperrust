@@ -11,11 +11,12 @@ neben PostgreSQL – ohne Python, Redis, Celery, Tika und Gotenberg. Der Umstieg
 ein Befehl (oder ein Klick in der Desktop-App), und es gibt einen Weg zurück.
 
 Website: <https://paperrust.org> · Dokumentation: [Deutsch](docs/user/README.md) ·
-[English](docs/user/en/README.md) · Release-Notizen 0.1.1: [Deutsch](docs/RELEASE-NOTES-0.1.1.md) ·
-[English](docs/RELEASE-NOTES-0.1.1.en.md) (0.1.0: [Deutsch](docs/RELEASE-NOTES-0.1.0.md))
+[English](docs/user/en/README.md) · Release-Notizen 0.1.3: [Deutsch](docs/RELEASE-NOTES-0.1.3.md) ·
+[English](docs/RELEASE-NOTES-0.1.3.en.md) (früher: [0.1.2](docs/RELEASE-NOTES-0.1.2.md),
+[0.1.1](docs/RELEASE-NOTES-0.1.1.md), [0.1.0](docs/RELEASE-NOTES-0.1.0.md))
 
 > [!IMPORTANT]
-> **Stand: 0.1.1, eine frühe Version.** PaperRust ist junge Software. Lesen Sie die
+> **Stand: 0.1.3, eine frühe Version.** PaperRust ist junge Software. Lesen Sie die
 > [bekannten Grenzen](docs/RELEASE-NOTES-0.1.0.md#grenzen) und probieren Sie es zuerst mit einer
 > **Kopie** Ihrer Daten aus. Der Windows-Installer ist noch nicht signiert.
 
@@ -38,7 +39,7 @@ gleiche Dokumente, gleiche Datenbank – Einzelheiten und Grenzen weiter unten:
   Befehlen erledigt – mit Weg zurück.
 
 ```sh
-docker pull ghcr.io/paperrust/paperrust:0.1.1     # linux/amd64 + linux/arm64
+docker pull ghcr.io/paperrust/paperrust:0.1.3     # linux/amd64 + linux/arm64
 ```
 
 ## Warum PaperRust?
@@ -123,14 +124,14 @@ cd paperrust
 
 ### Docker compose
 
-Das veröffentlichte Image `ghcr.io/paperrust/paperrust` (Tags `0.1.1`, `0.1`, `latest`; amd64 und
+Das veröffentlichte Image `ghcr.io/paperrust/paperrust` (Tags `0.1.3`, `0.1`, `latest`; amd64 und
 arm64) startet mit PostgreSQL so:
 
 ```sh
 cd docker
 mkdir -p consume export
 # zuerst PAPERRUST_SECRET_KEY (und optional PAPERRUST_ADMIN_USER/PASSWORD) in docker-compose.env setzen
-export PAPERRUST_IMAGE=ghcr.io/paperrust/paperrust:0.1.1
+export PAPERRUST_IMAGE=ghcr.io/paperrust/paperrust:0.1.3
 docker compose -f docker-compose.postgres.yml pull
 docker compose -f docker-compose.postgres.yml up -d      # PaperRust + PostgreSQL 17
 ```
@@ -182,7 +183,7 @@ geht es über die Sicherung oder einen Export im Format von paperless-ngx 3.4.2.
 # 1. sichern (paperless-ngx gestoppt: docker compose down, dann nur die Datenbank starten)
 docker compose up -d db
 docker compose exec db pg_dump -U paperless -Fc paperless > paperless-vorher.pgdump
-# 2. in docker-compose.yml das paperless-ngx-Image durch ghcr.io/paperrust/paperrust:0.1.1 ersetzen
+# 2. in docker-compose.yml das paperless-ngx-Image durch ghcr.io/paperrust/paperrust:0.1.3 ersetzen
 #    (Vorlage: docker/docker-compose.migrate-from-paperless.yml) – Volumes und PAPERLESS_SECRET_KEY bleiben
 # 3. Probelauf: prüft alles, ändert nichts
 docker compose run --rm webserver paperrust migrate --dry-run \

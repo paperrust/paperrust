@@ -511,7 +511,7 @@ impl Loader<'_> {
             )]
         };
         for sql in &statements {
-            let mut q = sqlx::query(sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for (params, _, _) in &p.rows {
                 for prm in params {
                     q = match prm {
@@ -531,25 +531,25 @@ impl Loader<'_> {
             let Ok(pk) = pk.parse::<i64>() else { continue };
             for (mi, ids) in m2m {
                 let m = &model.m2m[*mi];
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(&*format!(
                     "DELETE FROM \"{t}\" WHERE \"{s}\" = $1 AND NOT (\"{d}\" = ANY($2::int8[]))",
                     t = m.through_table,
                     s = m.src_column,
                     d = m.dst_column
-                ))
+                )))
                 .bind(pk)
                 .bind(ids)
                 .execute(&mut *conn)
                 .await
                 .map_err(import_failed)?;
                 if !ids.is_empty() {
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(&*format!(
                         "INSERT INTO \"{t}\" (\"{s}\", \"{d}\") SELECT $1, x FROM unnest($2::int8[]) WITH ORDINALITY AS u(x, o)
                          WHERE NOT EXISTS (SELECT 1 FROM \"{t}\" WHERE \"{s}\" = $1 AND \"{d}\" = u.x) ORDER BY o",
                         t = m.through_table,
                         s = m.src_column,
                         d = m.dst_column
-                    ))
+                    )))
                     .bind(pk)
                     .bind(crate::pyset::missing_targets_order(ids))
                     .execute(&mut *conn)
@@ -588,10 +588,10 @@ pub(crate) fn cascade_delete<'a>(
         for r in d.fk_refs.iter().filter(|r| r.target == label) {
             match r.on_delete.as_deref() {
                 Some("CASCADE") => {
-                    let rows = sqlx::query(&format!(
+                    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!(
                         "DELETE FROM \"{}\" WHERE \"{}\" = ANY($1::int8[]) RETURNING \"{}\"::text",
                         r.table, r.column, r.pk_column
-                    ))
+                    )))
                     .bind(&ids)
                     .fetch_all(&mut *conn)
                     .await?;
@@ -602,14 +602,14 @@ pub(crate) fn cascade_delete<'a>(
                     }
                 }
                 Some("SET_NULL") => {
-                    sqlx::query(&format!("UPDATE \"{0}\" SET \"{1}\" = NULL WHERE \"{1}\" = ANY($1::int8[])", r.table, r.column))
+                    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE \"{0}\" SET \"{1}\" = NULL WHERE \"{1}\" = ANY($1::int8[])", r.table, r.column)))
                         .bind(&ids)
                         .execute(&mut *conn)
                         .await?;
                 }
                 Some("PROTECT") | Some("RESTRICT") => {
                     let n: i64 =
-                        sqlx::query_scalar(&format!("SELECT count(*) FROM \"{}\" WHERE \"{}\" = ANY($1::int8[])", r.table, r.column))
+                        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM \"{}\" WHERE \"{}\" = ANY($1::int8[])", r.table, r.column)))
                             .bind(&ids)
                             .fetch_one(&mut *conn)
                             .await?;
@@ -624,7 +624,7 @@ pub(crate) fn cascade_delete<'a>(
             }
         }
         if let Some(m) = d.models.get(label) {
-            sqlx::query(&format!("DELETE FROM \"{}\" WHERE \"{}\" = ANY($1::int8[])", m.table, m.pk_column))
+            sqlx::query(sqlx::AssertSqlSafe(&*format!("DELETE FROM \"{}\" WHERE \"{}\" = ANY($1::int8[])", m.table, m.pk_column)))
                 .bind(&ids)
                 .execute(&mut *conn)
                 .await?;
@@ -640,7 +640,7 @@ mod futures_lite {
 async fn delete_all(conn: &mut PgConnection, d: &descriptor::Descriptor, label: &str) -> CliResult {
     let Some(m) = d.models.get(label) else { return Ok(()) };
     let ids: Vec<i64> =
-        sqlx::query_scalar::<_, i64>(&format!("SELECT \"{}\"::int8 FROM \"{}\"", m.pk_column, m.table)).fetch_all(&mut *conn).await?;
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*format!("SELECT \"{}\"::int8 FROM \"{}\"", m.pk_column, m.table))).fetch_all(&mut *conn).await?;
     cascade_delete(conn, d, label, ids).await
 }
 
@@ -659,23 +659,47 @@ impl Drop for Source {
     }
 }
 
-fn manifest_paths(dir: &Path) -> Vec<PathBuf> {
+/// The manifests of an export: `manifest.json` and, for a `--split-manifest` export, its parts.
+///
+/// PR-417: an export of PaperRust names its parts in `metadata.json` (`listed`); then exactly these
+/// are read and a missing one is an error. Older exports (and paperless-ngx) do not: the parts are
+/// found by walking the folder like upstream – but an unreadable folder or entry is an error now
+/// instead of silently counting as "no parts there".
+fn manifest_paths(dir: &Path, listed: Option<&[String]>) -> CliResult<Vec<PathBuf>> {
     let mut out = vec![dir.join("manifest.json")];
+    if let Some(names) = listed {
+        for n in names {
+            match safepath::source_in(dir, n)? {
+                Some(p) => out.push(p),
+                None => {
+                    return Err(CliError::Command(format!(
+                        "The export lists the manifest part \"{n}\", but that file is missing. The export is incomplete; nothing was imported."
+                    )));
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut extra = Vec::new();
     // `Path.glob("**/…")` does not descend into directory symlinks; PaperRust additionally depth ≤ 64
     // (review C-N2)
-    fn walk(p: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    fn walk(p: &Path, out: &mut Vec<PathBuf>, depth: usize) -> CliResult {
         if depth > MAX_WALK_DEPTH {
-            return;
+            return Ok(());
         }
-        let Ok(rd) = std::fs::read_dir(p) else { return };
+        let unreadable = |e: std::io::Error| {
+            CliError::Command(format!(
+                "Cannot read the export folder {}: {e}. Manifest parts in it would be skipped; nothing was imported.",
+                p.display()
+            ))
+        };
         // directory order of the file system like Python's `Path.glob` (os.scandir): first the
         // files of this folder, then the subfolders
-        let entries: Vec<_> = rd.flatten().collect();
         let mut dirs = Vec::new();
-        for e in entries {
+        for e in std::fs::read_dir(p).map_err(unreadable)? {
+            let e = e.map_err(unreadable)?;
             let path = e.path();
-            let Ok(ft) = e.file_type() else { continue };
+            let ft = e.file_type().map_err(unreadable)?;
             if ft.is_symlink() {
                 continue;
             }
@@ -686,16 +710,78 @@ fn manifest_paths(dir: &Path) -> Vec<PathBuf> {
             }
         }
         for d in dirs {
-            walk(&d, out, depth + 1);
+            walk(&d, out, depth + 1)?;
         }
+        Ok(())
     }
-    walk(dir, &mut extra, 0);
+    walk(dir, &mut extra, 0)?;
     out.extend(extra);
-    out
+    Ok(out)
+}
+
+/// `__paperrust_split_manifests__` from `metadata.json` (PR-417): a list of archive names.
+fn listed_split_manifests(metadata: &Value) -> CliResult<Option<Vec<String>>> {
+    let Some(v) = metadata.get(EXPORTER_SPLIT_MANIFESTS_NAME) else { return Ok(None) };
+    let bad = || CliError::Command(format!("metadata.json: {EXPORTER_SPLIT_MANIFESTS_NAME} must be a list of file names"));
+    let list = v.as_array().ok_or_else(bad)?;
+    list.iter().map(|x| x.as_str().map(str::to_string).ok_or_else(bad)).collect::<CliResult<Vec<_>>>().map(Some)
+}
+
+/// What the manifests contain of the tables the import replaces completely (PR-416).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ManifestSummary {
+    content_types: usize,
+    permissions: usize,
+}
+
+/// PR-416: the import deletes all content types and permissions first – and with them, by cascade,
+/// user and group permissions, object permissions and the audit log – and expects the manifest to
+/// bring them back. Every export of paperless-ngx/PaperRust contains both; a manifest without them
+/// is incomplete and is refused before anything is deleted.
+fn require_system_records(s: &ManifestSummary) -> CliResult {
+    if s.content_types > 0 && s.permissions > 0 {
+        return Ok(());
+    }
+    Err(CliError::Command(format!(
+        "The manifest is incomplete: it contains {} content type(s) and {} permission(s). The import replaces these tables and \
+         everything that depends on them (user and group permissions, object permissions, audit log). Nothing was changed.",
+        s.content_types, s.permissions
+    )))
+}
+
+/// Rows that hang on content types/permissions and are deleted with them (label, table).
+const DEPENDENT_TABLES: &[(&str, &str)] = &[
+    ("audit log entries", "auditlog_logentry"),
+    ("user object permissions", "guardian_userobjectpermission"),
+    ("group object permissions", "guardian_groupobjectpermission"),
+    ("user permissions", "auth_user_user_permissions"),
+    ("group permissions", "auth_group_permissions"),
+];
+
+async fn dependent_counts(conn: &mut PgConnection) -> CliResult<Vec<i64>> {
+    let mut out = Vec::with_capacity(DEPENDENT_TABLES.len());
+    for (_, t) in DEPENDENT_TABLES {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass('public.' || quote_ident($1)) IS NOT NULL").bind(*t).fetch_one(&mut *conn).await?;
+        let n: i64 = if exists { sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM \"{t}\""))).fetch_one(&mut *conn).await? } else { 0 };
+        out.push(n);
+    }
+    Ok(out)
+}
+
+/// Says what the import did to rights and audit data that existed before (PR-416).
+fn replaced_notes(before: &[i64], after: &[i64]) -> Vec<String> {
+    DEPENDENT_TABLES
+        .iter()
+        .zip(before.iter().zip(after.iter()))
+        .filter(|(_, (b, a))| **b > 0 && a < b)
+        .map(|((label, _), (b, a))| format!("Existing {label}: {b} before the import, {a} after it (replaced by the content of the export)"))
+        .collect()
 }
 
 pub async fn import(c: &Ctx, o: &ImportOptions) -> CliResult {
     let d = descriptor::get();
+    // PR-207: first decide an earlier import whose commit was never confirmed
+    resolve_pending_import(c).await?;
     let src = std::path::absolute(&o.source).unwrap_or_else(|_| o.source.clone());
     let source = if is_zipfile(&src) {
         let mut z = ZipReader::open(&src)?;
@@ -719,9 +805,16 @@ pub async fn import(c: &Ctx, o: &ImportOptions) -> CliResult {
         }
         std::fs::create_dir_all(&c.cfg.scratch_dir)?;
         let tmp = c.cfg.scratch_dir.join(format!("import-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&tmp)?;
+        // PR-425: readable for this account only, from the start (documents, manifest data)
+        super::private::create_dir(&tmp)?;
         let s = Source { dir: tmp.clone(), tmp: Some(tmp.clone()) };
-        z.extract_all(&tmp)?;
+        if o.data_only {
+            // PR-427: only manifests, metadata and extras – not the whole media stock
+            let limit = z.default_unzip_limit();
+            z.extract_filtered(&tmp, limit, &super::zip::is_data_entry)?;
+        } else {
+            z.extract_all(&tmp)?;
+        }
         s
     } else {
         Source { dir: src.clone(), tmp: None }
@@ -734,6 +827,11 @@ pub async fn import(c: &Ctx, o: &ImportOptions) -> CliResult {
     }
     if std::fs::read_dir(&dir).is_err() && !dir.is_file() {
         return Err(CliError::Command("That path doesn't appear to be readable".into()));
+    }
+    // PR-312: a directory export whose publication was interrupted is completed first, so that
+    // manifest, metadata and files belong to one generation
+    if source.tmp.is_none() && dir.is_dir() && super::exporter::recover_publication(&dir)? {
+        println!("Completed the interrupted publication of this export");
     }
     if !o.data_only {
         for docdir in [&c.cfg.originals_dir, &c.cfg.archive_dir] {
@@ -763,12 +861,14 @@ pub async fn import(c: &Ctx, o: &ImportOptions) -> CliResult {
     let version_path = dir.join("version.json");
     let metadata_path = dir.join("metadata.json");
     let mut version: Option<String> = None;
+    let mut split_list: Option<Vec<String>> = None;
     if !version_path.exists() && !metadata_path.exists() {
         println!("No version.json or metadata.json file located");
     } else if metadata_path.exists() {
         let data: Value =
             serde_json::from_slice(&std::fs::read(&metadata_path)?).map_err(|e| CliError::Other(format!("metadata.json: {e}")))?;
         version = data.get("version").and_then(Value::as_str).map(str::to_string);
+        split_list = listed_split_manifests(&data)?;
         if let Some(cs) = data.get(EXPORTER_CRYPTO_SETTINGS_NAME) {
             let Some(pass) = &o.passphrase else {
                 return Err(CliError::Command("No passphrase was given, but this export contains encrypted fields".into()));
@@ -792,20 +892,23 @@ pub async fn import(c: &Ctx, o: &ImportOptions) -> CliResult {
         println!("Version mismatch: Currently {}, importing {v}. Continuing, but import may fail.", d.version);
     }
 
-    let paths = manifest_paths(&dir);
+    let paths = manifest_paths(&dir, split_list.as_deref())?;
 
     // check_manifest_validity
     println!("Checking the manifest");
-    check_manifest_validity(&dir, &paths, o.data_only)?;
+    let summary = check_manifest_validity(&dir, &paths, o.data_only)?;
+    // PR-416: before anything is deleted
+    require_system_records(&summary)?;
 
     // load_data_to_database
     let mut conn = c.pool.acquire().await?;
     let mut tx = conn.begin().await?;
-    sqlx::query(&format!("SET LOCAL TimeZone = '{}'", c.cfg.time_zone.replace('\'', ""))).execute(&mut *tx).await?;
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("SET LOCAL TimeZone = '{}'", c.cfg.time_zone.replace('\'', "")))).execute(&mut *tx).await?;
     let now: String =
         sqlx::query_scalar("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')").fetch_one(&mut *tx).await?;
     let today = chrono::Utc::now().with_timezone(&c.cfg.tz).date_naive().format("%Y-%m-%d").to_string();
     let r = async {
+        let before = dependent_counts(&mut tx).await?;
         delete_all(&mut tx, d, "contenttypes.contenttype").await?;
         delete_all(&mut tx, d, "auth.permission").await?;
         sqlx::raw_sql("SET CONSTRAINTS ALL DEFERRED").execute(&mut *tx).await?;
@@ -838,9 +941,8 @@ pub async fn import(c: &Ctx, o: &ImportOptions) -> CliResult {
         // PaperRust extensions (tests/chaos C6): after the upstream models, same transaction
         let extras_path = dir.join(super::extras::FILE_NAME);
         if extras_path.is_file() {
-            let v: Value = serde_json::from_slice(&std::fs::read(&extras_path)?)
-                .map_err(|e| CliError::Other(format!("{}: {e}", super::extras::FILE_NAME)))?;
-            let n = super::extras::load(&mut tx, &v).await?;
+            // checked completely before it deletes anything (PR-443), read in batches (PR-444)
+            let n = super::extras::load_file(&mut tx, &extras_path).await?;
             println!("Restored {n} PaperRust extension row(s)");
         }
         // _finalize_db_load: check_constraints + sequence_reset_sql
@@ -851,7 +953,7 @@ pub async fn import(c: &Ctx, o: &ImportOptions) -> CliResult {
             if !m.has_auto_pk() {
                 continue;
             }
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(&*format!(
                 // compatibility view (docs/DATAMODEL-V2.md): no own sequence, the column has
                 // nextval('<native>_id_seq') as default → this sequence
                 "SELECT setval(coalesce(pg_get_serial_sequence('\"{t}\"','{c}'), \
@@ -861,27 +963,76 @@ pub async fn import(c: &Ctx, o: &ImportOptions) -> CliResult {
                    coalesce(max(\"{c}\"), 1), max(\"{c}\") IS NOT null) FROM \"{t}\"",
                 t = m.table,
                 c = m.pk_column
-            ))
+            )))
             .execute(&mut *tx)
             .await?;
         }
-        Ok::<(), CliError>(())
+        for note in replaced_notes(&before, &dependent_counts(&mut tx).await?) {
+            println!("{note}");
+        }
+        // PR-207: the id of this transaction is the marker to ask the database for its outcome
+        let xid: i64 = sqlx::query_scalar("SELECT txid_current()").fetch_one(&mut *tx).await?;
+        Ok::<i64, CliError>(xid)
     }
     .await;
-    if let Err(e) = r {
-        println!("Database import failed");
-        match &version {
-            Some(v) if v != &d.version => println!("Version mismatch: Currently {}, importing {v}", d.version),
-            _ => println!("No version information present"),
+    let xid = match r {
+        Ok(xid) => xid,
+        Err(e) => {
+            println!("Database import failed");
+            match &version {
+                Some(v) if v != &d.version => println!("Version mismatch: Currently {}, importing {v}", d.version),
+                _ => println!("No version information present"),
+            }
+            let _ = tx.rollback().await;
+            return Err(e);
         }
-        let _ = tx.rollback().await;
-        return Err(e);
-    }
-    tx.commit().await?;
+    };
 
+    // PaperRust (Known difference): copy the files BEFORE the commit, still inside the transaction
+    // (upstream commits first, so a failed copy - disk full, unreadable export - leaves documents
+    // without files). On a copy failure or a rolled back commit the media folders are put back to
+    // their previous state: created files removed, replaced files restored (PR-004).
+    let mut copied = Copied::default();
     if !o.data_only {
-        import_files(c, &dir, &paths).await?;
-    } else {
+        let done = import_files(c, &mut tx, &dir, &paths, &mut copied).await;
+        if let Err(e) = done {
+            println!("Copying the files failed; the database import was rolled back");
+            let _ = tx.rollback().await;
+            report_cleanup(&roll_back_files(&copied));
+            return Err(e);
+        }
+    }
+    let database = if o.data_only { None } else { db_identity(&c.pool).await };
+    if let Err(e) = tx.commit().await {
+        println!("Database commit failed");
+        // PR-207: "no confirmation" is not "rolled back". Only remove the files when the database
+        // says the transaction was aborted; if it was saved, the import is complete; if nobody can
+        // tell right now, keep everything and note it for the next run.
+        match commit_outcome(&c.pool, xid).await {
+            CommitOutcome::Committed => {
+                println!("The connection broke during the commit, but the database confirms that the import was saved");
+            }
+            CommitOutcome::Aborted => {
+                report_cleanup(&roll_back_files(&copied));
+                return Err(e.into());
+            }
+            CommitOutcome::Unknown if o.data_only => return Err(e.into()),
+            CommitOutcome::Unknown => {
+                let journal = pending_import_path(&c.cfg.data_dir);
+                let noted = match store_pending(&journal, &PendingImport { xid, database, copied }) {
+                    Ok(()) => format!("They are noted in {}.", journal.display()),
+                    Err(je) => format!("Writing the note {} failed ({je}).", journal.display()),
+                };
+                return Err(CliError::Command(format!(
+                    "The database did not confirm the commit ({e}) and could not be asked for its outcome. The copied files were \
+                     kept, so that an import that was saved stays complete. {noted} Run document_importer again when the database \
+                     is reachable: it then removes the files or keeps them, depending on whether the import was saved."
+                )));
+            }
+        }
+    }
+    discard_backups(&copied);
+    if o.data_only {
         println!("Data only import completed");
     }
 
@@ -944,14 +1095,23 @@ fn first_file_at(dir: &Path, depth: usize) -> Option<PathBuf> {
 }
 
 /// `check_manifest_validity`; PaperRust additionally checks containment (review H2/M4).
-fn check_manifest_validity(dir: &Path, paths: &[PathBuf], data_only: bool) -> CliResult {
+fn check_manifest_validity(dir: &Path, paths: &[PathBuf], data_only: bool) -> CliResult<ManifestSummary> {
+    let mut summary = ManifestSummary::default();
     for p in paths {
         for rec in ManifestIter::open(p)? {
             let rec = rec?;
+            match rec.get("model").and_then(Value::as_str) {
+                Some("contenttypes.contenttype") => summary.content_types += 1,
+                Some("auth.permission") => summary.permissions += 1,
+                _ => {}
+            }
             // PaperRust (review H2): also check stored file names with --data-only
             if rec.get("model").and_then(Value::as_str) == Some("documents.document") {
                 check_stored_names(&rec)?;
             }
+            // PaperRust (audit PR-141): the slug of a share link bundle becomes a file name in the
+            // worker and both slugs are part of public URLs; also checked with --data-only.
+            check_share_slug(&rec)?;
             if data_only {
                 continue;
             }
@@ -970,7 +1130,25 @@ fn check_manifest_validity(dir: &Path, paths: &[PathBuf], data_only: bool) -> Cl
             }
         }
     }
-    Ok(())
+    Ok(summary)
+}
+
+/// PaperRust (audit PR-141): `fields.slug` of `documents.sharelink` / `documents.sharelinkbundle`
+/// must have the form the application itself generates (`get_random_string(50)`: ASCII letters,
+/// digits, `_`; at most 50 characters). Upstream takes it unchecked. A record without a slug is
+/// left to the database (NOT NULL).
+fn check_share_slug(rec: &Value) -> CliResult {
+    let Some(model @ ("documents.sharelink" | "documents.sharelinkbundle")) = rec.get("model").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(slug) = rec.get("fields").and_then(|f| f.get("slug")) else {
+        return Ok(());
+    };
+    if slug.as_str().is_some_and(pl_fields_views::bundle_task::is_safe_slug) {
+        return Ok(());
+    }
+    let pk = rec.get("pk").cloned().unwrap_or(Value::Null);
+    Err(CliError::Command(format!("The manifest file contains a record ({model}, pk={pk}) with an unsafe slug; nothing was imported.")))
 }
 
 /// PaperRust (review H2): `fields.filename`/`archive_filename` of a document must be safe
@@ -1031,14 +1209,314 @@ fn decrypt_record(f: &Fernet, rec: &mut Value) -> CliResult {
     Ok(())
 }
 
-async fn import_files(c: &Ctx, dir: &Path, paths: &[PathBuf]) -> CliResult {
+/// What an import run did in the media folders, for the way back (PR-004) and for the note of an
+/// unconfirmed commit (PR-207).
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Copied {
+    /// files that did not exist before
+    created: Vec<PathBuf>,
+    /// `(target, backup)`: a file that was already there was moved aside before it was replaced
+    replaced: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Digests of the bytes a copy wrote (PR-415).
+#[derive(Debug, PartialEq, Eq)]
+struct Digests {
+    sha256: String,
+    /// only computed when the manifest carries a 32-digit (MD5) checksum
+    md5: Option<String>,
+}
+
+fn backup_path(p: &Path) -> PathBuf {
+    let mut os = p.as_os_str().to_owned();
+    os.push(format!(".paperrust-import-bak-{}", uuid::Uuid::new_v4().simple()));
+    PathBuf::from(os)
+}
+
+/// Copies `src` to `dst` (content + mtime/atime like `copy_file_with_basic_stats`) and returns the
+/// digests of the copied bytes.
+///
+/// PR-004: a file that already exists at `dst` (archive, thumbnail, share link bundle of a
+/// document id that is taken) is not overwritten but moved aside first and recorded in
+/// `t.replaced`; a new file is recorded in `t.created` – also when the copy then fails half-way.
+/// [`roll_back_files`] restores exactly the previous state.
+fn copy_tracked(src: &Path, dst: &Path, t: &mut Copied, want_md5: bool) -> std::io::Result<Digests> {
+    use sha2::Digest;
+    // open the source first: a missing source changes nothing at the target
+    let mut input = std::fs::File::open(src)?;
+    let meta = input.metadata()?;
+    let known = t.created.iter().any(|p| p == dst) || t.replaced.iter().any(|(p, _)| p == dst);
+    if !known {
+        if std::fs::symlink_metadata(dst).is_ok() {
+            let backup = backup_path(dst);
+            std::fs::rename(dst, &backup)?;
+            t.replaced.push((dst.to_path_buf(), backup));
+        } else {
+            t.created.push(dst.to_path_buf());
+        }
+    }
+    let mut out = std::fs::File::create(dst)?;
+    let mut sha = sha2::Sha256::new();
+    let mut md5 = want_md5.then(::md5::Md5::new);
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+        if let Some(m) = md5.as_mut() {
+            m.update(&buf[..n]);
+        }
+        std::io::Write::write_all(&mut out, &buf[..n])?;
+    }
+    let mut times = std::fs::FileTimes::new();
+    if let Ok(m) = meta.modified() {
+        times = times.set_modified(m);
+    }
+    if let Ok(a) = meta.accessed() {
+        times = times.set_accessed(a);
+    }
+    let _ = out.set_times(times);
+    Ok(Digests { sha256: fernet::hex_encode(&sha.finalize()), md5: md5.map(|m| fernet::hex_encode(&m.finalize())) })
+}
+
+/// Undoes the file changes of a failed import run: removes what it created and puts back what it
+/// replaced. Returns the paths that could not be restored.
+fn roll_back_files(t: &Copied) -> Vec<(PathBuf, std::io::Error)> {
+    let mut failed = Vec::new();
+    for p in t.created.iter().rev() {
+        match std::fs::remove_file(p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failed.push((p.clone(), e)),
+        }
+    }
+    for (target, backup) in t.replaced.iter().rev() {
+        if std::fs::symlink_metadata(backup).is_err() {
+            // already put back by an earlier attempt
+            continue;
+        }
+        match std::fs::remove_file(target) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                failed.push((target.clone(), e));
+                continue;
+            }
+            _ => {}
+        }
+        if let Err(e) = std::fs::rename(backup, target) {
+            failed.push((backup.clone(), e));
+        }
+    }
+    failed
+}
+
+/// After a confirmed commit the set-aside files are no longer needed.
+fn discard_backups(t: &Copied) {
+    for (_, backup) in &t.replaced {
+        if let Err(e) = std::fs::remove_file(backup)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            println!("Could not remove the replaced file {}: {e}; please delete it manually", backup.display());
+        }
+    }
+}
+
+fn report_cleanup(failed: &[(PathBuf, std::io::Error)]) {
+    if failed.is_empty() {
+        println!("Copied files were removed again, replaced files were put back");
+    } else {
+        println!("Could not restore {} file(s); please check them manually:", failed.len());
+        for (p, e) in failed {
+            println!("  {}: {e}", p.display());
+        }
+    }
+}
+
+/// PR-415: the copied bytes must match the checksum the manifest states for them. SHA-256 (64
+/// digits) is the format of paperless-ngx 3.x; a 32-digit value is the MD5 of an export from
+/// before `documents.0016_sha256_checksums` – it is verified as MD5 and `Ok(Some(sha256))` tells
+/// the caller to store the SHA-256 instead, as the regular integrity check expects. Without a
+/// checksum in the manifest there is nothing to compare.
+fn verify_digest(pk: i64, what: &str, file: &str, expected: Option<&str>, got: &Digests) -> CliResult<Option<String>> {
+    let Some(expected) = expected.map(str::trim).filter(|e| !e.is_empty()) else { return Ok(None) };
+    let mismatch = |found: &str| {
+        CliError::Command(format!(
+            "Document {pk}: the {what} file \"{file}\" does not match its checksum in the manifest \
+             (expected {expected}, found {found}). The export is damaged or its files were mixed up; nothing was imported."
+        ))
+    };
+    match expected.len() {
+        64 if expected.eq_ignore_ascii_case(&got.sha256) => Ok(None),
+        64 => Err(mismatch(&got.sha256)),
+        32 => match got.md5.as_deref() {
+            Some(m) if expected.eq_ignore_ascii_case(m) => Ok(Some(got.sha256.clone())),
+            Some(m) => Err(mismatch(m)),
+            None => Err(CliError::Other(format!("Document {pk}: MD5 of the {what} file was not computed"))),
+        },
+        n => Err(CliError::Command(format!(
+            "Document {pk}: the {what} checksum in the manifest has an unsupported format ({n} characters; SHA-256 or MD5 expected). Nothing was imported."
+        ))),
+    }
+}
+
+fn is_md5(checksum: Option<&str>) -> bool {
+    checksum.is_some_and(|c| c.trim().len() == 32)
+}
+
+// ------------------------------------------------------------------ Unconfirmed commit (PR-207)
+
+/// What the database says about the import transaction after a commit that was not confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitOutcome {
+    Committed,
+    Aborted,
+    Unknown,
+}
+
+/// `txid_status()` → outcome; `in progress` and "no longer known" (NULL) are not a decision.
+fn outcome_from_status(status: Option<&str>) -> CommitOutcome {
+    match status {
+        Some("committed") => CommitOutcome::Committed,
+        Some("aborted") => CommitOutcome::Aborted,
+        _ => CommitOutcome::Unknown,
+    }
+}
+
+const COMMIT_PROBES: u32 = 5;
+
+/// Asks the database on a fresh connection whether transaction `xid` was committed
+/// (`txid_status`, PostgreSQL ≥ 10): the reliable marker for "was the import saved?".
+async fn commit_outcome(pool: &sqlx::PgPool, xid: i64) -> CommitOutcome {
+    for attempt in 0..COMMIT_PROBES {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        match sqlx::query_scalar::<_, Option<String>>("SELECT txid_status($1)").bind(xid).fetch_one(pool).await {
+            Ok(s) if s.as_deref() == Some("in progress") => continue,
+            Ok(s) => return outcome_from_status(s.as_deref()),
+            Err(_) => continue,
+        }
+    }
+    CommitOutcome::Unknown
+}
+
+/// Identifies the database cluster and database, so that a transaction id is never judged against
+/// another database.
+async fn db_identity(pool: &sqlx::PgPool) -> Option<String> {
+    let cluster = sqlx::query_scalar::<_, String>("SELECT (SELECT system_identifier::text FROM pg_control_system()) || '/' || current_database()")
+        .fetch_one(pool)
+        .await;
+    match cluster {
+        Ok(id) => Some(id),
+        // pg_control_system() not allowed for this role: server address and database name
+        Err(_) => sqlx::query_scalar::<_, String>(
+            "SELECT coalesce(host(inet_server_addr()), 'local') || ':' || coalesce(inet_server_port()::text, '') || '/' || current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .ok(),
+    }
+}
+
+/// Note of an import whose commit was not confirmed: the files it copied stay until the database
+/// can say whether the import was saved.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PendingImport {
+    xid: i64,
+    database: Option<String>,
+    copied: Copied,
+}
+
+fn pending_import_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("paperrust_import_pending.json")
+}
+
+fn store_pending(path: &Path, p: &PendingImport) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(p).map_err(std::io::Error::other)?)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn load_pending(path: &Path) -> CliResult<Option<PendingImport>> {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    serde_json::from_slice(&data)
+        .map(Some)
+        .map_err(|e| CliError::Command(format!("The note of an earlier unconfirmed import, {}, is unreadable: {e}", path.display())))
+}
+
+/// Decides an earlier import whose commit was not confirmed, now that the database is reachable
+/// again: saved → the files stay (set-aside files are dropped); not saved → the files are removed
+/// and replaced ones put back. If the database cannot tell, nothing is touched and the new import
+/// is refused.
+async fn resolve_pending_import(c: &Ctx) -> CliResult {
+    let journal = pending_import_path(&c.cfg.data_dir);
+    let Some(p) = load_pending(&journal)? else { return Ok(()) };
+    let same_db = p.database.is_some() && p.database == db_identity(&c.pool).await;
+    let outcome = if same_db { commit_outcome(&c.pool, p.xid).await } else { CommitOutcome::Unknown };
+    match outcome {
+        CommitOutcome::Committed => {
+            discard_backups(&p.copied);
+            println!("An earlier import whose commit was not confirmed was saved by the database; its files are kept");
+        }
+        CommitOutcome::Aborted => {
+            println!("An earlier import whose commit was not confirmed was not saved by the database");
+            report_cleanup(&roll_back_files(&p.copied));
+        }
+        CommitOutcome::Unknown => {
+            return Err(CliError::Command(format!(
+                "An earlier import ended with an unconfirmed commit, and this database can no longer tell whether it was saved. \
+                 Its files are listed in {}. Check whether its documents exist; then delete that note (and, only if the documents \
+                 do not exist, the files under \"created\") before importing again.",
+                journal.display()
+            )));
+        }
+    }
+    std::fs::remove_file(&journal)?;
+    Ok(())
+}
+
+/// `ApplicationConfiguration.objects.first()` on the import transaction (the imported row is
+/// not yet visible to other connections); same columns as `pl_files::db::app_config`.
+async fn app_config_in(conn: &mut PgConnection) -> Result<Option<pl_files::db::AppConfigRow>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT app_logo, remote_ocr_engine, remote_ocr_api_key, remote_ocr_endpoint \
+         FROM paperless_applicationconfiguration ORDER BY id ASC LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    match row {
+        None => Ok(None),
+        Some(r) => Ok(Some(pl_files::db::AppConfigRow {
+            app_logo: r.try_get("app_logo")?,
+            remote_ocr_engine: r.try_get("remote_ocr_engine")?,
+            remote_ocr_api_key: r.try_get("remote_ocr_api_key")?,
+            remote_ocr_endpoint: r.try_get("remote_ocr_endpoint")?,
+        })),
+    }
+}
+
+/// `_import_files_from_manifest`, run on the (uncommitted) import transaction `conn`. Every file
+/// it creates or replaces is recorded in `copied` (see [`copy_tracked`]); original and archive
+/// are compared with their manifest checksums while they are copied (PR-415).
+async fn import_files(c: &Ctx, conn: &mut PgConnection, dir: &Path, paths: &[PathBuf], copied: &mut Copied) -> CliResult {
     for d in [&c.cfg.originals_dir, &c.cfg.thumbnail_dir, &c.cfg.archive_dir, &c.cfg.share_link_bundle_dir] {
         std::fs::create_dir_all(d)?;
     }
     println!("Copy files into PaperRust...");
-    let app_cfg = pl_files::db::app_config(&c.pool).await?;
+    let app_cfg = app_config_in(conn).await?;
     let remote_tiff = pl_files::db::remote_ocr_active(app_cfg.as_ref(), &c.cfg);
-    let mut conn = c.pool.acquire().await?;
     let mut bundles: Vec<(i64, String)> = Vec::new();
     let mut by_pk: HashMap<i64, ()> = HashMap::new();
     for p in paths {
@@ -1056,7 +1534,7 @@ async fn import_files(c: &Ctx, dir: &Path, paths: &[PathBuf]) -> CliResult {
                 continue;
             }
             by_pk.insert(pk, ());
-            let Some(doc) = pl_consumer::db::load_document(&mut conn, pk).await? else {
+            let Some(doc) = pl_consumer::db::load_document(&mut *conn, pk).await? else {
                 return Err(CliError::Command(format!("Document matching query does not exist. (pk={pk})")));
             };
             let doc_file = rec.get(EXPORTER_FILE_NAME).and_then(Value::as_str).unwrap_or_default();
@@ -1075,9 +1553,14 @@ async fn import_files(c: &Ctx, dir: &Path, paths: &[PathBuf]) -> CliResult {
             if let Some(parent) = source_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            copy_file_with_basic_stats(&safepath::existing_source_in(dir, doc_file)?, &source_path)?;
+            let digests =
+                copy_tracked(&safepath::existing_source_in(dir, doc_file)?, &source_path, copied, is_md5(Some(doc.checksum.as_str())))?;
+            if let Some(sha) = verify_digest(pk, "original", doc_file, Some(doc.checksum.as_str()), &digests)? {
+                // old MD5 checksum verified: store the SHA-256 the integrity check expects
+                sqlx::query("UPDATE documents_document SET checksum = $2 WHERE id = $1").bind(pk as i32).bind(&sha).execute(&mut *conn).await?;
+            }
             if let Some(t) = thumb {
-                copy_file_with_basic_stats(&safepath::existing_source_in(dir, t)?, &c.thumbnail_path(pk))?;
+                copy_tracked(&safepath::existing_source_in(dir, t)?, &c.thumbnail_path(pk), copied, false)?;
             }
             if let Some(a) = archive {
                 let Some(af) = doc.archive_filename.as_deref() else {
@@ -1087,7 +1570,15 @@ async fn import_files(c: &Ctx, dir: &Path, paths: &[PathBuf]) -> CliResult {
                 if let Some(parent) = ap.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                copy_file_with_basic_stats(&safepath::existing_source_in(dir, a)?, &ap)?;
+                let expected = doc.archive_checksum.as_deref();
+                let digests = copy_tracked(&safepath::existing_source_in(dir, a)?, &ap, copied, is_md5(expected))?;
+                if let Some(sha) = verify_digest(pk, "archive", a, expected, &digests)? {
+                    sqlx::query("UPDATE documents_document SET archive_checksum = $2 WHERE id = $1")
+                        .bind(pk as i32)
+                        .bind(&sha)
+                        .execute(&mut *conn)
+                        .await?;
+                }
             }
         }
     }
@@ -1107,7 +1598,7 @@ async fn import_files(c: &Ctx, dir: &Path, paths: &[PathBuf]) -> CliResult {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        copy_file_with_basic_stats(&safepath::existing_source_in(dir, &arc)?, &target)?;
+        copy_tracked(&safepath::existing_source_in(dir, &arc)?, &target, copied, false)?;
     }
     Ok(())
 }
@@ -1145,6 +1636,179 @@ mod tests {
         assert!(ManifestIter::open(&p).unwrap().any(|r| r.is_err()));
     }
 
+    fn backups_in(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".paperrust-import-bak-")).count()
+    }
+
+    /// PR-004: a failed import puts the media folders back byte for byte – files this run created
+    /// are removed, files it replaced (archive, thumbnail, bundle of a taken id) are restored.
+    #[test]
+    fn failed_import_restores_previous_files() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src.pdf");
+        std::fs::write(&src, b"abc").unwrap();
+        let mut t = Copied::default();
+        let new = d.path().join("originals/0000001.pdf");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        let dg = copy_tracked(&src, &new, &mut t, true).unwrap();
+        assert_eq!(dg.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(dg.md5.as_deref(), Some("900150983cd24fb0d6963f7d28e17f72"));
+        let existing = d.path().join("thumb.webp");
+        std::fs::write(&existing, b"old thumbnail").unwrap();
+        assert_eq!(copy_tracked(&src, &existing, &mut t, false).unwrap().md5, None);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"abc");
+        // the same target again: still one backup, of the original content
+        copy_tracked(&src, &existing, &mut t, false).unwrap();
+        assert_eq!(backups_in(d.path()), 1);
+        // a missing source changes nothing and records nothing
+        let untouched = d.path().join("archive.pdf");
+        std::fs::write(&untouched, b"keep").unwrap();
+        assert!(copy_tracked(&d.path().join("missing.pdf"), &untouched, &mut t, false).is_err());
+        assert!(copy_tracked(&d.path().join("missing.pdf"), &d.path().join("x.pdf"), &mut t, false).is_err());
+        assert_eq!(t.created, vec![new.clone()]);
+        assert_eq!(t.replaced.len(), 1);
+        assert!(roll_back_files(&t).is_empty());
+        assert!(!new.exists());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old thumbnail", "replaced file restored byte for byte");
+        assert_eq!(std::fs::read(&untouched).unwrap(), b"keep");
+        assert_eq!(backups_in(d.path()), 0);
+        assert!(src.exists());
+        // rolling back twice (retry after a note) is harmless
+        assert!(roll_back_files(&t).is_empty());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old thumbnail");
+    }
+
+    /// PR-004: after a confirmed commit the new content stays and the set-aside files go.
+    #[test]
+    fn committed_import_drops_backups() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src.webp");
+        std::fs::write(&src, b"new").unwrap();
+        let existing = d.path().join("0000001.webp");
+        std::fs::write(&existing, b"old").unwrap();
+        let mut t = Copied::default();
+        copy_tracked(&src, &existing, &mut t, false).unwrap();
+        discard_backups(&t);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"new");
+        assert_eq!(backups_in(d.path()), 0);
+    }
+
+    /// PR-415: original and archive must match the manifest checksum; an old MD5 is verified as MD5
+    /// and replaced by the SHA-256.
+    #[test]
+    fn copied_bytes_must_match_manifest_checksum() {
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let md5 = "900150983cd24fb0d6963f7d28e17f72";
+        let got = Digests { sha256: sha.into(), md5: Some(md5.into()) };
+        assert_eq!(verify_digest(1, "original", "a.pdf", Some(sha), &got).unwrap(), None);
+        assert_eq!(verify_digest(1, "original", "a.pdf", Some(&sha.to_uppercase()), &got).unwrap(), None);
+        assert_eq!(verify_digest(1, "original", "a.pdf", Some(md5), &got).unwrap().as_deref(), Some(sha));
+        // nothing stated: nothing to compare
+        assert_eq!(verify_digest(1, "archive", "a.pdf", None, &got).unwrap(), None);
+        assert_eq!(verify_digest(1, "archive", "a.pdf", Some(""), &got).unwrap(), None);
+        let other_sha = "0".repeat(64);
+        let e = verify_digest(7, "original", "a.pdf", Some(&other_sha), &got).unwrap_err().to_string();
+        assert!(e.contains("Document 7") && e.contains("does not match its checksum"), "{e}");
+        let e = verify_digest(7, "archive", "a-archive.pdf", Some(&"f".repeat(32)), &got).unwrap_err().to_string();
+        assert!(e.contains("archive file \"a-archive.pdf\" does not match"), "{e}");
+        assert!(verify_digest(7, "original", "a.pdf", Some("abc123"), &got).unwrap_err().to_string().contains("unsupported format"));
+        assert!(is_md5(Some(md5)) && !is_md5(Some(sha)) && !is_md5(None));
+    }
+
+    /// PR-207: only a definite answer of the database decides; the note of an unconfirmed commit
+    /// survives a restart.
+    #[test]
+    fn unconfirmed_commit_is_noted_not_guessed() {
+        assert_eq!(outcome_from_status(Some("committed")), CommitOutcome::Committed);
+        assert_eq!(outcome_from_status(Some("aborted")), CommitOutcome::Aborted);
+        assert_eq!(outcome_from_status(Some("in progress")), CommitOutcome::Unknown);
+        assert_eq!(outcome_from_status(None), CommitOutcome::Unknown);
+        let d = tempfile::tempdir().unwrap();
+        let p = pending_import_path(d.path());
+        assert_eq!(load_pending(&p).unwrap(), None);
+        let note = PendingImport {
+            xid: 4711,
+            database: Some("7000000000000000001/paperless".into()),
+            copied: Copied { created: vec![d.path().join("a.pdf")], replaced: vec![(d.path().join("t.webp"), d.path().join("t.webp.bak"))] },
+        };
+        store_pending(&p, &note).unwrap();
+        assert_eq!(load_pending(&p).unwrap(), Some(note));
+        std::fs::write(&p, b"{broken").unwrap();
+        assert!(load_pending(&p).is_err(), "an unreadable note is never ignored");
+    }
+
+    /// PR-416: a manifest without content types or permissions is refused before anything is
+    /// deleted; the summary counts them over all manifest parts.
+    #[test]
+    fn incomplete_manifest_is_refused() {
+        assert!(require_system_records(&ManifestSummary { content_types: 30, permissions: 120 }).is_ok());
+        for s in [ManifestSummary::default(), ManifestSummary { content_types: 30, permissions: 0 }, ManifestSummary { content_types: 0, permissions: 9 }]
+        {
+            let e = require_system_records(&s).unwrap_err().to_string();
+            assert!(e.contains("incomplete") && e.contains("Nothing was changed"), "{e}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let m = serde_json::json!([
+            {"model": "contenttypes.contenttype", "pk": 1, "fields": {"app_label": "documents", "model": "document"}},
+            {"model": "contenttypes.contenttype", "pk": 2, "fields": {"app_label": "documents", "model": "tag"}},
+            {"model": "auth.permission", "pk": 1, "fields": {"name": "x", "content_type": 1, "codename": "view_document"}},
+            {"model": "documents.tag", "pk": 1, "fields": {"name": "t"}}
+        ]);
+        std::fs::write(d.path().join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        let s = check_manifest_validity(d.path(), &manifest_paths(d.path(), None).unwrap(), true).unwrap();
+        assert_eq!(s, ManifestSummary { content_types: 2, permissions: 1 });
+        // the note about replaced rights/audit data names only what shrank
+        let notes = replaced_notes(&[12, 0, 3, 5, 5], &[0, 0, 3, 9, 1]);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("audit log entries: 12 before the import, 0 after it"), "{notes:?}");
+        assert!(notes[1].contains("group permissions: 5 before the import, 1 after it"), "{notes:?}");
+    }
+
+    /// PR-417: the parts named in metadata.json must all be there; nothing else is read.
+    #[test]
+    fn listed_split_manifests_must_exist() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("json")).unwrap();
+        std::fs::write(d.path().join("manifest.json"), b"[]").unwrap();
+        std::fs::write(d.path().join("json").join("a-manifest.json"), b"[]").unwrap();
+        std::fs::write(d.path().join("json").join("stray-manifest.json"), b"[]").unwrap();
+        let meta = serde_json::json!({"version": "3.4.2", EXPORTER_SPLIT_MANIFESTS_NAME: ["json/a-manifest.json", "json/b-manifest.json"]});
+        let listed = listed_split_manifests(&meta).unwrap().unwrap();
+        let e = manifest_paths(d.path(), Some(&listed)).unwrap_err().to_string();
+        assert!(e.contains("json/b-manifest.json") && e.contains("missing"), "{e}");
+        std::fs::write(d.path().join("json").join("b-manifest.json"), b"[]").unwrap();
+        let paths = manifest_paths(d.path(), Some(&listed)).unwrap();
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("stray-manifest.json")));
+        // a part outside the export folder is refused
+        assert!(manifest_paths(d.path(), Some(&["../x-manifest.json".to_string()])).is_err());
+        // exports without the list (paperless-ngx, older PaperRust): found by walking
+        assert_eq!(listed_split_manifests(&serde_json::json!({"version": "3.4.2"})).unwrap(), None);
+        assert_eq!(manifest_paths(d.path(), None).unwrap().len(), 4);
+        assert!(listed_split_manifests(&serde_json::json!({EXPORTER_SPLIT_MANIFESTS_NAME: "x"})).is_err());
+        assert!(listed_split_manifests(&serde_json::json!({EXPORTER_SPLIT_MANIFESTS_NAME: [1]})).is_err());
+    }
+
+    /// PR-417: a folder that cannot be read is an error, not "no manifest parts in there".
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folder_fails_the_manifest_search() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let locked = d.path().join("2024");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("x-manifest.json"), b"[]").unwrap();
+        std::fs::write(d.path().join("manifest.json"), b"[]").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = std::fs::read_dir(&locked).is_ok();
+        let r = manifest_paths(d.path(), None);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable_anyway {
+            // (root reads everything; then there is nothing to test)
+            assert!(r.unwrap_err().to_string().contains("Cannot read the export folder"));
+        }
+    }
+
     /// Export directory with one document record (fields/export names freely selectable).
     fn prepared_export(fields: Value, extra: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();
@@ -1161,7 +1825,7 @@ mod tests {
     }
 
     fn validity(src: &Path, data_only: bool) -> Result<(), String> {
-        check_manifest_validity(src, &manifest_paths(src), data_only).map_err(|e| e.to_string())
+        check_manifest_validity(src, &manifest_paths(src, None).map_err(|e| e.to_string())?, data_only).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// H2: `filename`/`archive_filename` from the manifest must not leave ORIGINALS_DIR/ARCHIVE_DIR.
@@ -1221,6 +1885,41 @@ mod tests {
         assert!(validity(&src, false).unwrap_err().contains("outside of the source directory"));
     }
 
+    /// PR-141: unsafe slugs of share links and bundles are refused, also with `--data-only`.
+    #[test]
+    fn pr141_unsafe_share_slugs_are_refused() {
+        let rec = |model: &str, slug: Value| serde_json::json!({"model": model, "pk": 7, "fields": {"slug": slug}});
+        let good = "aB3_".repeat(12);
+        for model in ["documents.sharelink", "documents.sharelinkbundle"] {
+            assert!(check_share_slug(&rec(model, Value::String(good.clone()))).is_ok());
+            for bad in ["", "../x", "a/b", r"a\b", "a.zip", "C:x", "con", "ä", &"a".repeat(51)] {
+                let e = check_share_slug(&rec(model, Value::String(bad.to_string()))).unwrap_err().to_string();
+                assert!(e.contains("unsafe slug") && e.contains("pk=7"), "{bad:?}: {e}");
+            }
+            assert!(check_share_slug(&rec(model, Value::Null)).is_err());
+            // no slug at all: left to the database
+            assert!(check_share_slug(&serde_json::json!({"model": model, "pk": 1, "fields": {}})).is_ok());
+        }
+        // other models may carry any `slug`
+        assert!(check_share_slug(&rec("documents.tag", Value::String("../x".into()))).is_ok());
+        let d = tempfile::tempdir().unwrap();
+        let m = serde_json::json!([rec("documents.sharelinkbundle", Value::String("../../x".into()))]);
+        std::fs::write(d.path().join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        for data_only in [false, true] {
+            assert!(validity(d.path(), data_only).unwrap_err().contains("unsafe slug"));
+        }
+    }
+
+    /// PR-415: MD5 of the workspace crate `md-5` (RFC 1321 vector), as used by `copy_hashed`.
+    #[test]
+    fn pr415_md5_vector() {
+        use ::md5::Digest as _;
+        let mut h = ::md5::Md5::new();
+        h.update(b"message ");
+        h.update(b"digest");
+        assert_eq!(fernet::hex_encode(&h.finalize()), "f96b697d7cb7938d525a2f31aaf161d0");
+    }
+
     /// M5: target of the share link bundles like `absolute_file_path` (relative_to after resolve), also on Windows.
     #[test]
     fn m5_share_link_bundle_target_contained() {
@@ -1271,12 +1970,12 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("x-manifest.json"), b"[]").unwrap();
         std::fs::write(d.path().join("0").join("a-manifest.json"), b"[]").unwrap();
-        let paths = manifest_paths(d.path());
+        let paths = manifest_paths(d.path(), None).unwrap();
         assert_eq!(paths.len(), 2, "{paths:?}");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(d.path(), d.path().join("loop")).unwrap();
-            assert_eq!(manifest_paths(d.path()).len(), 2);
+            assert_eq!(manifest_paths(d.path(), None).unwrap().len(), 2);
             assert!(first_file(d.path()).is_some());
         }
     }

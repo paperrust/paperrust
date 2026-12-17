@@ -30,7 +30,7 @@ async fn apps_for(db: &PgPool, cfg: &Config, provider: &str) -> Result<Vec<App>,
         .cond_where(sea_query::Cond::any().add(Expr::col(a("provider")).eq(provider)).add(Expr::col(a("provider_id")).eq(provider)))
         .order_by(a("id"), Order::Asc)
         .build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     // provider_to_apps groups by app.provider (insertion order of first appearance)
     let mut grouped: Vec<(String, Vec<App>)> = Vec::new();
     let mut push = |app: App| match grouped.iter_mut().find(|(p, _)| *p == app.provider) {
@@ -135,7 +135,7 @@ pub async fn social_accounts(db: &PgPool, cfg: &Config, user_id: i64) -> Result<
         .and_where(Expr::col(a("user_id")).eq(user_id))
         .order_by(a("id"), Order::Asc)
         .build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
         let id: i64 = r.try_get("id")?;

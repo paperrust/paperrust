@@ -152,6 +152,9 @@ pub struct NativeOcrmypdf {
     /// Page-work permits shared with all other documents of the process ([`crate::permits`]);
     /// `None`: fixed `jobs` page tasks without sharing (previous behaviour; benchmarks).
     pub page_pool: Option<std::sync::Arc<crate::permits::PagePool>>,
+    /// Parser limits (pages, time, text size) for reading the text of the original/archive PDF
+    /// ([`OcrBackend::extract_pdf_text_report`]); the consumer passes its configured limits.
+    pub limits: pl_parsers::Limits,
 }
 
 /// Evaluated OCRmyPDF options.
@@ -237,6 +240,9 @@ pub struct RasterResult {
     /// `visible` differs from the input image → replace the page with `visible`.
     pub visible_changed: bool,
     pub ocr: PageOcr,
+    /// Skew angle in degrees by which `visible` was straightened (0 = not straightened), see
+    /// [`pdfwrite::DESKEW_KEY`].
+    pub skew_deg: f64,
 }
 
 /// OCRmyPDF quality of the visible JPEG page (`create_visible_page_jpg`: Pillow default 75).
@@ -271,7 +277,9 @@ pub fn parse_pages(s: &str) -> Result<BTreeSet<usize>> {
             if a == 0 || b < a {
                 return Err(bad());
             }
-            out.extend(a..=b.min(a + 1_000_000));
+            // At most 1 000 001 pages per group. Saturating (O-1): `a + 1_000_000` wrapped for a
+            // start page near `usize::MAX` (panic in debug, empty range in release).
+            out.extend(a..=b.min(a.saturating_add(1_000_000)));
         } else {
             let n: usize = group.parse().map_err(|_| OcrError::Other(format!("BadArgsError: invalid page number '{group}'")))?;
             if n == 0 {
@@ -473,16 +481,24 @@ fn downsample_for_ocr(r: &Raster, max_pixels: Option<f64>, max_side: Option<u32>
 
 /// `merge_sidecars`: `None` = page skipped.
 pub fn merge_sidecars(pages: &[Option<String>]) -> String {
-    let mut out = String::new();
+    let refs: Vec<Option<&str>> = pages.iter().map(|p| p.as_deref()).collect();
+    let mut out = Vec::new();
+    // Writing into a Vec cannot fail.
+    let _ = write_sidecars(&mut out, &refs);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// [`merge_sidecars`] straight into a writer (no second copy of the page texts).
+pub fn write_sidecars<W: std::io::Write>(out: &mut W, pages: &[Option<&str>]) -> std::io::Result<()> {
     let mut i = 0;
     while i < pages.len() {
         let from = i + 1;
         if from != 1 {
-            out.push('\x0c');
+            out.write_all(b"\x0c")?;
         }
-        match &pages[i] {
+        match pages[i] {
             Some(t) => {
-                out.push_str(t.strip_suffix('\x0c').unwrap_or(t));
+                out.write_all(t.strip_suffix('\x0c').unwrap_or(t).as_bytes())?;
                 i += 1;
             }
             None => {
@@ -492,15 +508,15 @@ pub fn merge_sidecars(pages: &[Option<String>]) -> String {
                 }
                 let to = j + 1;
                 if from == to {
-                    out.push_str(&format!("[OCR skipped on page(s) {from}]"));
+                    write!(out, "[OCR skipped on page(s) {from}]")?;
                 } else {
-                    out.push_str(&format!("[OCR skipped on page(s) {from}-{to}]"));
+                    write!(out, "[OCR skipped on page(s) {from}-{to}]")?;
                 }
                 i = j + 1;
             }
         }
     }
-    out
+    Ok(())
 }
 
 fn is_pdf(data: &[u8]) -> bool {
@@ -515,14 +531,63 @@ fn pixel_limit(mp: f64) -> Option<u64> {
 // Decode images
 // ----------------------------------------------------------------------------------------------
 
-/// All single images (TIFF: all pages; otherwise first image).
+/// Default budget for all decoded pages of one multi-page TIFF together (PR-075), in MiB.
+/// `PAPERRUST_OCR_MAX_TIFF_DECODE_MB` overrides it, `0` switches the budget off.
+pub const DEFAULT_MAX_TIFF_DECODE_MB: u64 = 2048;
+/// Upper bound for the number of pages of one TIFF (PR-075).
+pub const MAX_TIFF_FRAMES: usize = 10_000;
+
+/// Memory budget for decoding the pages of one image file (PR-075). The single-image check
+/// (`decompression_bomb_check`) only sees the first page of a TIFF; these limits apply to every
+/// page and to the sum, and are checked from the page header before the page is decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameLimits {
+    /// Largest allowed pixel count of one page (`None` = no limit).
+    pub max_frame_pixels: Option<u64>,
+    /// Largest allowed sum of the decoded bytes of all pages (`None` = no limit).
+    pub max_total_bytes: Option<u64>,
+    /// Largest allowed number of pages.
+    pub max_frames: usize,
+}
+
+impl FrameLimits {
+    /// Limits from the environment (`PAPERRUST_OCR_MAX_TIFF_DECODE_MB`), no per-page pixel limit.
+    pub fn from_env() -> Self {
+        let mb = pl_core::config::var("PAPERRUST_OCR_MAX_TIFF_DECODE_MB")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MAX_TIFF_DECODE_MB);
+        Self {
+            max_frame_pixels: None,
+            max_total_bytes: if mb == 0 { None } else { Some(mb.saturating_mul(1024 * 1024)) },
+            max_frames: MAX_TIFF_FRAMES,
+        }
+    }
+
+    /// Same, with a per-page pixel limit (the caller passes the hard decompression-bomb bound).
+    pub fn with_frame_pixels(mut self, max: Option<u64>) -> Self {
+        self.max_frame_pixels = max;
+        self
+    }
+}
+
+/// All single images (TIFF: all pages; otherwise first image). Multi-page TIFFs are bounded by
+/// [`FrameLimits::from_env`]; see [`decode_frames_limited`].
 pub fn decode_frames(data: &[u8], info: &ImageInfo) -> Result<Vec<image::DynamicImage>> {
+    decode_frames_limited(data, info, &FrameLimits::from_env())
+}
+
+/// [`decode_frames`] with an explicit budget. A TIFF that exceeds it is refused with
+/// [`OcrError::DecompressionBomb`] before the offending page is decoded.
+pub fn decode_frames_limited(data: &[u8], info: &ImageInfo, limits: &FrameLimits) -> Result<Vec<image::DynamicImage>> {
     let err = |e: &dyn std::fmt::Display| OcrError::Other(format!("UnidentifiedImageError: {e}"));
     match info.format {
         ImageFormat::Heic => {
             Err(OcrError::Other("UnidentifiedImageError: HEIC decoding is not supported (no HEVC decoder available)".into()))
         }
-        ImageFormat::Tiff => decode_tiff_frames(data).map_err(|e| err(&e)),
+        ImageFormat::Tiff => decode_tiff_frames(data, limits).map_err(|e| match e {
+            TiffFrameError::Limit(m) => OcrError::DecompressionBomb(m),
+            TiffFrameError::Decode(m) => err(&m),
+        }),
         _ => {
             let img = image::load_from_memory(data).map_err(|e| err(&e))?;
             Ok(vec![img])
@@ -530,14 +595,75 @@ pub fn decode_frames(data: &[u8], info: &ImageInfo) -> Result<Vec<image::Dynamic
     }
 }
 
-fn decode_tiff_frames(data: &[u8]) -> std::result::Result<Vec<image::DynamicImage>, String> {
+enum TiffFrameError {
+    /// A [`FrameLimits`] bound was exceeded.
+    Limit(String),
+    Decode(String),
+}
+
+impl From<String> for TiffFrameError {
+    fn from(m: String) -> Self {
+        Self::Decode(m)
+    }
+}
+
+impl From<&str> for TiffFrameError {
+    fn from(m: &str) -> Self {
+        Self::Decode(m.to_string())
+    }
+}
+
+/// Bytes per pixel of the decoded page as it is kept in memory.
+fn tiff_bytes_per_pixel(ct: tiff::ColorType) -> u64 {
+    use tiff::ColorType as C;
+    match ct {
+        C::Gray(16) => 2,
+        C::Gray(_) => 1,
+        C::GrayA(_) => 2,
+        C::RGB(16) => 6,
+        C::RGBA(16) => 8,
+        C::RGB(_) => 3,
+        C::RGBA(_) | C::CMYK(_) => 4,
+        C::Multiband { bit_depth, num_samples } => u64::from(num_samples) * u64::from(bit_depth.div_ceil(8)),
+        _ => 4,
+    }
+}
+
+fn decode_tiff_frames(data: &[u8], limits: &FrameLimits) -> std::result::Result<Vec<image::DynamicImage>, TiffFrameError> {
     use tiff::ColorType as C;
     use tiff::decoder::{Decoder, DecodingResult};
     let mut dec = Decoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
+    let mut total: u64 = 0;
     loop {
         let (w, h) = dec.dimensions().map_err(|e| e.to_string())?;
         let ct = dec.colortype().map_err(|e| e.to_string())?;
+        // PR-075: budget from the page header, before the page is allocated.
+        if out.len() >= limits.max_frames {
+            return Err(TiffFrameError::Limit(format!(
+                "TIFF has more than {} pages, could be decompression bomb DOS attack.",
+                limits.max_frames
+            )));
+        }
+        let pixels = u64::from(w) * u64::from(h);
+        if let Some(max) = limits.max_frame_pixels
+            && pixels > max
+        {
+            return Err(TiffFrameError::Limit(format!(
+                "Image size ({pixels} pixels) of TIFF page {} exceeds limit of {max} pixels, could be decompression bomb DOS attack.",
+                out.len() + 1
+            )));
+        }
+        total = total.saturating_add(pixels.saturating_mul(tiff_bytes_per_pixel(ct)));
+        if let Some(max) = limits.max_total_bytes
+            && total > max
+        {
+            return Err(TiffFrameError::Limit(format!(
+                "TIFF needs more than {} MiB uncompressed up to page {} (limit PAPERRUST_OCR_MAX_TIFF_DECODE_MB), could be decompression bomb DOS attack.",
+                max / (1024 * 1024),
+                out.len() + 1
+            )));
+        }
         let img = dec.read_image().map_err(|e| e.to_string())?;
         let dynimg = match (ct, img) {
             (C::Gray(8), DecodingResult::U8(v)) => image::GrayImage::from_raw(w, h, v).map(image::DynamicImage::ImageLuma8),
@@ -580,7 +706,7 @@ fn decode_tiff_frames(data: &[u8]) -> std::result::Result<Vec<image::DynamicImag
             (C::Multiband { bit_depth: 8, num_samples: 4 }, DecodingResult::U8(v)) => {
                 image::RgbaImage::from_raw(w, h, v).map(image::DynamicImage::ImageRgba8)
             }
-            (ct, _) => return Err(format!("unsupported TIFF color type {ct:?}")),
+            (ct, _) => return Err(format!("unsupported TIFF color type {ct:?}").into()),
         };
         out.push(dynimg.ok_or("TIFF buffer size mismatch")?);
         if !dec.more_images() {
@@ -652,7 +778,8 @@ impl ImageOps for FsImageOps {
         // `remove_alpha_channel`: discard alpha (do not blend), all single images.
         let data = std::fs::read(path)?;
         let info = imageinfo::probe(&data)?;
-        let frames = decode_frames(&data, &info)?;
+        let limits = FrameLimits::from_env().with_frame_pixels(self.pixel_limit.map(|l| l.saturating_mul(2)));
+        let frames = decode_frames_limited(&data, &info, &limits)?;
         let dest = self.tempdir.join("image-no-alpha");
         let rasters: Vec<Raster> = frames.iter().map(|f| Raster::from_dynamic(f, 0.0)).collect();
         write_frames(&dest, &rasters)?;
@@ -739,7 +866,21 @@ pub fn page_dpi(opts: &Options, a: &pdfwrite::PageAnalysis) -> f64 {
 
 impl NativeOcrmypdf {
     pub fn new(engine: Option<Box<dyn OcrEngine>>, renderer: Box<dyn PdfRenderer>, workdir: PathBuf) -> Self {
-        Self { engine, renderer, meta: OutputMeta::default(), max_render_dpi: 600.0, workdir, page_pool: Some(crate::permits::global()) }
+        Self {
+            engine,
+            renderer,
+            meta: OutputMeta::default(),
+            max_render_dpi: 600.0,
+            workdir,
+            page_pool: Some(crate::permits::global()),
+            limits: pl_parsers::Limits::default(),
+        }
+    }
+
+    /// Sets the parser limits for the PDF text extraction (see [`Self::limits`]).
+    pub fn with_limits(mut self, limits: pl_parsers::Limits) -> Self {
+        self.limits = limits;
+        self
     }
 
     fn engine(&self, languages: &str, checked: &mut bool) -> Result<&dyn OcrEngine> {
@@ -769,15 +910,32 @@ impl NativeOcrmypdf {
             let mut rot = 0;
             let as_gray = |r: &Raster| -> Raster { crate::preprocess::to_gray(r) };
             let gray_needed = |r: &Raster| ocr_gray && r.channels != 1;
-            let orientation = if !opts.rotate_pages {
-                None
-            } else if gray_needed(&raster) {
-                engine.orientation_raster(&as_gray(&raster), &path, opts.non_ocr_timeout.or(opts.tesseract_timeout))?
-            } else {
-                engine.orientation_raster(&raster, &path, opts.non_ocr_timeout.or(opts.tesseract_timeout))?
-            };
+            // Page orientation as a separate step before recognition (docs/OCR-NEXT.md stage 1):
+            // `PAPERRUST_OCR_ORIENTATION` = model (classifier, for every engine) | engine (as before) | off.
+            let (mode, classifier) =
+                if opts.rotate_pages { crate::ppocr::OrientationMode::resolve() } else { (crate::ppocr::OrientationMode::Off, None) };
+            let mut threshold = opts.rotate_threshold;
+            let mut orientation = None;
+            let mut model_used = false;
+            if let Some(cls) = classifier.as_deref() {
+                match crate::ppocr::model_orientation(cls, &raster) {
+                    Ok(o) => {
+                        orientation = o;
+                        threshold = crate::ppocr::ORIENTATION_MIN_PROB;
+                        model_used = true;
+                    }
+                    Err(e) => tracing::warn!("{name}: orientation model failed ({e}); asking the OCR engine"),
+                }
+            }
+            if !model_used && mode != crate::ppocr::OrientationMode::Off {
+                orientation = if gray_needed(&raster) {
+                    engine.orientation_raster(&as_gray(&raster), &path, opts.non_ocr_timeout.or(opts.tesseract_timeout))?
+                } else {
+                    engine.orientation_raster(&raster, &path, opts.non_ocr_timeout.or(opts.tesseract_timeout))?
+                };
+            }
             if let Some(o) = orientation {
-                if o.rotate != 0 && o.confidence >= opts.rotate_threshold {
+                if o.rotate != 0 && o.confidence >= threshold {
                     tracing::info!("{name}: page is facing ⇒ rotating {} degrees (confidence {})", o.rotate, o.confidence);
                     rot = o.rotate;
                     raster = raster.rotate_cw(rot);
@@ -791,6 +949,7 @@ impl NativeOcrmypdf {
             }
             let steps = opts.steps();
             let prep = crate::preprocess::prepare(raster, steps);
+            let skew_deg = prep.skew.filter(|s| s.angle.abs() >= crate::preprocess::MIN_DESKEW_DEGREES).map_or(0.0, |s| s.angle);
             if let Some(s) = prep.skew
                 && s.angle.abs() >= crate::preprocess::MIN_DESKEW_DEGREES
             {
@@ -839,7 +998,7 @@ impl NativeOcrmypdf {
             };
             let ocr = engine.recognize_raster(&ocr_img, &path, &req)?;
             drop(ocr_img);
-            Ok(RasterResult { rotate: rot, visible: prep.visible, visible_changed: prep.visible_changed, ocr })
+            Ok(RasterResult { rotate: rot, visible: prep.visible, visible_changed: prep.visible_changed, ocr, skew_deg })
         })();
         let _ = std::fs::remove_file(&path);
         result
@@ -882,12 +1041,23 @@ impl NativeOcrmypdf {
         let (pdf, sidecar) = if is_pdf(&data) { self.run_pdf(&opts, &data, &meta)? } else { self.run_image(&opts, &data, &meta)? };
         std::fs::write(&opts.output, pdf)?;
         if let Some(sc) = &opts.sidecar {
-            std::fs::write(sc, merge_sidecars(&sidecar))?;
+            // PR-295: written page by page, without a copy of every page text and of the whole file.
+            let texts: Vec<Option<&str>> = sidecar.iter().map(|p| p.as_ref().map(|o| o.text.as_str())).collect();
+            let mut w = std::io::BufWriter::new(std::fs::File::create(sc)?);
+            write_sidecars(&mut w, &texts)?;
+            std::io::Write::flush(&mut w)?;
+            // Per-line text/boxes/confidence next to the sidecar, for the AI pass on uncertain lines.
+            let pages: Vec<Option<&PageOcr>> = sidecar.iter().map(Option::as_ref).collect();
+            let ppocr = self.engine.as_deref().is_some_and(|e| e.name().starts_with("ppocr")) && crate::ppocr::latin_only(&opts.language);
+            let engine = if ppocr { "ppocr" } else { "tesseract" };
+            if let Err(e) = crate::uncertain::write_for_sidecar(sc, engine, &pages) {
+                tracing::warn!("could not write OCR line data next to the sidecar: {e}");
+            }
         }
         Ok(())
     }
 
-    fn run_image(&self, opts: &Options, data: &[u8], meta: &OutputMeta) -> Result<(Vec<u8>, Vec<Option<String>>)> {
+    fn run_image(&self, opts: &Options, data: &[u8], meta: &OutputMeta) -> Result<(Vec<u8>, Vec<Option<PageOcr>>)> {
         let info = imageinfo::probe(data).map_err(|_| OcrError::InputFile("UnsupportedImageFormatError".into()))?;
         info.decompression_bomb_check(pixel_limit(opts.max_image_mpixels))?;
         // triage_image_file
@@ -910,7 +1080,9 @@ impl NativeOcrmypdf {
                 "UnsupportedImageFormatError: The input image has an alpha channel. Remove the alpha channel first.".into(),
             ));
         }
-        let frames = decode_frames(data, &info)?;
+        // PR-075: every TIFF page gets the same hard bound as the first one, plus the total budget.
+        let frame_limits = FrameLimits::from_env().with_frame_pixels(pixel_limit(opts.max_image_mpixels).map(|l| l.saturating_mul(2)));
+        let frames = decode_frames_limited(data, &info, &frame_limits)?;
         let exif_rot = if info.format == ImageFormat::Jpeg { exif_rotation(info.exif_orientation) } else { 0 };
         let mut checked = false;
         // Preparation per single image serial (order as before), OCR parallel (`jobs`).
@@ -955,14 +1127,14 @@ impl NativeOcrmypdf {
                 Some(res) if res.visible_changed => {
                     // Straightened/cleaned: the displayed (rotated) image replaces the original,
                     // without `/Rotate` (OCRmyPDF: visible page image from preprocessing).
-                    sidecar.push(Some(res.ocr.text.clone()));
+                    sidecar.push(Some(res.ocr.clone()));
                     let turned = (exif_rot + res.rotate) % 180 == 90;
                     let (dx, dy) = if turned { (dpi.1, dpi.0) } else { dpi };
                     let image = visible_page_image(res.visible, info.format == ImageFormat::Jpeg);
                     specs.push(ImagePageSpec { image, dpi_x: dx, dpi_y: dy, rotate: 0, ocr: Some(res.ocr) });
                 }
                 Some(res) => {
-                    sidecar.push(Some(res.ocr.text.clone()));
+                    sidecar.push(Some(res.ocr.clone()));
                     // OCR coordinates refer to the image rotated by `exif_rot + rot`.
                     let rotate = (exif_rot + res.rotate) % 360;
                     specs.push(ImagePageSpec { image, dpi_x: dpi.0, dpi_y: dpi.1, rotate, ocr: Some(res.ocr) });
@@ -976,7 +1148,7 @@ impl NativeOcrmypdf {
         Ok((pdfwrite::build_from_images(&specs, meta)?, sidecar))
     }
 
-    fn run_pdf(&self, opts: &Options, data: &[u8], meta: &OutputMeta) -> Result<(Vec<u8>, Vec<Option<String>>)> {
+    fn run_pdf(&self, opts: &Options, data: &[u8], meta: &OutputMeta) -> Result<(Vec<u8>, Vec<Option<PageOcr>>)> {
         let doc = pdfwrite::load_pdf_for_ocr(data)?;
         let info = pdfwrite::doc_info(&doc);
         if info.needs_rendering {
@@ -1008,7 +1180,7 @@ impl NativeOcrmypdf {
         // 1. Plan (PriorOcrFoundError before any work)
         let mut plans = Vec::with_capacity(page_ids.len());
         for (i, pid) in page_ids.iter().enumerate() {
-            let a = pdfwrite::analyze_page(&doc, *pid);
+            let a = pdfwrite::analyze_page(&doc, *pid)?;
             let mut plan = if opts.no_ocr { PagePlan::Skip } else { plan_page(opts, i + 1, &a)? };
             if plan != PagePlan::Skip
                 && let Some(mp) = opts.skip_big
@@ -1090,33 +1262,39 @@ impl NativeOcrmypdf {
                 // Can the page be replaced by the preprocessed image (deskew/clean-final),
                 // rasterize in color; recognition still gets the gray image.
                 let gray = *plan == PagePlan::Redo || (*plan == PagePlan::Overlay && !opts.steps().may_change_visible());
+                // AUD-1b: a large page waits for the process-wide pixel budget; the reservation
+                // travels with the raster and is given back when its recognition is done.
+                let (pw, ph) = crate::render::page_pixels(wpt, hpt, dpi);
+                let reservation = crate::render::render_budget().acquire((pw * ph) as u64);
                 let raster = src.render(i, dpi, gray)?;
                 let engine = self.engine(&opts.language, &mut checked)?;
-                Ok(Some((engine, raster)))
+                Ok(Some((engine, raster, reservation)))
             },
-            |i, (engine, raster)| {
+            |i, (engine, raster, reservation)| {
                 let ocr_gray = plans[i].0 != PagePlan::Rasterize;
-                self.ocr_raster(engine, opts, raster, &format!("page-{:04}", i + 1), ocr_gray)
+                let r = self.ocr_raster(engine, opts, raster, &format!("page-{:04}", i + 1), ocr_gray);
+                drop(reservation);
+                r
             },
         )?;
         let mut edits = Vec::with_capacity(plans.len());
         let mut sidecar = Vec::with_capacity(plans.len());
         for ((plan, a), r) in plans.iter().zip(results) {
-            let Some(RasterResult { rotate: rot, visible, visible_changed, ocr }) = r else {
+            let Some(RasterResult { rotate: rot, visible, visible_changed, ocr, skew_deg }) = r else {
                 edits.push(PageEdit { action: PageAction::Keep, rotate_add: 0 });
                 sidecar.push(None);
                 continue;
             };
-            sidecar.push(Some(ocr.text.clone()));
+            sidecar.push(Some(ocr.clone()));
             let action = match plan {
                 // Raster is RGB and already in the new display orientation (incl. `rot`).
-                PagePlan::Rasterize => PageAction::Replace { image: PageImage::Raw(visible), ocr },
+                PagePlan::Rasterize => PageAction::Replace { image: PageImage::Raw(visible), ocr, deskewed: skew_deg },
                 PagePlan::Redo => PageAction::Overlay { ocr, strip_old_ocr: true },
                 // deskew/clean-final (not lossless): replace the page with the preprocessed image
                 // (OCRmyPDF: visible page image). Unchanged → keep the original.
                 _ if visible_changed => {
                     let image = visible_page_image(crate::preprocess::reduce_if_neutral(visible), a.all_images_jpeg());
-                    PageAction::Replace { image, ocr }
+                    PageAction::Replace { image, ocr, deskewed: skew_deg }
                 }
                 _ => PageAction::Overlay { ocr, strip_old_ocr: false },
             };
@@ -1168,16 +1346,30 @@ impl NativeOcrmypdf {
 
 impl OcrBackend for NativeOcrmypdf {
     fn extract_pdf_text(&self, pdf: &Path) -> Option<String> {
+        self.extract_pdf_text_report(pdf).text
+    }
+
+    fn extract_pdf_text_report(&self, pdf: &Path) -> pl_parsers::pdf::PdfText {
         // E14: like upstream `pdftotext -layout` (reading order via text positions, pl-parsers
-        // `pdftext`); if pl-parsers cannot load the file, the simple text via lopdf.
-        let t = pl_parsers::pdf::extract_pdf_text(pdf, &pl_parsers::ParseContext::default()).or_else(|| {
-            let data = std::fs::read(pdf).ok()?;
-            pdfwrite::extract_text(&data)
-        });
-        if t.is_none() {
+        // `pdftext`) with the configured limits; if pl-parsers cannot load the file, the simple
+        // text via lopdf. A limit that stopped extraction before any text is kept as is (the
+        // unlimited lopdf fallback would contradict the reported truncation).
+        let ctx = pl_parsers::ParseContext { limits: self.limits.clone(), ..Default::default() };
+        let started = std::time::Instant::now();
+        let mut r = pl_parsers::pdf::extract_pdf_text_report(pdf, &ctx).unwrap_or_default();
+        if r.text.is_none() && r.truncated.is_none() {
+            // PR-293: the fallback obeys the same file-size, page, text and time limits (the time
+            // already spent counts), so a file refused by a limit gets no larger second pass.
+            r = fallback_pdf_text(pdf, &self.limits, started.elapsed());
+        }
+        if r.text.is_none() {
             tracing::warn!("Error while getting text from PDF document");
         }
-        t
+        r
+    }
+
+    fn max_text_bytes(&self) -> Option<usize> {
+        Some(self.limits.max_text_chars)
     }
 
     fn is_tagged_pdf(&self, pdf: &Path) -> bool {
@@ -1206,6 +1398,30 @@ impl OcrBackend for NativeOcrmypdf {
     }
 }
 
+/// Second text pass for PDFs that the pl-parsers loader could not read: the OCR loader
+/// ([`pdfwrite::load_pdf`]) with the limits of the first pass (PR-293). `spent` is the time the
+/// first pass used; only the rest of `limits.timeout` is available here.
+fn fallback_pdf_text(pdf: &Path, limits: &pl_parsers::Limits, spent: std::time::Duration) -> pl_parsers::pdf::PdfText {
+    let none = pl_parsers::pdf::PdfText::default();
+    let Some(left) = limits.timeout.checked_sub(spent).filter(|d| !d.is_zero()) else {
+        tracing::warn!("PDF text fallback skipped: the time limit is used up");
+        return none;
+    };
+    match std::fs::metadata(pdf) {
+        Ok(m) if m.len() > limits.max_file_size => {
+            tracing::warn!("PDF text fallback skipped: file size {} exceeds the limit of {} bytes", m.len(), limits.max_file_size);
+            return none;
+        }
+        Ok(_) => {}
+        Err(_) => return none,
+    }
+    let Ok(data) = std::fs::read(pdf) else { return none };
+    let Ok(doc) = pdfwrite::load_pdf(&data) else { return none };
+    drop(data);
+    let limits = pl_parsers::Limits { timeout: left, ..limits.clone() };
+    pl_parsers::pdf::extract_text_report(&doc, &limits)
+}
+
 /// Convenient entry point: `RasterisedDocumentParser.parse` with the native backend.
 pub fn parse_document(
     backend: &NativeOcrmypdf,
@@ -1226,6 +1442,71 @@ mod tests {
     use super::*;
     use crate::pdfwrite::PageAnalysis;
 
+    /// Born-digital PDF with one text line (> 50 characters) per page.
+    fn text_pdf(path: &Path, pages: usize) {
+        use lopdf::{Document, Object, Stream, dictionary};
+        let mut d = Document::with_version("1.5");
+        let pages_id = d.new_object_id();
+        let font = d.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let mut kids = Vec::new();
+        for i in 0..pages {
+            let t = format!("Page {i} with enough born digital text to pass the minimum length check");
+            let c = d.add_object(Stream::new(dictionary! {}, format!("BT /F1 10 Tf 72 700 Td ({t}) Tj ET").into_bytes()));
+            let page = d.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } }, "Contents" => c,
+            });
+            kids.push(Object::Reference(page));
+        }
+        let n = kids.len() as i64;
+        d.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => n }));
+        let cat = d.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        d.trailer.set("Root", cat);
+        d.save(path).unwrap();
+    }
+
+    fn text_backend(dir: &Path) -> NativeOcrmypdf {
+        NativeOcrmypdf::new(None, Box::new(crate::render::UnavailableRenderer { reason: "test".into() }), dir.join("pages"))
+    }
+
+    /// Regression: the PDF text pass used the default limits and dropped the truncation, so a
+    /// configured page limit was ignored and no note could follow.
+    #[test]
+    fn pdf_text_pass_uses_configured_limits_and_reports_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("three.pdf");
+        text_pdf(&pdf, 3);
+        let full = text_backend(dir.path()).extract_pdf_text_report(&pdf);
+        assert_eq!(full.truncated, None);
+        assert!(full.text.as_deref().is_some_and(|t| t.contains("Page 2")));
+        let limits = pl_parsers::Limits { max_pdf_pages: 2, ..pl_parsers::Limits::default() };
+        let cut = text_backend(dir.path()).with_limits(limits).extract_pdf_text_report(&pdf);
+        assert_eq!(cut.truncated, Some(pl_parsers::limits::Truncation::PdfPages { read: 2, total: 3, limit: 2 }));
+        let text = cut.text.unwrap_or_default();
+        assert!(text.contains("Page 1") && !text.contains("Page 2"), "{text}");
+    }
+
+    /// End to end through `parse_document` (born-digital PDF, no archive: OCR is skipped and the
+    /// stored text is the limited extraction).
+    #[test]
+    fn parse_document_reports_truncation_with_configured_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("three.pdf");
+        text_pdf(&pdf, 3);
+        let cfg = OcrConfig::defaults();
+        let limits = pl_parsers::Limits { max_pdf_pages: 2, ..pl_parsers::Limits::default() };
+        let b = text_backend(dir.path()).with_limits(limits);
+        let out = parse_document(&b, &cfg, &dir.path().join("work"), &pdf, "application/pdf", false).unwrap();
+        assert!(out.text.contains("Page 1") && !out.text.contains("Page 2"), "{}", out.text);
+        assert_eq!(out.truncated, Some(pl_parsers::limits::Truncation::PdfPages { read: 2, total: 3, limit: 2 }));
+        let b = text_backend(dir.path());
+        let out = parse_document(&b, &cfg, &dir.path().join("work2"), &pdf, "application/pdf", false).unwrap();
+        assert!(out.text.contains("Page 2"));
+        assert_eq!(out.truncated, None);
+    }
+
     #[test]
     fn sidecar_merge_like_ocrmypdf() {
         let pages = vec![Some("p1\x0c".to_string()), Some("p2".into()), Some("p3".into()), None, None, None];
@@ -1240,6 +1521,10 @@ mod tests {
         assert_eq!(parse_pages("1,4-5").unwrap(), BTreeSet::from([1, 4, 5]));
         assert!(parse_pages("0").is_err());
         assert!(parse_pages("3-1").is_err());
+        // O-1: a start page near usize::MAX neither overflows nor selects nothing
+        let m = usize::MAX;
+        assert_eq!(parse_pages(&format!("{m}-{m}")).unwrap(), BTreeSet::from([m]));
+        assert_eq!(parse_pages(&format!("{}-{m}", m - 1)).unwrap(), BTreeSet::from([m - 1, m]));
     }
 
     fn opts(mode: ProcessingMode, deskew: bool) -> Options {
@@ -1327,6 +1612,89 @@ mod tests {
         m.insert("unpaper_args".into(), json!("--no-grayfilter"));
         let o = parse_options(&OcrArgs(m)).unwrap();
         assert!(!o.steps().filters.gray && o.steps().filters.specks && o.steps().clean);
+    }
+
+    fn tiff_pages(n: usize, w: u32, h: u32) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut enc = tiff::encoder::TiffEncoder::new(&mut buf).unwrap();
+            for _ in 0..n {
+                enc.write_image::<tiff::encoder::colortype::Gray8>(w, h, &vec![200u8; (w * h) as usize]).unwrap();
+            }
+        }
+        buf.into_inner()
+    }
+
+    /// PR-075: page count, per-page pixels and the sum of all pages are bounded before decoding.
+    #[test]
+    fn tiff_frames_obey_the_budget() {
+        let data = tiff_pages(4, 40, 30);
+        let info = imageinfo::probe(&data).unwrap();
+        let open = FrameLimits { max_frame_pixels: None, max_total_bytes: None, max_frames: MAX_TIFF_FRAMES };
+        assert_eq!(decode_frames_limited(&data, &info, &open).unwrap().len(), 4);
+        // default budget from the environment: small files pass unchanged
+        assert_eq!(decode_frames(&data, &info).unwrap().len(), 4);
+        // the sum: 4 pages x 1200 bytes > 3000 bytes
+        let e = decode_frames_limited(&data, &info, &FrameLimits { max_total_bytes: Some(3000), ..open }).unwrap_err();
+        assert!(matches!(e, OcrError::DecompressionBomb(_)), "{e:?}");
+        assert!(e.message().contains("up to page 3"), "{}", e.message());
+        assert_eq!(decode_frames_limited(&data, &info, &FrameLimits { max_total_bytes: Some(4800), ..open }).unwrap().len(), 4);
+        // every page, not only the first one
+        let e = decode_frames_limited(&data, &info, &FrameLimits { max_frame_pixels: Some(1199), ..open }).unwrap_err();
+        assert!(matches!(e, OcrError::DecompressionBomb(_)), "{e:?}");
+        // page count
+        let e = decode_frames_limited(&data, &info, &FrameLimits { max_frames: 3, ..open }).unwrap_err();
+        assert!(e.message().contains("more than 3 pages"), "{}", e.message());
+    }
+
+    /// PR-293: the lopdf fallback is not a way around the file-size, page and time limits.
+    #[test]
+    fn pdf_text_fallback_obeys_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf = tmp.path().join("t.pdf");
+        text_pdf(&pdf, 3);
+        let size = std::fs::metadata(&pdf).unwrap().len();
+        let none = std::time::Duration::ZERO;
+        let all = fallback_pdf_text(&pdf, &pl_parsers::Limits::default(), none);
+        assert!(all.text.as_deref().is_some_and(|t| t.contains("Page 2")) && all.truncated.is_none(), "{all:?}");
+        // file larger than the limit: no second pass at all
+        let small = pl_parsers::Limits { max_file_size: size - 1, ..Default::default() };
+        assert_eq!(fallback_pdf_text(&pdf, &small, none), pl_parsers::pdf::PdfText::default());
+        // page limit applies and is reported
+        let pages = pl_parsers::Limits { max_pdf_pages: 1, ..Default::default() };
+        let r = fallback_pdf_text(&pdf, &pages, none);
+        assert!(r.text.as_deref().is_some_and(|t| t.contains("Page 0") && !t.contains("Page 1")), "{r:?}");
+        assert!(matches!(r.truncated, Some(pl_parsers::limits::Truncation::PdfPages { read: 1, total: 3, limit: 1 })), "{r:?}");
+        // time already used up by the first pass
+        let l = pl_parsers::Limits::default();
+        assert_eq!(fallback_pdf_text(&pdf, &l, l.timeout), pl_parsers::pdf::PdfText::default());
+        // the backend itself: a file over the size limit yields no text
+        let backend =
+            NativeOcrmypdf::new(None, Box::new(crate::render::UnavailableRenderer::default()), tmp.path().join("w")).with_limits(small);
+        assert_eq!(backend.extract_pdf_text_report(&pdf), pl_parsers::pdf::PdfText::default());
+    }
+
+    /// PR-295: the sidecar is written without copies and read up to the text limit only.
+    #[test]
+    fn sidecar_is_cut_at_the_text_limit_and_reported() {
+        let mut out = Vec::new();
+        write_sidecars(&mut out, &[Some("eins\x0c"), None, None, Some("vier")]).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "eins\x0c[OCR skipped on page(s) 2-3]\x0cvier");
+        assert_eq!(merge_sidecars(&[Some("a".into()), Some("b".into())]), "a\x0cb");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sc = tmp.path().join("sidecar.txt");
+        std::fs::write(&sc, "Zeile eins\nZeile zw\u{f6}lf und mehr Text").unwrap();
+        let limits = pl_parsers::Limits { max_text_chars: 19, ..Default::default() };
+        let backend =
+            NativeOcrmypdf::new(None, Box::new(crate::render::UnavailableRenderer::default()), tmp.path().join("w")).with_limits(limits);
+        let r = backend.extract_text_report(Some(&sc), &tmp.path().join("missing.pdf"), crate::config::Mode::Auto);
+        // 19 bytes end inside the two-byte "ö": the split character is dropped
+        assert_eq!(r.text.as_deref(), Some("Zeile eins\nZeile zw"));
+        assert_eq!(r.truncated, Some(pl_parsers::limits::Truncation::Text { limit: 19 }));
+        let backend = NativeOcrmypdf::new(None, Box::new(crate::render::UnavailableRenderer::default()), tmp.path().join("w"));
+        let r = backend.extract_text_report(Some(&sc), &tmp.path().join("missing.pdf"), crate::config::Mode::Auto);
+        assert!(r.text.as_deref().is_some_and(|t| t.ends_with("mehr Text")) && r.truncated.is_none(), "{r:?}");
     }
 
     #[test]

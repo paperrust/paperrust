@@ -15,6 +15,8 @@ ai = ["dep:pl-ai"]
 [dependencies]
 pl-domain.workspace = true
 pl-store.workspace = true
+# v2 file route: open with containment check, sandbox header (same helpers as the v1 file routes)
+pl-files.workspace = true
 pl-core.workspace = true
 pl-authz.workspace = true
 pl-auth-api.workspace = true
@@ -34,9 +36,6 @@ pl-settings.workspace = true
 sqlx.workspace = true
 # folders: object permission subquery of pl-authz as SQL text
 sea-query.workspace = true
-rand.workspace = true
-image.workspace = true
-quick-xml.workspace = true
 # ASN label generator (/asn/…); path instead of a workspace entry (CORE-REQUEST: pl-labels in [workspace.dependencies])
 pl-labels = { path = "../pl-labels" }
 # PaperRust UI (design 2): life areas, timeline (pl-timeline), questions to the archive

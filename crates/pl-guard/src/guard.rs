@@ -118,8 +118,12 @@ pub struct ScanResult {
     pub files: usize,
     /// new or changed files (relative to `MEDIA_ROOT`)
     pub changed: Vec<String>,
-    /// number of vanished files (names are not stored, see contract)
+    /// number of vanished files (names are not stored, see contract). After an incomplete
+    /// review this also counts files in the folders that could not be read.
     pub removed: usize,
+    /// folders and entries that could not be read (`path: error`). Not empty = the review is
+    /// incomplete: the previous state was kept for everything that was not seen.
+    pub unreadable: Vec<String>,
 }
 
 /// Path relative to `root` with `/`.
@@ -135,15 +139,47 @@ pub fn rel_path(root: &Path, p: &Path) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64, i128)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let Ok(ft) = e.file_type() else { continue };
+/// Collects the files below `dir`. What cannot be read is named in `unreadable` instead of
+/// being skipped silently; only entries that vanish during the walk (a delete racing with
+/// it) are left out without a note. `top`: the start folder itself must exist.
+fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64, i128)>, unreadable: &mut Vec<String>, top: bool) {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if !top && gone(&e) => return,
+        Err(e) => {
+            unreadable.push(format!("{}: {e}", dir.display()));
+            return;
+        }
+    };
+    for e in rd {
+        let e = match e {
+            Ok(e) => e,
+            Err(err) => {
+                unreadable.push(format!("{}: {err}", dir.display()));
+                continue;
+            }
+        };
         let p = e.path();
+        let ft = match e.file_type() {
+            Ok(ft) => ft,
+            Err(err) if gone(&err) => continue,
+            Err(err) => {
+                unreadable.push(format!("{}: {err}", p.display()));
+                continue;
+            }
+        };
         if ft.is_dir() {
-            walk(&p, root, out);
+            walk(&p, root, out, unreadable, false);
         } else if ft.is_file() {
-            let Ok(m) = e.metadata() else { continue };
+            let m = match e.metadata() {
+                Ok(m) => m,
+                Err(err) if gone(&err) => continue,
+                Err(err) => {
+                    unreadable.push(format!("{}: {err}", p.display()));
+                    continue;
+                }
+            };
             let mt =
                 m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i128).unwrap_or(0);
             if let Some(rel) = rel_path(root, &p) {
@@ -156,9 +192,20 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64, i128)>) {
 impl Snapshot {
     /// Review `MEDIA_ROOT/documents` and compare with the last state. The first time
     /// (`baseline`) there are no changes.
+    ///
+    /// If parts of the folder cannot be read ([`ScanResult::unreadable`]) the review is
+    /// incomplete: what was seen is updated, but nothing is forgotten, so the last complete
+    /// state stays the reference for everything that was not seen.
     pub fn scan(&mut self, media_root: &Path, baseline: bool) -> ScanResult {
         let mut files = Vec::new();
-        walk(&media_root.join("documents"), media_root, &mut files);
+        let mut unreadable = Vec::new();
+        let docs = media_root.join("documents");
+        // no documents folder and nothing known yet (fresh installation): nothing to review
+        let nothing_yet =
+            self.map.is_empty() && matches!(std::fs::symlink_metadata(&docs), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        if !nothing_yet {
+            walk(&docs, media_root, &mut files, &mut unreadable, true);
+        }
         let mut next = HashMap::with_capacity(files.len());
         let mut res = ScanResult { files: files.len(), ..Default::default() };
         let mut matched = 0usize;
@@ -178,7 +225,12 @@ impl Snapshot {
             next.insert(k, fp);
         }
         res.removed = self.map.len().saturating_sub(matched);
-        self.map = next;
+        if unreadable.is_empty() {
+            self.map = next;
+        } else {
+            self.map.extend(next);
+        }
+        res.unreadable = unreadable;
         res
     }
 
@@ -227,6 +279,11 @@ fn verdict_finding(path: &str, v: &ContentVerdict) -> Option<Finding> {
 }
 
 /// Evaluate a file (without waiting time). At most one finding per file.
+///
+/// A file the database expects that cannot be read is a finding (`modified`, "could not be
+/// read"): ransomware may hold or lock files, and "no finding" would hide that. If it vanished
+/// between the existence check and reading (`NotFound`), `Err` is returned so the caller keeps
+/// the path pending and evaluates it again (then as `deleted` if it stays gone).
 pub async fn evaluate(media_root: &Path, cfg: &GuardConfig, catalog: &dyn Catalog, rel: &str) -> Result<Option<Finding>, String> {
     if detect::is_system_file(rel) {
         return Ok(None);
@@ -271,9 +328,15 @@ pub async fn evaluate(media_root: &Path, cfg: &GuardConfig, catalog: &dyn Catalo
                 Ok((v, sha))
             })
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+            .map_err(std::io::Error::other)?
         }
+    };
+    let unreadable = |doc_id: i64, e: std::io::Error| -> Result<Option<Finding>, String> {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            // just renamed/deleted: the caller evaluates it again
+            return Err(format!("{rel}: vanished while reading ({e})"));
+        }
+        Ok(Some(Finding { path: rel.into(), reason: Reason::Modified, detail: format!("document {doc_id}: file could not be read ({e})") }))
     };
     let found = match (expected, exists) {
         (Some(exp), true) => match &exp.checksum {
@@ -292,12 +355,11 @@ pub async fn evaluate(media_root: &Path, cfg: &GuardConfig, catalog: &dyn Catalo
                     })
                 }
                 Ok(_) => None,
-                // just renamed/deleted: evaluate again on the next event
-                Err(_) => None,
+                Err(e) => return unreadable(exp.doc_id, e),
             },
             None => match content(false).await {
                 Ok((v, _)) => verdict_finding(rel, &v),
-                Err(_) => None,
+                Err(e) => return unreadable(exp.doc_id, e),
             },
         },
         (Some(exp), false) => {
@@ -316,6 +378,19 @@ pub async fn evaluate(media_root: &Path, cfg: &GuardConfig, catalog: &dyn Catalo
     Ok(found)
 }
 
+/// A stored finding is not reported again for this long.
+const REPORT_SUPPRESS: Duration = Duration::from_secs(24 * 3600);
+/// A finding whose storing failed is reported (and stored) again after this time.
+const REPORT_RETRY: Duration = Duration::from_secs(300);
+/// Failed evaluations of one pending path before it is dropped (with an error log).
+const MAX_EVAL_ATTEMPTS: u32 = 10;
+/// Minimum delay before a failed evaluation is retried.
+const RETRY_MIN_SECS: u64 = 5;
+/// Findings waiting to be stored again after a failed store (beyond that they are only logged).
+const MAX_UNSAVED: usize = 10_000;
+/// Documents per catalogue query when looking for vanished files.
+const MISSING_CHECK_PAGE: i64 = 500;
+
 /// Guard with state (waiting list, time window, review, sampling).
 pub struct Engine {
     pub media_root: PathBuf,
@@ -324,8 +399,20 @@ pub struct Engine {
     reporter: Arc<dyn Reporter>,
     pending: HashMap<String, Instant>,
     window: VecDeque<Instant>,
-    /// last reported (path, reason) → time; do not report the same file continuously
+    /// (path, reason) → suppressed until; do not report the same file continuously. Set to
+    /// 24 h only after the finding was stored; a failed store suppresses it only briefly.
     reported: HashMap<(String, Reason), Instant>,
+    /// failed evaluations per pending path (retried up to `MAX_EVAL_ATTEMPTS`)
+    attempts: HashMap<String, u32>,
+    /// findings whose storing failed, with the time of the next attempt. They are stored
+    /// later even if the file never changes again.
+    unsaved: HashMap<(String, Reason), (Finding, Instant)>,
+    /// files vanished (or the review was incomplete) and the catalogue has not been checked
+    /// for missing files since
+    missing_check_due: bool,
+    /// the threshold was reached but switching to read-only mode failed: the number of files
+    /// of that attempt. Tried again with every step until it succeeds ([`Engine::retry_alarm`]).
+    alarm_due: Option<usize>,
     snapshot: Snapshot,
     scanned_once: bool,
     sample_cursor: i64,
@@ -335,6 +422,7 @@ pub struct Engine {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Step {
     pub evaluated: usize,
+    /// findings that were stored (a finding whose storing failed counts when it is stored later)
     pub findings: usize,
     pub triggered: bool,
 }
@@ -349,6 +437,10 @@ impl Engine {
             pending: HashMap::new(),
             window: VecDeque::new(),
             reported: HashMap::new(),
+            attempts: HashMap::new(),
+            unsaved: HashMap::new(),
+            missing_check_due: false,
+            alarm_due: None,
             snapshot: Snapshot::default(),
             scanned_once: false,
             sample_cursor: 0,
@@ -367,21 +459,99 @@ impl Engine {
         self.pending.len()
     }
 
-    /// Evaluate due changes.
+    /// Findings that are detected but not stored yet.
+    pub fn unsaved(&self) -> usize {
+        self.unsaved.len()
+    }
+
+    /// Store findings whose storing failed earlier. Returns how many are stored now.
+    async fn retry_unsaved(&mut self, now: Instant) -> usize {
+        let due: Vec<(String, Reason)> = self.unsaved.iter().filter(|(_, (_, at))| *at <= now).map(|(k, _)| k.clone()).collect();
+        let mut stored = 0;
+        for (i, key) in due.iter().enumerate() {
+            let Some((f, _)) = self.unsaved.get(key).cloned() else { continue };
+            match self.reporter.finding(&f).await {
+                Ok(()) => {
+                    self.unsaved.remove(key);
+                    self.reported.insert(key.clone(), now + REPORT_SUPPRESS);
+                    stored += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(target: "paperless.guard", error = %e, waiting = self.unsaved.len(), "guard finding still cannot be stored, retrying later");
+                    // the store is unavailable: postpone this one and the rest of the batch
+                    for k in &due[i..] {
+                        if let Some(v) = self.unsaved.get_mut(k) {
+                            v.1 = now + REPORT_RETRY;
+                        }
+                        self.reported.insert(k.clone(), now + REPORT_RETRY);
+                    }
+                    break;
+                }
+            }
+        }
+        stored
+    }
+
+    /// Raise an alarm whose switch to read-only mode failed before. The threshold was reached,
+    /// so the alarm is owed whether or not another finding arrives: before, a failed switch was
+    /// only tried again by the next new finding, and never if the changes had already stopped
+    /// (Lean proof Guard.lean, finding G1). Returns `true` when read-only mode is switched on now.
+    async fn retry_alarm(&mut self) -> bool {
+        let Some(files) = self.alarm_due else { return false };
+        if self.reporter.is_triggered() {
+            self.alarm_due = None;
+            return false;
+        }
+        match self.reporter.trigger(files, self.cfg.window_minutes).await {
+            Ok(()) => {
+                self.alarm_due = None;
+                true
+            }
+            Err(e) => {
+                tracing::error!(target: "paperless.guard", error = %e, "still could not switch to read-only mode, retrying");
+                false
+            }
+        }
+    }
+
+    /// Alarm that is owed but not raised yet (see [`Engine::retry_alarm`]).
+    pub fn alarm_due(&self) -> bool {
+        self.alarm_due.is_some()
+    }
+
+    /// Evaluate due changes (and store findings that could not be stored before).
     pub async fn process_due(&mut self, now: Instant) -> Step {
         let due: Vec<String> = self.pending.iter().filter(|(_, t)| **t <= now).map(|(p, _)| p.clone()).collect();
-        let mut step = Step::default();
+        let triggered = self.retry_alarm().await;
+        let mut step = Step { findings: self.retry_unsaved(now).await, triggered, ..Default::default() };
         for rel in due {
             self.pending.remove(&rel);
             step.evaluated += 1;
             match evaluate(&self.media_root, &self.cfg, self.catalog.as_ref(), &rel).await {
                 Ok(Some(f)) => {
+                    self.attempts.remove(&rel);
                     let s = self.record(f, now).await;
                     step.findings += s.findings;
                     step.triggered |= s.triggered;
                 }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(target: "paperless.guard", path = %rel, error = %e, "could not evaluate change"),
+                Ok(None) => {
+                    self.attempts.remove(&rel);
+                }
+                Err(e) => {
+                    // keep the path pending (database briefly unavailable, file vanished while
+                    // reading …) instead of silently dropping it
+                    let n = self.attempts.entry(rel.clone()).or_insert(0);
+                    *n += 1;
+                    if *n >= MAX_EVAL_ATTEMPTS {
+                        self.attempts.remove(&rel);
+                        tracing::error!(target: "paperless.guard", path = %rel, error = %e, "could not evaluate change, giving up");
+                    } else {
+                        tracing::warn!(target: "paperless.guard", path = %rel, error = %e, "could not evaluate change, retrying");
+                        if !self.pending.contains_key(&rel) {
+                            self.pending.insert(rel, now + Duration::from_secs(self.cfg.grace_secs.max(RETRY_MIN_SECS)));
+                        }
+                    }
+                }
             }
         }
         step
@@ -390,27 +560,55 @@ impl Engine {
     /// Report a finding, maintain the time window, trigger the alarm if needed.
     pub async fn record(&mut self, f: Finding, now: Instant) -> Step {
         let key = (f.path.clone(), f.reason);
-        if self.reported.get(&key).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(24 * 3600)) {
+        if self.reported.get(&key).is_some_and(|until| *until > now) {
             return Step::default();
         }
         if self.reported.len() > 200_000 {
-            self.reported.retain(|_, t| now.duration_since(*t) < Duration::from_secs(3600));
+            // keep only what was reported within the last hour
+            let recent = now + REPORT_SUPPRESS - Duration::from_secs(3600);
+            self.reported.retain(|_, until| *until > recent);
         }
-        self.reported.insert(key, now);
         tracing::warn!(target: "paperless.guard", path = %f.path, reason = f.reason.as_str(), detail = %f.detail, "suspicious change in media folder");
-        if let Err(e) = self.reporter.finding(&f).await {
-            tracing::error!(target: "paperless.guard", error = %e, "could not store guard finding");
+        // suppress repeats for 24 h only once the finding is stored; otherwise it is kept and
+        // stored again later ([`Engine::retry_unsaved`]), whether or not the file changes again
+        let known = self.unsaved.contains_key(&key);
+        let stored = match self.reporter.finding(&f).await {
+            Ok(()) => {
+                self.unsaved.remove(&key);
+                self.reported.insert(key, now + REPORT_SUPPRESS);
+                true
+            }
+            Err(e) => {
+                tracing::error!(target: "paperless.guard", error = %e, "could not store guard finding, will retry");
+                self.reported.insert(key.clone(), now + REPORT_RETRY);
+                if known || self.unsaved.len() < MAX_UNSAVED {
+                    self.unsaved.insert(key, (f, now + REPORT_RETRY));
+                } else {
+                    tracing::error!(target: "paperless.guard", "too many guard findings waiting to be stored; this one is only in the log");
+                }
+                false
+            }
+        };
+        let window = Duration::from_secs((self.cfg.window_minutes.max(1) as u64).saturating_mul(60));
+        // the alarm window counts each detected finding once, stored or not: a database
+        // outage must not delay the alarm
+        if !known {
+            self.window.push_back(now);
         }
-        let window = Duration::from_secs(self.cfg.window_minutes.max(1) as u64 * 60);
-        self.window.push_back(now);
         while self.window.front().is_some_and(|t| now.duration_since(*t) > window) {
             self.window.pop_front();
         }
-        let mut step = Step { evaluated: 0, findings: 1, triggered: false };
+        let mut step = Step { evaluated: 0, findings: usize::from(stored), triggered: false };
         if !self.reporter.is_triggered() && self.window.len() as i64 >= self.cfg.threshold {
             match self.reporter.trigger(self.window.len(), self.cfg.window_minutes).await {
-                Ok(()) => step.triggered = true,
-                Err(e) => tracing::error!(target: "paperless.guard", error = %e, "could not switch to read-only mode"),
+                Ok(()) => {
+                    self.alarm_due = None;
+                    step.triggered = true;
+                }
+                Err(e) => {
+                    tracing::error!(target: "paperless.guard", error = %e, "could not switch to read-only mode, will retry");
+                    self.alarm_due = Some(self.window.len());
+                }
             }
         }
         step
@@ -441,7 +639,63 @@ impl Engine {
         if res.removed > 0 {
             tracing::info!(target: "paperless.guard", removed = res.removed, "files removed since the last media scan");
         }
+        if !res.unreadable.is_empty() {
+            tracing::error!(
+                target: "paperless.guard",
+                count = res.unreadable.len(),
+                first = %res.unreadable.iter().take(5).cloned().collect::<Vec<_>>().join("; "),
+                "media scan incomplete: parts of the media folder could not be read; the last complete state was kept for them"
+            );
+        }
+        // vanished files have no name in the review: ask the catalogue which files it expects
+        if res.removed > 0 || !res.unreadable.is_empty() {
+            self.missing_check_due = true;
+        }
+        if self.missing_check_due {
+            match self.note_missing(now).await {
+                Ok(n) => {
+                    self.missing_check_due = false;
+                    if n > 0 {
+                        tracing::warn!(target: "paperless.guard", missing = n, "files of documents are missing in the media folder");
+                    }
+                }
+                // stays due: checked again with the next review
+                Err(e) => tracing::warn!(target: "paperless.guard", error = %e, "could not check the catalogue for missing files"),
+            }
+        }
         res
+    }
+
+    /// Go through all documents of the catalogue and put every expected file that does not
+    /// exist onto the waiting list (evaluated after the waiting time like any change: a file
+    /// that PaperRust removed itself is then no longer expected). Returns their number.
+    async fn note_missing(&mut self, now: Instant) -> Result<usize, String> {
+        let mut after = 0i64;
+        let mut noted = 0;
+        loop {
+            let docs = self.catalog.sample(after, MISSING_CHECK_PAGE).await?;
+            let Some(last) = docs.iter().map(|d| d.id).max() else { break };
+            let rels: Vec<String> = docs.into_iter().flat_map(|d| d.files.into_iter().map(|(rel, _)| rel)).collect();
+            let root = self.media_root.clone();
+            let missing = tokio::task::spawn_blocking(move || {
+                rels.into_iter()
+                    .filter(|rel| matches!(std::fs::symlink_metadata(root.join(rel)), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            for rel in missing {
+                if !self.pending.contains_key(&rel) {
+                    self.note_change(rel, now);
+                    noted += 1;
+                }
+            }
+            if last <= after {
+                break;
+            }
+            after = last;
+        }
+        Ok(noted)
     }
 
     /// Sampling: fully hash `sample_files` documents (rotating over all IDs).
@@ -468,7 +722,8 @@ impl Engine {
                 let sha = tokio::task::spawn_blocking(move || sha256_file(&abs)).await;
                 let bad = match sha {
                     Ok(Ok(s)) => !s.eq_ignore_ascii_case(&want),
-                    Ok(Err(e)) => e.kind() == std::io::ErrorKind::NotFound,
+                    // missing or unreadable: evaluate() decides (deleted / could not be read)
+                    Ok(Err(_)) => true,
                     Err(_) => false,
                 };
                 if bad {
@@ -656,6 +911,266 @@ mod tests {
         r.changed.sort();
         assert_eq!(r.changed, vec!["documents/originals/a.pdf", "documents/originals/c.pdf.locked"]);
         assert_eq!(r.removed, 1);
+    }
+
+    fn cfg() -> GuardConfig {
+        GuardConfig { grace_secs: 0, ..GuardConfig::from_lookup(|_| None) }
+    }
+
+    /// Reporter whose first `fail` stores fail.
+    #[derive(Default)]
+    struct FlakyReporter {
+        fail: std::sync::atomic::AtomicUsize,
+        stored: std::sync::Mutex<Vec<Finding>>,
+    }
+
+    impl Reporter for FlakyReporter {
+        fn finding<'a>(&'a self, f: &'a Finding) -> BoxFuture<'a, Result<(), String>> {
+            let failing = self
+                .fail
+                .try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if !failing && let Ok(mut g) = self.stored.lock() {
+                g.push(f.clone());
+            }
+            Box::pin(async move { if failing { Err("database unavailable".to_string()) } else { Ok(()) } })
+        }
+        fn trigger(&self, _files: usize, _window: i64) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn is_triggered(&self) -> bool {
+            false
+        }
+    }
+
+    /// Reporter whose first `fail` switches to read-only mode fail.
+    #[derive(Default)]
+    struct AlarmReporter {
+        fail: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+        on: std::sync::atomic::AtomicBool,
+    }
+
+    impl Reporter for AlarmReporter {
+        fn finding<'a>(&'a self, _f: &'a Finding) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn trigger(&self, _files: usize, _window: i64) -> BoxFuture<'_, Result<(), String>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.calls.fetch_add(1, SeqCst);
+            let failing = self.fail.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+            if !failing {
+                self.on.store(true, SeqCst);
+            }
+            Box::pin(async move { if failing { Err("database unavailable".to_string()) } else { Ok(()) } })
+        }
+        fn is_triggered(&self) -> bool {
+            self.on.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Lean proof Guard.lean, finding G1: the threshold is reached but switching to read-only
+    /// mode fails; no further finding arrives. The alarm is raised by the next step anyway.
+    #[tokio::test]
+    async fn failed_alarm_is_retried_without_a_new_finding() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let rep = Arc::new(AlarmReporter::default());
+        rep.fail.store(1, SeqCst);
+        let mut e = Engine::new(PathBuf::from("."), GuardConfig { threshold: 2, ..cfg() }, Arc::new(MemoryCatalog::default()), rep.clone());
+        let f = |p: &str| Finding { path: p.into(), reason: Reason::Modified, detail: "x".into() };
+        let t0 = Instant::now();
+        assert!(!e.record(f("documents/originals/a.pdf"), t0).await.triggered);
+        // threshold reached, the switch fails
+        assert!(!e.record(f("documents/originals/b.pdf"), t0).await.triggered);
+        assert!(e.alarm_due() && !rep.is_triggered());
+        // nothing new happens: the next step raises the alarm
+        let s = e.process_due(t0 + Duration::from_secs(2)).await;
+        assert!(s.triggered && rep.is_triggered() && !e.alarm_due());
+        // exactly once
+        assert!(!e.process_due(t0 + Duration::from_secs(4)).await.triggered);
+        assert_eq!(rep.calls.load(SeqCst), 2);
+    }
+
+    /// Regression: the finding was marked as reported before it was stored; after a failed
+    /// store it stayed suppressed for 24 h. Now only a stored finding is suppressed that long.
+    #[tokio::test]
+    async fn failed_store_does_not_suppress_the_finding_for_a_day() {
+        let rep = Arc::new(FlakyReporter::default());
+        rep.fail.store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut e = Engine::new(PathBuf::from("."), cfg(), Arc::new(MemoryCatalog::default()), rep.clone());
+        let f = Finding { path: "documents/originals/a.pdf".into(), reason: Reason::Modified, detail: "x".into() };
+        let t0 = Instant::now();
+        e.record(f.clone(), t0).await;
+        assert!(rep.stored.lock().unwrap().is_empty());
+        // retried after the short delay, then stored
+        e.record(f.clone(), t0 + Duration::from_secs(301)).await;
+        assert_eq!(rep.stored.lock().unwrap().len(), 1);
+        // stored: suppressed now
+        let s = e.record(f.clone(), t0 + Duration::from_secs(3600)).await;
+        assert_eq!(s.findings, 0);
+        assert_eq!(rep.stored.lock().unwrap().len(), 1);
+    }
+
+    /// PR-282: a finding whose storing failed is stored later by itself, although the file
+    /// does not change again; it is counted when it is stored, and only once in the window.
+    #[tokio::test]
+    async fn failed_store_is_retried_without_a_new_change() {
+        let rep = Arc::new(FlakyReporter::default());
+        rep.fail.store(2, std::sync::atomic::Ordering::SeqCst);
+        let mut e = Engine::new(PathBuf::from("."), cfg(), Arc::new(MemoryCatalog::default()), rep.clone());
+        let f = Finding { path: "documents/originals/a.pdf".into(), reason: Reason::Deleted, detail: "x".into() };
+        let t0 = Instant::now();
+        let s = e.record(f, t0).await;
+        assert_eq!((s.findings, e.unsaved(), e.window.len()), (0, 1, 1));
+        // not due yet
+        assert_eq!(e.process_due(t0 + Duration::from_secs(10)).await.findings, 0);
+        // due, the store still fails: kept
+        assert_eq!(e.process_due(t0 + REPORT_RETRY).await.findings, 0);
+        assert_eq!(e.unsaved(), 1);
+        // due again, stored now
+        let s = e.process_due(t0 + REPORT_RETRY * 2).await;
+        assert_eq!((s.findings, e.unsaved(), e.window.len()), (1, 0, 1));
+        assert_eq!(rep.stored.lock().unwrap().len(), 1);
+        // and suppressed like any stored finding
+        assert_eq!(e.process_due(t0 + REPORT_RETRY * 3).await.findings, 0);
+        assert_eq!(rep.stored.lock().unwrap().len(), 1);
+    }
+
+    /// PR-162: files that vanished without a file system event are found by the review via
+    /// the catalogue and reported by name.
+    #[tokio::test]
+    async fn scan_reports_vanished_catalogued_files() {
+        let t = tempfile::tempdir().unwrap();
+        let o = t.path().join("documents/originals");
+        std::fs::create_dir_all(&o).unwrap();
+        let cat = Arc::new(MemoryCatalog::default());
+        for (i, name) in ["a.pdf", "b.pdf", "c.pdf"].iter().enumerate() {
+            std::fs::write(o.join(name), format!("%PDF-1.7 {name}")).unwrap();
+            let sum = sha256_file(&o.join(name)).unwrap();
+            cat.originals.lock().unwrap().insert(name.to_string(), Expected { doc_id: i as i64 + 1, checksum: Some(sum) });
+        }
+        let rep = Arc::new(MemoryReporter::default());
+        let mut e = Engine::new(t.path().to_path_buf(), cfg(), cat.clone(), rep.clone());
+        let now = Instant::now();
+        e.scan(now).await;
+        assert_eq!(e.pending(), 0);
+        std::fs::remove_file(o.join("b.pdf")).unwrap();
+        // removed by PaperRust itself (trash emptied): no longer in the catalogue
+        std::fs::remove_file(o.join("c.pdf")).unwrap();
+        cat.originals.lock().unwrap().remove("c.pdf");
+        let r = e.scan(now).await;
+        assert_eq!((r.removed, e.pending()), (2, 1));
+        let s = e.process_due(now).await;
+        assert_eq!(s.findings, 1);
+        let g = rep.findings.lock().unwrap();
+        assert_eq!((g[0].path.as_str(), g[0].reason), ("documents/originals/b.pdf", Reason::Deleted));
+    }
+
+    /// PR-162: an incomplete review names what it could not read and keeps the last state
+    /// for it instead of replacing the state by the smaller one.
+    #[test]
+    fn incomplete_scan_keeps_the_previous_state() {
+        let t = tempfile::tempdir().unwrap();
+        let o = t.path().join("documents/originals");
+        std::fs::create_dir_all(&o).unwrap();
+        std::fs::write(o.join("a.pdf"), b"%PDF-1").unwrap();
+        std::fs::write(o.join("b.pdf"), b"%PDF-2").unwrap();
+        let mut s = Snapshot::default();
+        assert_eq!(s.scan(t.path(), true).files, 2);
+        // the documents folder is gone (not mounted): incomplete, nothing forgotten
+        let moved = t.path().join("away");
+        std::fs::rename(t.path().join("documents"), &moved).unwrap();
+        let r = s.scan(t.path(), false);
+        assert_eq!((r.files, r.removed, r.unreadable.len(), s.len()), (0, 2, 1, 2));
+        // back again: complete, no changes, nothing reported as new
+        std::fs::rename(&moved, t.path().join("documents")).unwrap();
+        let r = s.scan(t.path(), false);
+        assert_eq!((r.files, r.changed.len(), r.removed, r.unreadable.len()), (2, 0, 0, 0));
+        // a fresh installation without the folder is not an error
+        let empty = tempfile::tempdir().unwrap();
+        let r = Snapshot::default().scan(empty.path(), true);
+        assert_eq!((r.files, r.unreadable.len()), (0, 0));
+    }
+
+    /// Hold a file so that reading it fails (Windows: no sharing; Unix: no permissions).
+    /// Returns `None` if that is not possible here (e.g. running as root).
+    fn lock_file(p: &Path) -> Option<Box<dyn std::any::Any>> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new().read(true).share_mode(0).open(p).ok()?;
+            Some(Box::new(f))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).ok()?;
+            if std::fs::File::open(p).is_ok() {
+                return None;
+            }
+            Some(Box::new(()))
+        }
+    }
+
+    /// Regression: a read error on a file the database expects was "no finding" and the path
+    /// had already left the waiting list.
+    #[tokio::test]
+    async fn unreadable_expected_file_is_a_finding() {
+        let t = tempfile::tempdir().unwrap();
+        let o = t.path().join("documents/originals");
+        std::fs::create_dir_all(&o).unwrap();
+        std::fs::write(o.join("a.pdf"), b"%PDF-1.7 test").unwrap();
+        let cat = Arc::new(MemoryCatalog::default());
+        cat.originals.lock().unwrap().insert("a.pdf".into(), Expected { doc_id: 7, checksum: Some("00".repeat(32)) });
+        let rep = Arc::new(MemoryReporter::default());
+        let mut e = Engine::new(t.path().to_path_buf(), cfg(), cat, rep.clone());
+        let Some(guard) = lock_file(&o.join("a.pdf")) else {
+            eprintln!("cannot make the file unreadable here; test skipped");
+            return;
+        };
+        let now = Instant::now();
+        e.note_change("documents/originals/a.pdf".into(), now);
+        let s = e.process_due(now).await;
+        drop(guard);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(o.join("a.pdf"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(s.findings, 1);
+        let g = rep.findings.lock().unwrap();
+        assert_eq!(g[0].reason, Reason::Modified);
+        assert!(g[0].detail.contains("could not be read"), "{}", g[0].detail);
+    }
+
+    /// Catalog that fails a number of times (database briefly unavailable).
+    struct FailingCatalog(std::sync::atomic::AtomicUsize);
+
+    impl Catalog for FailingCatalog {
+        fn lookup<'a>(&'a self, _area: Area, _rel: &'a str) -> BoxFuture<'a, Result<Option<Expected>, String>> {
+            let fail =
+                self.0.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+            Box::pin(async move { if fail { Err("db down".to_string()) } else { Ok(Some(Expected { doc_id: 3, checksum: None })) } })
+        }
+        fn sample(&self, _after: i64, _n: i64) -> BoxFuture<'_, Result<Vec<SampleDoc>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// A failed evaluation keeps the path pending; the retry then finds the missing file.
+    #[tokio::test]
+    async fn failed_evaluation_stays_pending() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("documents/originals")).unwrap();
+        let rep = Arc::new(MemoryReporter::default());
+        let mut e = Engine::new(t.path().to_path_buf(), cfg(), Arc::new(FailingCatalog(1.into())), rep.clone());
+        let now = Instant::now();
+        e.note_change("documents/originals/gone.pdf".into(), now);
+        let s = e.process_due(now).await;
+        assert_eq!((s.findings, e.pending()), (0, 1));
+        let s = e.process_due(now + Duration::from_secs(RETRY_MIN_SECS)).await;
+        assert_eq!((s.findings, e.pending()), (1, 0));
+        assert_eq!(rep.findings.lock().unwrap()[0].reason, Reason::Deleted);
     }
 
     #[test]

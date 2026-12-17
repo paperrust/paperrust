@@ -493,8 +493,8 @@ async fn worker_ids(
     let mut conn = sqlx::PgConnection::connect_with(&opts).await?;
     let mut tx = conn.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
-    sqlx::query(&format!("SET TRANSACTION SNAPSHOT '{snap}'")).execute(&mut *tx).await?;
-    let ids: Vec<i64> = sqlx::query_scalar_with::<_, i64, _>(&sql, values).fetch_all(&mut *tx).await?;
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("SET TRANSACTION SNAPSHOT '{snap}'"))).execute(&mut *tx).await?;
+    let ids: Vec<i64> = sqlx::query_scalar_with::<_, i64, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let _ = conn.close().await;
     Ok(ids)
@@ -586,7 +586,7 @@ async fn build_with(
         Some(v) => v,
         None => {
             let (sql, values) = range_query(layout, fold, c, lookup, value, (None, None));
-            sqlx::query_scalar_with::<_, i64, _>(&sql, values).fetch_all(&mut *tx).await?
+            sqlx::query_scalar_with::<_, i64, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *tx).await?
         }
     };
     tx.commit().await?;

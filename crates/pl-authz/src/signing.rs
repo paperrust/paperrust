@@ -81,12 +81,14 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
 const B62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /// `signing.b62_encode`.
-pub fn b62_encode(mut n: i64) -> String {
+pub fn b62_encode(n: i64) -> String {
     if n == 0 {
         return "0".into();
     }
     let sign = if n < 0 { "-" } else { "" };
-    n = n.abs();
+    // `unsigned_abs`: `i64::MIN.abs()` overflows (panic with overflow checks, otherwise it stays
+    // negative and the digits were dropped, giving "-" which decodes to 0).
+    let mut n = n.unsigned_abs();
     let mut out = Vec::new();
     while n > 0 {
         out.push(B62[(n % 62) as usize]);
@@ -297,6 +299,18 @@ mod tests {
             assert_eq!(b62_decode(&b62_encode(n)), Some(n));
         }
         assert_eq!(b62_encode(1_700_000_000), "1r31eq");
+    }
+
+    /// Lean proof `Authz.lean` (finding A1): the smallest `i64` has no positive counterpart;
+    /// it must be encoded with all its digits instead of panicking or giving "-".
+    #[test]
+    fn b62_encode_of_smallest_i64() {
+        assert_eq!(b62_encode(i64::MIN), "-AzL8n0Y58m8");
+        assert_eq!(b62_encode(i64::MAX), "AzL8n0Y58m7");
+        assert_eq!(b62_decode(&b62_encode(i64::MAX)), Some(i64::MAX));
+        assert_eq!(b62_decode(&b62_encode(-i64::MAX)), Some(-i64::MAX));
+        // the magnitude 2^63 does not fit into the decoder's i64: rejected, never a wrong number
+        assert_eq!(b62_decode(&b62_encode(i64::MIN)), None);
     }
 
     #[test]

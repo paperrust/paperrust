@@ -285,7 +285,8 @@ async fn token_view_other_methods_and_throttle() {
     // throttle keys in process memory (no database in these tests)
     state.keep_guarded_keys_local();
     let app = start_with(pl_auth_api::routes(), state).await;
-    // own throttle bucket (DRF get_ident: X-Forwarded-For without NUM_PROXIES)
+    // The header no longer selects the bucket (pl-auth-api `client_ident`: X-Forwarded-For counts
+    // only behind a trusted proxy); the bucket is the peer, fresh per test state.
     let h = [("x-forwarded-for", "10.77.0.1")];
     let (s, hd, b) = send(app, Method::OPTIONS, "/api/token/", &h, Body::empty()).await;
     assert_eq!(s, StatusCode::OK);

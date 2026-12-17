@@ -52,7 +52,7 @@ async fn pool() -> PgPool {
     sqlx::query("SELECT pg_advisory_xact_lock(4242)").execute(&mut *tx).await.unwrap();
     sqlx::raw_sql(PAPERLESSTASK_DDL).execute(&mut *tx).await.unwrap();
     for (_, sql) in pl_queue::migrations::ALL {
-        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(*sql).execute(&mut *tx).await.unwrap();
     }
     tx.commit().await.unwrap();
     pool
@@ -412,9 +412,14 @@ async fn crashed_worker_task_is_redelivered_and_fenced() {
     });
     let (stop1, h1) = start(&pool, slow, cfg(&q, &[("PAPERRUST_WORKER_NAME", "dies")]));
     let p = pool.clone();
+    // Wait for the handler itself, not only the `running` state: the claim sets `running` before
+    // mark_started/handler start, so aborting right then could kill the worker before the first run
+    // (flaky `runs == 1`).
+    let r0 = runs.clone();
     wait_for("running", 10, || {
         let p = p.clone();
-        async move { queue_state(&p, id3).await == "running" }
+        let r0 = r0.clone();
+        async move { queue_state(&p, id3).await == "running" && *r0.lock().unwrap() >= 1 }
     })
     .await;
     h1.abort(); // hard crash: no release, no heartbeat any more
@@ -825,4 +830,227 @@ async fn beat_reserves_each_slot_once_across_processes() {
     }
     assert_eq!(due, 1);
     sqlx::query("DELETE FROM paperrust_beat_state WHERE name = $1").bind(&entry.name).execute(&pool).await.unwrap();
+}
+
+/// Queue that always fails to enqueue (also in a transaction).
+struct DownQueue;
+impl TaskQueue for DownQueue {
+    fn enqueue<'a>(
+        &'a self,
+        _n: &'a str,
+        _k: Map<String, Value>,
+        _o: EnqueueOptions,
+    ) -> futures::future::BoxFuture<'a, Result<Uuid, pl_queue::QueueError>> {
+        Box::pin(async { Err(pl_queue::QueueError::Invalid("queue down".into())) })
+    }
+    fn status(&self, _id: Uuid) -> futures::future::BoxFuture<'_, Result<Option<pl_queue::TaskInfo>, pl_queue::QueueError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Regression: the beat records a run only together with a successful enqueue (same transaction
+/// for PgQueue); after an enqueue error the slot is still due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs PAPERRUST_QUEUE_TEST_DATABASE_URL (own test database)"]
+async fn beat_records_run_only_with_enqueue() {
+    let pool = pool().await;
+    let store = PgBeatStore::new(pool.clone());
+    let queue = PgQueue::new(pool.clone(), 3);
+    let entry = BeatEntry {
+        name: format!("test entry {}", Uuid::new_v4()),
+        task: "documents.tasks.train_classifier".into(),
+        schedule: Crontab::from_paperless("5 */1 * * *").unwrap(),
+        expires: 3540.0,
+        headers: Map::new(),
+    };
+    let tz: chrono_tz::Tz = "UTC".parse().unwrap();
+    let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+    assert!(store.run_due(&entry, t("2024-01-01T10:00:00Z"), tz, &queue).await.unwrap().0.is_none());
+    let (sent, _) = store.run_due(&entry, t("2024-01-01T10:05:01Z"), tz, &DownQueue).await.unwrap();
+    assert!(matches!(sent, Some(Err(_))));
+    let count: i32 = sqlx::query_scalar("SELECT total_run_count FROM paperrust_beat_state WHERE name = $1")
+        .bind(&entry.name)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "failed enqueue is not recorded");
+    let (sent, _) = store.run_due(&entry, t("2024-01-01T10:05:03Z"), tz, &queue).await.unwrap();
+    let id = sent.unwrap().unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM paperrust_task_queue WHERE task_id = $1")
+        .bind(id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let count: i32 = sqlx::query_scalar("SELECT total_run_count FROM paperrust_beat_state WHERE name = $1")
+        .bind(&entry.name)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(store.run_due(&entry, t("2024-01-01T10:06:00Z"), tz, &queue).await.unwrap().0.is_none());
+    sqlx::query("DELETE FROM paperrust_beat_state WHERE name = $1").bind(&entry.name).execute(&pool).await.unwrap();
+}
+
+/// Audit PR-114: finished members of a chord that is still open survive the purge, however old
+/// they are; the body then gets the results of all members in order. After the chord is finished
+/// the same rows are purged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PAPERRUST_QUEUE_TEST_DATABASE_URL (own test database)"]
+async fn purge_keeps_results_of_open_chords() {
+    let pool = pool().await;
+    let q = qname();
+    let queue = PgQueue::new(pool.clone(), 3);
+    let got: Calls = Arc::default();
+    let g = got.clone();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate2 = gate.clone();
+    let handlers = Handlers::new()
+        .register("test.part", move |ctx: TaskContext| {
+            let gate = gate2.clone();
+            async move {
+                let i = ctx.kwargs.get("i").and_then(Value::as_i64).unwrap_or(0);
+                if i == 2 {
+                    // the late last member
+                    gate.notified().await;
+                }
+                Ok(json!(i * 10))
+            }
+        })
+        .register("test.body", move |ctx: TaskContext| {
+            let g = g.clone();
+            async move {
+                g.lock().unwrap().push(("body".to_string(), ctx.args.clone()));
+                Ok(Value::Null)
+            }
+        });
+    let mut q_opts = Signature::default().options;
+    q_opts.queue = Some(q.clone());
+    let sig = |task: &str, k: Value| Signature { options: q_opts.clone(), ..Signature::new(task, kw(k)) };
+    let group = queue
+        .enqueue_chord((0..3).map(|i| sig("test.part", json!({"i": i}))).collect(), sig("test.body", json!({})), None)
+        .await
+        .unwrap();
+    let (stop, h) = start(&pool, handlers, cfg(&q, &[("PAPERLESS_TASK_WORKERS", "3")]));
+    let (p2, gid) = (pool.clone(), group.to_string());
+    wait_for("two members done", 20, || {
+        let (p, gid) = (p2.clone(), gid.clone());
+        async move {
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM paperrust_task_queue WHERE group_id = $1 AND state = 'done'")
+                .bind(gid)
+                .fetch_one(&p)
+                .await
+                .unwrap();
+            n == 2
+        }
+    })
+    .await;
+    // The retention of the finished members has long passed.
+    sqlx::query("UPDATE paperrust_task_queue SET finished_at = now() - interval '2 hours' WHERE group_id = $1 AND state = 'done'")
+        .bind(group.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    queue.purge_finished(3600.0).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM paperrust_task_queue WHERE group_id = $1")
+        .bind(group.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 3, "members of an open chord must not be purged");
+    gate.notify_one();
+    let g2 = got.clone();
+    wait_for("body", 20, || {
+        let g = g2.clone();
+        async move { !g.lock().unwrap().is_empty() }
+    })
+    .await;
+    stop.send(true).unwrap();
+    h.await.unwrap();
+    assert_eq!(got.lock().unwrap()[0].1, vec![json!([0, 10, 20])]);
+    // Finished chord, retention passed: now the members go.
+    sqlx::query("UPDATE paperrust_task_queue SET finished_at = now() - interval '2 hours' WHERE group_id = $1")
+        .bind(group.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE paperrust_task_group SET finished_at = now() - interval '2 hours' WHERE group_id = $1")
+        .bind(group.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    queue.purge_finished(3600.0).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM paperrust_task_queue WHERE group_id = $1")
+        .bind(group.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// Audit PR-205: many concurrent "enqueue unless waiting" for the same task and arguments leave
+/// exactly one waiting task; other arguments get their own; after the task was claimed a new one
+/// is enqueued again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PAPERRUST_QUEUE_TEST_DATABASE_URL (own test database)"]
+async fn enqueue_unless_waiting_is_atomic() {
+    let pool = pool().await;
+    let q = qname();
+    let queue = PgQueue::new(pool.clone(), 3);
+    let one = |id: i64| EnqueueOptions { args: vec![json!(id)], ..opts(&q) };
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (queue, o) = (queue.clone(), one(7));
+        set.spawn(async move { queue.enqueue_unless_waiting("test.index", Map::new(), o).await.unwrap() });
+    }
+    let mut enqueued = 0;
+    while let Some(r) = set.join_next().await {
+        enqueued += usize::from(r.unwrap().is_some());
+    }
+    assert_eq!(enqueued, 1);
+    assert!(queue.enqueue_unless_waiting("test.index", Map::new(), one(8)).await.unwrap().is_some());
+    assert!(queue.enqueue_unless_waiting("test.index", Map::new(), one(8)).await.unwrap().is_none());
+    // via the trait object as well
+    let dynq: Arc<dyn TaskQueue> = Arc::new(queue.clone());
+    assert!(dynq.enqueue_unless_waiting("test.index", Map::new(), one(7)).await.unwrap().is_none());
+    // A claimed (running) task no longer counts as waiting.
+    let jobs = queue.claim("w", std::slice::from_ref(&q), None, 10, 30.0).await.unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(queue.enqueue_unless_waiting("test.index", Map::new(), one(7)).await.unwrap().is_some());
+}
+
+/// Audit PR-115: lease bounds come from the database clock, so a worker whose own clock is far
+/// off neither gets a shorter lease nor reaps a live one. (The statements no longer take a host
+/// time for `locked_until`; here the stored value is compared with the database clock.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs PAPERRUST_QUEUE_TEST_DATABASE_URL (own test database)"]
+async fn lease_end_is_database_time() {
+    let pool = pool().await;
+    let q = qname();
+    let queue = PgQueue::new(pool.clone(), 3);
+    let id = queue.enqueue("test.lease", Map::new(), opts(&q)).await.unwrap();
+    let jobs = queue.claim("w", std::slice::from_ref(&q), None, 1, 30.0).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let left = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, f64>(
+            "SELECT extract(epoch FROM locked_until - clock_timestamp())::float8 FROM paperrust_task_queue WHERE task_id = $1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let l = left(pool.clone()).await;
+    assert!(l > 25.0 && l <= 30.0, "lease left after claim: {l}");
+    assert_eq!(queue.heartbeat(&jobs[0], 60.0).await.unwrap(), Heartbeat::Ok);
+    let l = left(pool.clone()).await;
+    assert!(l > 55.0 && l <= 60.0, "lease left after heartbeat: {l}");
+    // A live lease is not reaped; one that ended on the database clock is.
+    assert!(!queue.reap_expired_leases().await.unwrap().requeued.contains(&id.to_string()));
+    sqlx::query("UPDATE paperrust_task_queue SET locked_until = clock_timestamp() - interval '1 second' WHERE task_id = $1")
+        .bind(id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(queue.reap_expired_leases().await.unwrap().requeued.contains(&id.to_string()));
 }

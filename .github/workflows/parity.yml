@@ -5,7 +5,8 @@
 #     worker – tasks are not executed, as in the Windows reference)
 #   - PostgreSQL 18 and Valkey as containers, bound to 127.0.0.1 only
 #   - deterministic test data from reference/seed.py, full-text index, snapshot for write cases
-# Then PaperRust (debug build) runs standalone next to it on :8080 (Valkey only serves the reference)
+# Then PaperRust (debug build) runs standalone next to it on :8080 (Valkey only serves the reference),
+# on its own migrated copy of the seeded database (paperless_b; Django keeps the plain v3.4.2 schema),
 # and the harness compares A (Django) with B (PaperRust): tests/parity/harness/run_parity.py.
 #
 # Differences to the Windows reference (reference/README.md): Linux instead of Windows (paths,
@@ -50,9 +51,39 @@ jobs:
         run: cargo build --locked -p pl-server --bin paperrust
       - name: Start reference (paperless-ngx v3.4.2 + PostgreSQL 18 + Valkey)
         run: bash scripts/parity-reference-docker.sh up
+      # The reference database has the plain Django schema. PaperRust refuses to start on a database
+      # with open PaperRust migrations, and migrating the shared database would change what Django
+      # runs on. So B gets its own copy (paperless_b, made from the read-only snapshot), migrated with
+      # `paperrust manage migrate`; a migrated snapshot (paperless_b_snapshot) serves the write reset.
+      - name: Own migrated database for PaperRust (B)
+        run: |
+          eval "$(bash scripts/parity-reference-docker.sh env)"
+          mkdir -p results/logs
+          psql_super() { docker exec -i prref-db psql -v ON_ERROR_STOP=1 -q -U postgres -d postgres "$@"; }
+          psql_super -c "CREATE DATABASE paperless_b OWNER paperless TEMPLATE paperless_snapshot STRATEGY FILE_COPY;"
+          export PAPERLESS_DBNAME=paperless_b
+          PAPERRUST_DATAMODEL_BACKUP=off target/debug/paperrust manage migrate --no-input > results/logs/parity-b-migrate.log 2>&1 \
+            || { tail -n 50 results/logs/parity-b-migrate.log; exit 1; }
+          tail -n 5 results/logs/parity-b-migrate.log
+          psql_super -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='paperless_b' AND pid <> pg_backend_pid();" >/dev/null
+          psql_super -c "CREATE DATABASE paperless_b_snapshot OWNER paperless TEMPLATE paperless_b STRATEGY FILE_COPY;" \
+            -c "ALTER DATABASE paperless_b_snapshot WITH ALLOW_CONNECTIONS false;"
+          # Write reset for both sides: the reference (database paperless + files) as before, then B's
+          # database from its migrated snapshot.
+          cat > results/logs/parity-reset.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          bash "$(dirname "${BASH_SOURCE[0]}")/../../scripts/parity-reference-docker.sh" reset
+          psql_super() { docker exec -i prref-db psql -v ON_ERROR_STOP=1 -q -U postgres -d postgres "$@"; }
+          psql_super -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='paperless_b' AND pid <> pg_backend_pid();" >/dev/null
+          psql_super -c "DROP DATABASE IF EXISTS paperless_b WITH (FORCE);" \
+            -c "CREATE DATABASE paperless_b OWNER paperless TEMPLATE paperless_b_snapshot STRATEGY WAL_LOG;"
+          echo "[reset] paperless_b restored"
+          EOF
       - name: Start PaperRust (B)
         run: |
           eval "$(bash scripts/parity-reference-docker.sh env)"
+          export PAPERLESS_DBNAME=paperless_b
           mkdir -p results/logs
           nohup target/debug/paperrust serve > results/logs/parity-b.log 2>&1 < /dev/null &
           echo $! > results/logs/parity-b.pid
@@ -68,6 +99,8 @@ jobs:
           IN_WRITES: ${{ inputs.writes }}
         run: |
           eval "$(bash scripts/parity-reference-docker.sh env)"
+          # reset of both databases (see "Own migrated database for PaperRust (B)")
+          export PARITY_RESET_CMD="bash $GITHUB_WORKSPACE/results/logs/parity-reset.sh"
           args=(--results-dir results/parity/ci)
           if [[ -n "$IN_CRATE" ]]; then args+=(--crate "$IN_CRATE"); fi
           if [[ "$IN_WRITES" != "true" ]]; then args+=(--no-write); fi

@@ -25,7 +25,7 @@
   import InputText from '../input/text/InputText.svelte'
   import InputPassword from '../input/password/InputPassword.svelte'
   import ConfirmButton from '../confirm-button/ConfirmButton.svelte'
-  import { confirmMismatch, logoutUrl, profilePayload, qrSvgDataUrl, type ProfileForm } from './profile-edit'
+  import { confirmMismatch, credentialsDenied, logoutUrl, profilePayload, qrSvgDataUrl, type ProfileForm } from './profile-edit'
 
   let { modal }: { modal: ModalRef<any> } = $props()
 
@@ -94,7 +94,8 @@
       }
       modal.close()
     } catch (err) {
-      toastService.showError(t('dialog.profile.save_failed'), err)
+      // PR-057: signed in with a device token, the password cannot be changed (403, nothing was saved)
+      toastService.showError(t(credentialsDenied(err, passwordChanged) ? 'dialog.profile.device_token_denied' : 'dialog.profile.save_failed'), err)
       error = err instanceof ApiError ? (err.body as Record<string, any>) : undefined
       networkActive = false
     }
@@ -104,7 +105,8 @@
     try {
       form.auth_token = await profileGenerateAuthToken()
     } catch (err) {
-      toastService.showError(t('dialog.profile.token_failed'), err)
+      // PR-057: a device token cannot rotate the permanent API token (403)
+      toastService.showError(t(credentialsDenied(err, true) ? 'dialog.profile.device_token_denied' : 'dialog.profile.token_failed'), err)
     }
   }
 
@@ -114,6 +116,7 @@
     } catch {}
   }
   function copyAuthToken() {
+    if (!form.auth_token) return // none yet, or not shown to a device sign-in (auth_token: null)
     copyText(form.auth_token ?? '')
     copied = true
     setTimeout(() => (copied = false), 3000)
@@ -217,7 +220,7 @@
           <div class="position-relative">
             <div class="input-group">
               <input type="text" class="form-control" id="profile-auth-token" value={form.auth_token} readonly>
-              <button type="button" class="btn btn-outline-secondary" onclick={copyAuthToken} title={t('common.copy')}>
+              <button type="button" class="btn btn-outline-secondary" onclick={copyAuthToken} title={t('common.copy')} disabled={!form.auth_token}>
                 {#if !copied}
                   <pngx-bs-icon width="1em" height="1em" name="clipboard-fill">{@html icon('clipboard-fill', '1em', '1em')}</pngx-bs-icon>
                 {/if}

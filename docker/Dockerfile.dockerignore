@@ -36,3 +36,37 @@ paperrust.conf
 **/*.exe
 **/*.pdb
 **/__pycache__
+
+# Local application data. The compose files next to this Dockerfile bind-mount ./data, ./media,
+# ./consume, ./export and ./pgdata, and a locally started server uses the same folder names in the
+# repository root: documents, the database and the generated secret key must never reach a builder.
+# Anchored paths only (no **/data): crates/*/data and crates/*/tests/data are build sources.
+data
+media
+consume
+export
+pgdata
+secrets
+scratchpad
+docker/data
+docker/media
+docker/consume
+docker/export
+docker/pgdata
+docker/secrets
+docker/nas/data
+docker/nas/media
+docker/nas/consume
+docker/nas/export
+docker/nas/pgdata
+**/.paperrust_secret_key
+**/initial-admin-password.txt
+**/*.creds
+
+# Not needed by any COPY: store templates (their data/ skeleton), fuzzing, tools, agent files
+packaging
+fuzz
+verification
+tools
+.claude
+.agents

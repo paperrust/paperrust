@@ -90,8 +90,9 @@ toml.workspace = true
 tokio-util.workspace = true
 async-compression.workspace = true
 mimalloc = { workspace = true, optional = true }
+# SQL text of pl-authz permission subqueries (upload lookups, status socket; audit PR-260/PR-261).
+sea-query.workspace = true
 
 [dev-dependencies]
-sea-query.workspace = true
 tokio-tungstenite.workspace = true
 tempfile.workspace = true

@@ -25,7 +25,7 @@ pub async fn document_content_type_id(conn: &mut PgConnection) -> Result<i32, Ap
         .and_where(Expr::col(Alias::new("model")).eq("document"))
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let (id,): (i32,) = sqlx::query_as_with(&sql, values).fetch_one(&mut *conn).await?;
+    let (id,): (i32,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *conn).await?;
     Ok(id)
 }
 
@@ -41,7 +41,33 @@ pub fn request_user_source(method: Option<pl_authz::authn::AuthMethod>) -> pl_co
     }
 }
 
-/// Does the middleware set the auditlog actor (`pl_core::client::audit_actor`)?
+/// Does the upstream middleware set the auditlog actor (`pl_core::client::audit_actor`)? Kept
+/// for comparisons with upstream; the write paths use [`records_audit_actor`].
 pub fn middleware_sets_actor(method: Option<pl_authz::authn::AuthMethod>) -> bool {
     pl_core::client::audit_actor(0, "", request_user_source(method)).0.is_some()
+}
+
+/// Is the authenticated user recorded as auditlog actor? Audit PR-374 (contract "Known
+/// differences"): always, whatever authenticated the request - a change made with a token or
+/// basic credentials stays attributable (`pl_core::client::audit_actor_attributed`; upstream
+/// leaves the actor NULL there). Never the credential itself, only user id and e-mail.
+pub fn records_audit_actor(_method: Option<pl_authz::authn::AuthMethod>) -> bool {
+    pl_core::client::audit_actor_attributed(0, "").0.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pl_authz::authn::AuthMethod;
+
+    /// PR-374: token and basic requests are attributed like session requests.
+    #[test]
+    fn every_authenticated_request_has_an_actor() {
+        for m in [Some(AuthMethod::Session), Some(AuthMethod::Token), Some(AuthMethod::Basic), None] {
+            assert!(records_audit_actor(m), "{m:?}");
+        }
+        // the upstream rule, for reference
+        assert!(middleware_sets_actor(Some(AuthMethod::Session)));
+        assert!(!middleware_sets_actor(Some(AuthMethod::Token)));
+    }
 }

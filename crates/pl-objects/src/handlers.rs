@@ -37,10 +37,13 @@ pub async fn list(state: &AppState, kind: Kind, auth: &AuthUser, ctx: &RequestCo
     // otherwise the counts are fetched for the shown objects only (same values, same filter).
     let in_query = listing::ordering_needs_counts(&terms);
     let counters = in_query && crate::counters::available(db).await;
-    let mut q = listing::select(kind, user, in_query, with_last && in_query, counters);
+    // PR-307: `ordering=last_correspondence` needs the value in the query even when the client did
+    // not ask for the field (upstream: FieldError → 500). It is then used for sorting only.
+    let annotate_last = in_query && (with_last || listing::orders_by_last_correspondence(&terms));
+    let mut q = listing::select(kind, user, in_query, annotate_last, counters);
     listing::apply_filters(&mut q, kind, &FilterData::Query(ctx.query.pairs()))?;
     listing::restrict_visible(&mut q, kind, user, kind.codename("view"));
-    listing::apply_ordering(&mut q, &terms, with_last && in_query)?;
+    listing::apply_ordering(&mut q, &terms, annotate_last)?;
 
     if kind == Kind::Tag {
         return tag_list(state, user, ctx, q, &terms, in_query).await;
@@ -51,12 +54,17 @@ pub async fn list(state: &AppState, kind: Kind, auth: &AuthUser, ctx: &RequestCo
     let page = req.resolve(count)?;
     let mut pq = q.clone();
     pq.limit(page.page_size).offset(page.offset());
-    let mut rows = listing::fetch(db, kind, &pq, in_query, with_last && in_query).await?;
+    let mut rows = listing::fetch(db, kind, &pq, in_query, annotate_last).await?;
     if !in_query {
         listing::fill_counts(db, kind, user, &mut rows, with_last).await?;
+    } else if !with_last {
+        // annotated for the ordering only: the field is not part of the answer
+        for r in &mut rows {
+            r.last_correspondence = None;
+        }
     }
     let all = if ctx.version().includes_all() {
-        Some(listing::fetch(db, kind, &q, in_query, with_last && in_query).await?.iter().map(|r| json!(r.id)).collect())
+        Some(listing::fetch(db, kind, &q, in_query, annotate_last).await?.iter().map(|r| json!(r.id)).collect())
     } else {
         None
     };
@@ -126,16 +134,14 @@ async fn tag_list(
         }
     }
 
-    let page_pks: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let batch = pl_authz::owned::get_permission_grantees(db, Kind::Tag.model(), &page_pks).await.map_err(drf::auth)?;
+    // Grantees of the page tags **and** of every child shown below them: `user_can_change` of a
+    // nested child has to match what the detail view and the write check say (PR-193; upstream's
+    // batch only covers the page rows and reports `false` for shared children).
+    let shown_pks = serialize::all_pks(&rows, Some(&children_map));
+    let batch: HashMap<i64, ObjectGrantees> =
+        pl_authz::owned::get_permission_grantees(db, Kind::Tag.model(), &shown_pks).await.map_err(drf::auth)?;
     let full_perms = drf::full_perms(ctx);
-    let grantees: HashMap<i64, ObjectGrantees> = if full_perms {
-        let pks = serialize::all_pks(&rows, Some(&children_map));
-        pl_authz::owned::get_permission_grantees(db, Kind::Tag.model(), &pks).await.map_err(drf::auth)?
-    } else {
-        HashMap::new()
-    };
-    let sctx = SerCtx { user, full_perms, change: ChangeSource::Batch(&batch), grantees: &grantees, children: Some(&children_map) };
+    let sctx = SerCtx { user, full_perms, change: ChangeSource::Batch(&batch), grantees: &batch, children: Some(&children_map) };
     let results = rows.iter().map(|r| serialize::serialize(Kind::Tag, r, &sctx)).collect();
     let all = if ctx.version().includes_all() {
         let src = if descendant_pks.is_empty() { &all_tags } else { &children_source };
@@ -183,10 +189,19 @@ pub async fn update(
     let user = objects::check_model_perm(auth, kind)?;
     let pk = objects::parse_pk(pk)?;
     let db = state.db();
-    let row = objects::get_object(db, kind, user, pk, false).await?;
+    let mut row = objects::get_object(db, kind, user, pk, false).await?;
     objects::check_object_perm(db, auth, kind, &row).await?;
     let data = drf::parse_body(ctx, body, kind, partial)?;
-    write::update(state, kind, user, ctx, meta, row, &data, partial).await
+    // PR-189: the write locks the row and works on what it finds then. If the owner changed since
+    // the permission check, that check is void: check again against the current row and retry.
+    for _ in 0..write::STALE_RETRIES {
+        if let write::Updated::Done(resp) = write::update(state, kind, user, ctx, meta, row, &data, partial).await? {
+            return Ok(resp);
+        }
+        row = objects::get_object(db, kind, user, pk, false).await?;
+        objects::check_object_perm(db, auth, kind, &row).await?;
+    }
+    Err(pl_core::ApiError::with_detail(axum::http::StatusCode::CONFLICT, "The object was changed by another request. Try again."))
 }
 
 /// DELETE.
@@ -224,7 +239,7 @@ macro_rules! kind_handlers {
                 client: ClientAddr,
                 body: Bytes,
             ) -> HResult {
-                let meta = AuditMeta::new(&ctx, &client, &auth);
+                let meta = AuditMeta::for_state(&s, &ctx, &client, &auth);
                 super::create(&s, $kind, &auth, &ctx, &meta, &body).await
             }
             pub async fn update(
@@ -235,7 +250,7 @@ macro_rules! kind_handlers {
                 Path(pk): Path<String>,
                 body: Bytes,
             ) -> HResult {
-                let meta = AuditMeta::new(&ctx, &client, &auth);
+                let meta = AuditMeta::for_state(&s, &ctx, &client, &auth);
                 super::update(&s, $kind, &auth, &ctx, &meta, &pk, &body, false).await
             }
             pub async fn partial_update(
@@ -246,7 +261,7 @@ macro_rules! kind_handlers {
                 Path(pk): Path<String>,
                 body: Bytes,
             ) -> HResult {
-                let meta = AuditMeta::new(&ctx, &client, &auth);
+                let meta = AuditMeta::for_state(&s, &ctx, &client, &auth);
                 super::update(&s, $kind, &auth, &ctx, &meta, &pk, &body, true).await
             }
             pub async fn destroy(
@@ -256,7 +271,7 @@ macro_rules! kind_handlers {
                 client: ClientAddr,
                 Path(pk): Path<String>,
             ) -> HResult {
-                let meta = AuditMeta::new(&ctx, &client, &auth);
+                let meta = AuditMeta::for_state(&s, &ctx, &client, &auth);
                 super::destroy(&s, $kind, &auth, &meta, &pk).await
             }
         }

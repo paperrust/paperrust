@@ -16,7 +16,7 @@ use pl_authz::{AuthUser, User};
 use pl_core::{ApiError, AppState, Drf, RequestContext};
 use serde_json::{Value, json};
 
-use crate::escl::{Client, ColorMode, ScanSettings, Source, normalize_base};
+use crate::escl::{Client, ColorMode, ScanSettings, Source, TlsTrust, normalize_base};
 use crate::job::{self, JobSpec};
 use crate::{mdns, smtp, store};
 
@@ -54,9 +54,22 @@ fn scan_error(e: crate::escl::ScanError) -> ApiError {
     let status = match e {
         crate::escl::ScanError::Busy => StatusCode::CONFLICT,
         crate::escl::ScanError::Unsupported(_) => StatusCode::BAD_REQUEST,
+        // the server itself has no room for another scan right now (PR-341)
+        crate::escl::ScanError::MemoryBudget(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
     };
     ApiError::json(status, json!({"code": e.code(), "detail": e.to_string()}))
+}
+
+/// Client for a stored scanner. An `https` scanner is only talked to with the certificate
+/// confirmed for it (PR-168); without one every request fails with `certificate_unconfirmed`.
+fn client_for(s: &store::Scanner) -> Result<Client, ApiError> {
+    let base = normalize_base(&s.base_url).map_err(ApiError::internal)?;
+    match &s.tls_fingerprint {
+        Some(fp) => Client::with_trust(base, TlsTrust::Pinned(fp.clone())),
+        None => Client::new(base),
+    }
+    .map_err(scan_error)
 }
 
 fn parse_id(s: &str) -> Result<i64, ApiError> {
@@ -96,6 +109,7 @@ pub async fn scanners_list(State(state): State<AppState>, ctx: RequestContext, a
                 v["base_url"] = json!(s.base_url);
                 v["uuid"] = json!(s.uuid);
                 v["created"] = json!(s.created);
+                v["tls_fingerprint"] = json!(s.tls_fingerprint);
             }
             v
         })
@@ -117,16 +131,28 @@ pub async fn scanners_create(
     };
     let base = normalize_base(url).map_err(|m| ApiError::validation(json!({"url": [m]})))?;
     let name = name_field(&v, "name", false)?;
-    let client = Client::new(base.clone()).map_err(scan_error)?;
+    // PR-168: registering is the administrator's confirmation of the device – the certificate
+    // an https scanner presents now is the one it is bound to from here on.
+    let client = Client::with_trust(base.clone(), TlsTrust::Capture).map_err(scan_error)?;
     let caps = client
         .capabilities()
         .await
         .map_err(|e| ApiError::validation(json!({"url": [format!("No eSCL scanner found at this address ({e}).")]})))?;
+    let fingerprint = if client.is_https() {
+        let Some(fp) = client.seen_fingerprint() else {
+            return Err(ApiError::validation(json!({"url": ["The scanner did not present a TLS certificate."]})));
+        };
+        Some(fp)
+    } else {
+        None
+    };
     let name = name.or_else(|| caps.make_and_model.clone()).unwrap_or_else(|| base.host_str().unwrap_or("Scanner").to_string());
     let name: String = name.chars().take(128).collect();
     let model: Option<String> = caps.make_and_model.as_ref().map(|m| m.chars().take(128).collect());
     let uuid: Option<String> = caps.uuid.as_ref().map(|m| m.chars().take(64).collect());
-    let Some(s) = store::insert_scanner(state.db(), &name, base.as_str(), uuid.as_deref(), model.as_deref(), u.id).await.map_err(db_err)?
+    let Some(s) = store::insert_scanner_pinned(state.db(), &name, base.as_str(), uuid.as_deref(), model.as_deref(), u.id, fingerprint.as_deref())
+        .await
+        .map_err(db_err)?
     else {
         return Err(ApiError::validation(json!({"url": ["This scanner is already known."]})));
     };
@@ -134,7 +160,12 @@ pub async fn scanners_create(
     Ok(Drf::created(json!(s)).indent(ctx.negotiation.indent).into_response())
 }
 
-/// PATCH /api/x-scan/scanners/{id}/ `{"name"}`
+/// PATCH /api/x-scan/scanners/{id}/ `{"name"?, "accept_certificate"?}`
+///
+/// `accept_certificate: true` (https scanners, PR-168): connect to the device once, and bind the
+/// scanner to the certificate it presents now – the administrator's confirmation after the
+/// device got a new certificate, or for a scanner registered before certificates were bound.
+/// `name` is required unless `accept_certificate` is given.
 pub async fn scanners_update(
     State(state): State<AppState>,
     ctx: RequestContext,
@@ -142,11 +173,37 @@ pub async fn scanners_update(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    require_superuser(&auth)?;
+    let u = require_superuser(&auth)?.clone();
     let id = parse_id(&id)?;
     let v = json_body(&body)?;
-    let Some(name) = name_field(&v, "name", true)? else { return Err(ApiError::not_found()) };
-    match store::rename_scanner(state.db(), id, &name).await.map_err(db_err)? {
+    let accept = match v.get("accept_certificate") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::validation(json!({"accept_certificate": ["Must be a valid boolean."]}))),
+    };
+    let name = name_field(&v, "name", !accept)?;
+    let mut out = None;
+    if accept {
+        let Some(s) = store::get_scanner(state.db(), id).await.map_err(db_err)? else { return Err(ApiError::not_found()) };
+        let base = normalize_base(&s.base_url).map_err(ApiError::internal)?;
+        let client = Client::with_trust(base, TlsTrust::Capture).map_err(scan_error)?;
+        if !client.is_https() {
+            return Err(ApiError::validation(json!({"accept_certificate": ["This scanner does not use https."]})));
+        }
+        client.capabilities().await.map_err(scan_error)?;
+        let Some(fp) = client.seen_fingerprint() else {
+            return Err(ApiError::validation(json!({"accept_certificate": ["The scanner did not present a TLS certificate."]})));
+        };
+        out = store::set_scanner_fingerprint(state.db(), id, &fp).await.map_err(db_err)?;
+        if out.is_none() {
+            return Err(ApiError::not_found());
+        }
+        tracing::info!(target: "paperrust.scan", user = u.id, scanner = id, "scanner certificate confirmed");
+    }
+    if let Some(name) = name {
+        out = store::rename_scanner(state.db(), id, &name).await.map_err(db_err)?;
+    }
+    match out {
         Some(s) => Ok(ok(&ctx, json!(s))),
         None => Err(ApiError::not_found()),
     }
@@ -173,8 +230,7 @@ pub async fn scanners_capabilities(
     require_add(&auth)?;
     let id = parse_id(&id)?;
     let Some(s) = store::get_scanner(state.db(), id).await.map_err(db_err)? else { return Err(ApiError::not_found()) };
-    let base = normalize_base(&s.base_url).map_err(ApiError::internal)?;
-    let client = Client::new(base).map_err(scan_error)?;
+    let client = client_for(&s)?;
     let caps = client.capabilities().await.map_err(scan_error)?;
     let status = client.status().await.ok();
     Ok(ok(
@@ -253,22 +309,43 @@ pub async fn jobs_create(State(state): State<AppState>, ctx: RequestContext, aut
     let Some(intake) = crate::intake::from_state(&state) else {
         return Err(ApiError::internal("no task queue configured"));
     };
-    let base = normalize_base(&s.base_url).map_err(ApiError::internal)?;
-    let client = Client::new(base).map_err(scan_error)?;
+    // PR-168: a changed certificate fails here, before a scan job exists
+    let client = client_for(&s)?;
     let caps = client.capabilities().await.map_err(scan_error)?;
     let settings = ScanSettings::resolve(&caps, source, color, resolution).map_err(scan_error)?;
-    let spec = JobSpec { scanner_id, client, settings, user_id: u.id, title, scratch: state.config().scratch_dir.clone(), intake };
+    let spec = JobSpec {
+        scanner_id,
+        client,
+        settings,
+        user_id: u.id,
+        title,
+        scratch: state.config().scratch_dir.clone(),
+        intake,
+        limits: job::Limits::from_env(),
+        handover: job::HandoverPolicy::default(),
+    };
     let job = job::registry().start(spec).map_err(scan_error)?;
     tracing::info!(target: "paperrust.scan", user = u.id, scanner = scanner_id, source = source.as_str(), "scan started");
     Ok(Drf::created(json!(job.view())).indent(ctx.negotiation.indent).into_response())
 }
 
+/// Text of the 404 for an unknown job. Jobs live only in the memory of the server process that
+/// started them, so the most likely cause is a restart (contract "Known differences").
+pub const JOB_UNKNOWN_DETAIL: &str =
+    "Scan job unknown. Scan jobs are kept in memory only; the server may have been restarted since the scan started.";
+
+/// 404 for an unknown job and – with the same body, so that existence does not leak – for a job
+/// of another user.
+fn job_unknown() -> ApiError {
+    ApiError::json(StatusCode::NOT_FOUND, json!({"code": "job_unknown", "detail": JOB_UNKNOWN_DETAIL}))
+}
+
 fn own_job(auth: &AuthUser, id: &str) -> Result<std::sync::Arc<job::ScanJob>, ApiError> {
     let u = require_add(auth)?;
-    let id = uuid::Uuid::parse_str(id).map_err(|_| ApiError::not_found())?;
-    let j = job::registry().get(id).ok_or_else(ApiError::not_found)?;
+    let id = uuid::Uuid::parse_str(id).map_err(|_| job_unknown())?;
+    let j = job::registry().get(id).ok_or_else(job_unknown)?;
     if j.user_id != u.id && !u.is_superuser {
-        return Err(ApiError::not_found());
+        return Err(job_unknown());
     }
     Ok(j)
 }
@@ -348,4 +425,41 @@ pub async fn devices_delete(State(state): State<AppState>, auth: AuthUser, Path(
         return Err(ApiError::not_found());
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt as _;
+
+    /// Review item 4: unknown job (jobs live in memory only) → 404 with a clear message.
+    #[tokio::test]
+    async fn unknown_job_has_clear_404() {
+        let resp = job_unknown().into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], "job_unknown");
+        assert!(v["detail"].as_str().unwrap().contains("restarted"), "{v}");
+    }
+
+    /// PR-168 / PR-341: status and code of the new errors; an https scanner without a
+    /// confirmed certificate gets a client that refuses every certificate.
+    #[tokio::test]
+    async fn new_scan_errors_and_unconfirmed_https() {
+        assert_eq!(scan_error(crate::escl::ScanError::MemoryBudget(1)).into_response().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(scan_error(crate::escl::ScanError::CertificateChanged).into_response().status(), StatusCode::BAD_GATEWAY);
+        let scanner = |url: &str, fp: Option<&str>| store::Scanner {
+            id: 1,
+            name: "s".into(),
+            base_url: url.into(),
+            uuid: None,
+            model: None,
+            created: chrono::Utc::now(),
+            tls_fingerprint: fp.map(str::to_string),
+        };
+        assert!(client_for(&scanner("https://127.0.0.1:9/eSCL/", None)).unwrap().is_https());
+        assert!(client_for(&scanner("https://127.0.0.1:9/eSCL/", Some("ab"))).unwrap().is_https());
+        assert!(!client_for(&scanner("http://127.0.0.1:9/eSCL/", None)).unwrap().is_https());
+    }
 }

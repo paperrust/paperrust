@@ -101,20 +101,21 @@ pub fn if_range_ok(h: &HeaderMap, etag: &str) -> bool {
 }
 
 pub async fn serve(method: &Method, h: &HeaderMap, f: FileRef) -> V2Result<Response> {
-    let mut file = match tokio::fs::File::open(&f.path).await {
-        Ok(x) => x,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(V2Error(DomainError::NotFound)),
-        Err(e) => return Err(V2Error(DomainError::internal(e))),
+    // PR-123: open, metadata and the containment check (links resolved, the file must lie below the
+    // media directory it was built from) in one blocking hop; a path that leaves it answers 404.
+    let opened = match &f.root {
+        Some(root) => pl_files::serve::open_within(root, Some(&f.path)).await,
+        None => pl_files::serve::open(Some(&f.path)).await,
     };
-    let meta = file.metadata().await.map_err(DomainError::internal)?;
-    if !meta.is_file() {
-        return Err(V2Error(DomainError::NotFound));
-    }
-    let len = meta.len();
+    let pl_files::serve::OpenedFile { mut file, len, modified } = match opened {
+        Ok(x) => x,
+        Err(pl_files::serve::OpenError::NotFound) => return Err(V2Error(DomainError::NotFound)),
+        Err(pl_files::serve::OpenError::Other(e)) => return Err(V2Error(DomainError::internal(e))),
+    };
     let etag = match &f.checksum {
         Some(c) => format!("\"{c}\""),
         None => {
-            let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let mtime = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
             format!("W/\"{mtime}-{len}\"")
         }
     };
@@ -126,6 +127,11 @@ pub async fn serve(method: &Method, h: &HeaderMap, f: FileRef) -> V2Result<Respo
         return b.status(StatusCode::NOT_MODIFIED).body(Body::empty()).map_err(|e| V2Error(DomainError::internal(e)));
     }
     b = b.header(header::CONTENT_TYPE, &f.content_type);
+    // PR-119: a stored original keeps its recorded MIME type (HTML, SVG, XML ...); everything that is
+    // not PDF is delivered sandboxed so it cannot run script under the application's origin.
+    if let Some(headers) = b.headers_mut() {
+        pl_files::docfile::harden_document_response(headers, &f.content_type);
+    }
     if let Ok(cd) = HeaderValue::from_str(&content_disposition(f.inline, &f.filename)) {
         b = b.header(header::CONTENT_DISPOSITION, cd);
     }
@@ -187,6 +193,45 @@ mod tests {
         assert!(if_range_ok(&h, "\"a\""));
         assert!(!if_range_ok(&h, "\"b\""));
         assert!(!if_range_ok(&h, "W/\"a\""));
+    }
+
+    fn temp_file(name: &str, content: &[u8]) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pl-api-v2-files-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        (dir, path)
+    }
+
+    fn file_ref(path: std::path::PathBuf, content_type: &str, root: Option<std::path::PathBuf>) -> FileRef {
+        FileRef { path, content_type: content_type.into(), filename: "f".into(), checksum: Some("abc".into()), inline: true, root }
+    }
+
+    /// PR-119: a stored non-PDF file is delivered with `Content-Security-Policy: sandbox`, PDF without.
+    #[tokio::test]
+    async fn non_pdf_files_are_sandboxed() {
+        let (dir, path) = temp_file("page.html", b"<script>alert(1)</script>");
+        let r = serve(&Method::GET, &HeaderMap::new(), file_ref(path.clone(), "text/html", Some(dir.clone()))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(), "sandbox");
+        assert_eq!(r.headers().get(header::CONTENT_LENGTH).unwrap(), "25");
+        let r = serve(&Method::GET, &HeaderMap::new(), file_ref(path, "application/pdf", Some(dir.clone()))).await.unwrap();
+        assert!(r.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// PR-123: the file must lie below the directory named in the `FileRef`; otherwise 404.
+    #[tokio::test]
+    async fn file_outside_its_root_is_not_served() {
+        let (dir, path) = temp_file("inside.pdf", b"%PDF-1.4");
+        let (other, _) = temp_file("other.pdf", b"%PDF-1.4");
+        let r = serve(&Method::GET, &HeaderMap::new(), file_ref(path.clone(), "application/pdf", Some(other.clone()))).await;
+        assert!(matches!(r, Err(V2Error(DomainError::NotFound))));
+        assert!(serve(&Method::GET, &HeaderMap::new(), file_ref(path, "application/pdf", Some(dir.clone()))).await.is_ok());
+        let missing = file_ref(dir.join("missing.pdf"), "application/pdf", Some(dir.clone()));
+        assert!(matches!(serve(&Method::GET, &HeaderMap::new(), missing).await, Err(V2Error(DomainError::NotFound))));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(other);
     }
 
     #[test]

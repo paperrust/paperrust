@@ -8,6 +8,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use std::sync::{Arc, Mutex};
+
 use sqlx::{PgPool, Row};
 
 use crate::args;
@@ -56,24 +58,38 @@ pub async fn train_classifier(c: &Ctx, notify: &mut dyn FnMut(&str)) -> CliResul
     let language = pl_classifier::Language::from_ocr_language(&c.cfg.ocr_language);
     let handle = tokio::runtime::Handle::current();
     let pool2 = pool.clone();
-    let fetch = move |chunk: &[i64]| -> Vec<Option<String>> {
+    // PR-005: a failed batch must abort the training. `train` only accepts `Vec<Option<String>>`, so the
+    // error is kept here and the batch is answered with the wrong length (-> `ContentMismatch`,
+    // nothing is trained or saved). `None` stays what it is upstream: the document vanished meanwhile.
+    let failure: FetchFailure = Default::default();
+    let fetch = guarded_fetch(failure.clone(), move |chunk: &[i64]| -> Result<Vec<Option<String>>, String> {
         let ids: Vec<i32> = chunk.iter().map(|i| *i as i32).collect();
         // runs inside block_in_place (see below)
-        let res = handle.block_on(async {
-            sqlx::query("SELECT id, content FROM documents_document WHERE id = ANY($1)").bind(&ids).fetch_all(&pool2).await
-        });
-        let mut map = std::collections::HashMap::new();
-        if let Ok(rows) = res {
-            for r in rows {
-                if let (Ok(id), Ok(content)) = (r.try_get::<i32, _>(0), r.try_get::<String, _>(1)) {
-                    map.insert(i64::from(id), content);
-                }
-            }
+        let rows: Vec<(i32, String)> = handle
+            .block_on(async {
+                sqlx::query_as("SELECT id, content FROM documents_document WHERE id = ANY($1)").bind(&ids).fetch_all(&pool2).await
+            })
+            .map_err(|e| e.to_string())?;
+        let mut map: std::collections::HashMap<i64, String> = rows.into_iter().map(|(id, c)| (i64::from(id), c)).collect();
+        Ok(chunk.iter().map(|id| map.remove(id)).collect())
+    });
+    let trained = tokio::task::block_in_place(|| model.train(docs, language, fetch, &pl_classifier::TrainOptions::default(), Some(notify)));
+    if let Some(e) = take_failure(&failure) {
+        tracing::error!(target: "paperless.tasks", "Classifier training aborted, reading document content failed: {e}");
+        return Err(CliError::Command(format!(
+            "Reading document content failed, the classifier was not trained and the existing model is unchanged: {e}"
+        )));
+    }
+    if matches!(trained, Err(pl_classifier::ClassifierError::NoTrainingData)) {
+        // PR-437: the document query succeeded and returned nothing to train on – a model from an
+        // earlier training must not keep classifying (same as the "no AUTO items" branch above).
+        match pl_classifier::remove_model(&path) {
+            Ok(true) => tracing::info!(target: "paperless.tasks", "No training data, removed {} so it won't be used", path.display()),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(target: "paperless.tasks", "No training data, but {} could not be removed: {e}", path.display()),
         }
-        chunk.iter().map(|id| map.remove(id)).collect()
-    };
-    let trained = tokio::task::block_in_place(|| model.train(docs, language, fetch, &pl_classifier::TrainOptions::default(), Some(notify)))
-        .map_err(|e| CliError::Other(e.to_string()))?;
+    }
+    let trained = trained.map_err(|e| CliError::Other(e.to_string()))?;
     if trained {
         tracing::info!(target: "paperless.tasks", "Saving updated classifier model to {}...", path.display());
         if let Some(dir) = path.parent() {
@@ -83,6 +99,35 @@ pub async fn train_classifier(c: &Ctx, notify: &mut dyn FnMut(&str)) -> CliResul
         Ok(TRAINED)
     } else {
         Ok(UNCHANGED)
+    }
+}
+
+/// First error of the content loader (PR-005).
+type FetchFailure = Arc<Mutex<Option<String>>>;
+
+fn take_failure(f: &FetchFailure) -> Option<String> {
+    f.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Wraps a fallible content loader for `Classifier::train`: on the first error it remembers the
+/// message and returns an empty batch (wrong length, the trainer aborts); later batches are no
+/// longer loaded.
+fn guarded_fetch(
+    failure: FetchFailure,
+    mut inner: impl FnMut(&[i64]) -> Result<Vec<Option<String>>, String>,
+) -> impl FnMut(&[i64]) -> Vec<Option<String>> {
+    move |chunk: &[i64]| {
+        let mut slot = failure.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Vec::new();
+        }
+        match inner(chunk) {
+            Ok(v) => v,
+            Err(e) => {
+                *slot = Some(e);
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -147,5 +192,28 @@ pub async fn command(argv: Vec<String>) -> CliResult {
             Ok(())
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-005: a failed batch is not turned into empty content; the loader stops and the error is kept.
+    #[test]
+    fn failed_batch_aborts_instead_of_empty_content() {
+        let failure: FetchFailure = Default::default();
+        let mut calls = 0;
+        let mut fetch = guarded_fetch(failure.clone(), |chunk: &[i64]| {
+            calls += 1;
+            if chunk[0] == 3 { Err("connection reset".to_string()) } else { Ok(chunk.iter().map(|i| Some(format!("doc {i}"))).collect()) }
+        });
+        assert_eq!(fetch(&[1, 2]), vec![Some("doc 1".to_string()), Some("doc 2".to_string())]);
+        // wrong length: `Classifier::train` answers this with `ContentMismatch` and trains nothing
+        assert!(fetch(&[3, 4]).is_empty());
+        assert!(fetch(&[5]).is_empty());
+        drop(fetch);
+        assert_eq!(calls, 2, "no further batches after the first error");
+        assert_eq!(take_failure(&failure).as_deref(), Some("connection reset"));
     }
 }

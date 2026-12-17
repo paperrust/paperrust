@@ -31,53 +31,52 @@ pub fn mode(state: &AppState) -> Mode {
     }
 }
 
-async fn enqueue(state: &AppState, task: &str, arg: i64, countdown: Option<f64>) {
-    // The queue attached by pl-server; otherwise (tools) a PgQueue on the pool.
-    let q = match state.service::<std::sync::Arc<dyn pl_queue::TaskQueue>>() {
-        Some(q) => q,
+/// The queue attached by pl-server; otherwise (tools) a PgQueue on the pool.
+fn queue(state: &AppState) -> Option<std::sync::Arc<dyn pl_queue::TaskQueue>> {
+    match state.service::<std::sync::Arc<dyn pl_queue::TaskQueue>>() {
+        Some(q) => Some(q),
         None => match pl_queue::QueueConfig::from_env(&state.config().env) {
-            Ok(cfg) => pl_queue::from_config(&cfg, state),
+            Ok(cfg) => Some(pl_queue::from_config(&cfg, state)),
             Err(e) => {
                 tracing::error!("queue config: {e}");
-                return;
+                None
             }
         },
-    };
-    let opts = pl_queue::EnqueueOptions { args: vec![Value::from(arg)], countdown, ..Default::default() };
-    if let Err(e) = q.enqueue(task, Map::new(), opts).await {
+    }
+}
+
+/// Task options of an index task for document `arg` (positional argument, like upstream).
+fn index_opts(arg: i64, countdown: Option<f64>) -> pl_queue::EnqueueOptions {
+    pl_queue::EnqueueOptions { args: vec![Value::from(arg)], countdown, ..Default::default() }
+}
+
+async fn enqueue(state: &AppState, task: &str, arg: i64, countdown: Option<f64>) {
+    let Some(q) = queue(state) else { return };
+    if let Err(e) = q.enqueue(task, Map::new(), index_opts(arg, countdown)).await {
         tracing::error!("enqueue {task}: {e:?}");
     }
 }
 
-/// Is a not yet started task `task(id)` already waiting in the PaperRust queue?
+/// Enqueue, unless the same task is already waiting.
 ///
-/// Load suite (s2, 30 users): every change enqueued its own `index_document` task, even
-/// if one was already waiting for the same document; the queue grew faster than the worker
-/// processed it. A waiting task only reads the state from the DB at execution – the
-/// caller has already committed its change by then, so the waiting
-/// task covers it. Only state `queued`, never delivered (`attempts = 0`), due, without expiry/revocation;
-/// a running task does not count (it may have read the state already). Error (e.g. another
-/// queue without this table) → `false` (then enqueue as upstream).
-async fn already_pending(state: &AppState, task: &str, id: i64) -> bool {
-    let r: Result<Option<i32>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT 1 FROM paperrust_task_queue WHERE task_name = $1 AND state = 'queued' AND attempts = 0 \
-         AND eta <= now() AND expires IS NULL AND NOT revoke_requested \
-         AND args = jsonb_build_array($2::bigint) AND kwargs = '{}'::jsonb LIMIT 1",
-    )
-    .bind(task)
-    .bind(id)
-    .fetch_optional(state.db())
-    .await;
-    matches!(r, Ok(Some(_)))
-}
-
-/// Enqueue, unless the same task is already waiting (see [`already_pending`]).
+/// Load suite (s2, 30 users): every change enqueued its own `index_document` task, even if one
+/// was already waiting for the same document; the queue grew faster than the worker processed
+/// it. A waiting task only reads the state from the DB at execution - the caller has already
+/// committed its change by then, so the waiting task covers it. A task that is already running
+/// does not count as waiting (it may have read the state already), so a change during a running
+/// indexing still gets its own task.
+///
+/// Audit PR-205: check and insert are one step in the queue
+/// (`TaskQueue::enqueue_unless_waiting`: advisory lock per task and arguments, in one
+/// transaction), so concurrent writers - also of several server processes - leave one waiting
+/// task. A queue backend without that step enqueues as upstream.
 async fn enqueue_once(state: &AppState, task: &str, id: i64) {
-    if already_pending(state, task, id).await {
-        tracing::debug!(target: "paperless.search", "{task}({id}) already queued, not queued again");
-        return;
+    let Some(q) = queue(state) else { return };
+    match q.enqueue_unless_waiting(task, Map::new(), index_opts(id, None)).await {
+        Ok(Some(_)) => {}
+        Ok(None) => tracing::debug!(target: "paperless.search", "{task}({id}) already queued, not queued again"),
+        Err(e) => tracing::error!("enqueue {task}: {e:?}"),
     }
-    enqueue(state, task, id, None).await;
 }
 
 /// `get_backend().add_or_update(document)` for the documents `ids`.
@@ -125,5 +124,21 @@ pub async fn remove(state: &AppState, ids: &[i64]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit PR-205: the twin check of the queue compares task name, `args` and `kwargs`; the
+    /// index tasks must therefore always be built the same way (one positional id, no kwargs,
+    /// no countdown/expiry - a task with a future `eta` is not found as "waiting").
+    #[test]
+    fn index_task_options_are_canonical() {
+        let o = index_opts(4711, None);
+        assert_eq!(o.args, vec![Value::from(4711)]);
+        assert!(o.countdown.is_none() && o.eta.is_none() && o.expires.is_none() && o.queue.is_none());
+        assert_eq!(index_opts(4711, Some(60.0)).countdown, Some(60.0));
     }
 }

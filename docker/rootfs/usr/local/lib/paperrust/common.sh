@@ -16,6 +16,25 @@ pr_env() {
 	printf '%s' "${!v:-}"
 }
 
+# True for the placeholder values the shipped templates use for secrets ("change-me",
+# "change-me-admin-password", "<...>"). Such a value is publicly known and must never be accepted.
+pr_is_placeholder() {
+	local v="${1,,}"
+	case "$v" in
+	change-me* | change_me* | changeme* | "<"*">") return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# Form checks for connection targets taken from the environment (data, never shell text).
+# Host: DNS name, IPv4 or IPv6 literal (optionally with zone id); nothing a shell could interpret.
+pr_valid_host() {
+	[[ "$1" =~ ^[A-Za-z0-9._:%-]{1,255}$ ]]
+}
+pr_valid_port() {
+	[[ "$1" =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535))
+}
+
 # Adresse, auf der paperrust lauscht. Reihenfolge:
 #   1. PAPERRUST_BIND (bzw. Alias PAPERLESS_RS_BIND) wie gesetzt
 #   2. PAPERRUST_BIND_ADDR/PAPERRUST_PORT (bzw. PAPERLESS_BIND_ADDR/PAPERLESS_PORT aus dem upstream-Image;

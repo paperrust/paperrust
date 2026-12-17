@@ -40,8 +40,8 @@ async fn signup(db: PgPool, name: String) -> bool {
 #[ignore = "needs the reference PostgreSQL on 127.0.0.1:54329"]
 async fn concurrent_bootstrap_signups_create_only_one_superuser() {
     let a = admin().await;
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&a).await.expect("drop");
-    sqlx::query(&format!("CREATE DATABASE {DB} TEMPLATE template0")).execute(&a).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&a).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {DB} TEMPLATE template0"))).execute(&a).await.expect("create");
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
         .connect(&format!("postgres://paperless:paperless@127.0.0.1:54329/{DB}"))
@@ -72,5 +72,5 @@ async fn concurrent_bootstrap_signups_create_only_one_superuser() {
     assert!(!signup(db.clone(), "signup2".into()).await);
 
     db.close().await;
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&a).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&a).await.expect("drop");
 }

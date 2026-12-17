@@ -19,6 +19,9 @@ use crate::web::{Ctx, R, redirect};
 
 pub const LOGIN_SESSION_KEY: &str = "account_login";
 pub const AUTHENTICATION_METHODS_SESSION_KEY: &str = "account_authentication_methods";
+/// Key in `Login.state` (PaperRust, PR-033): fingerprint of the password hash the first factor was
+/// checked against (`_auth_user_hash` form, so the hash itself never sits in the session).
+pub const PASSWORD_BINDING_KEY: &str = "paperrust_password_binding";
 const STAGES: [&str; 4] = ["login_by_code", "verify_phone", "verify_email", "mfa_authenticate"];
 
 pub fn now_f64() -> f64 {
@@ -135,6 +138,23 @@ impl Login {
     pub fn current(&self) -> Option<&str> {
         self.state.get("stages").and_then(|s| s.get("current")).and_then(Value::as_str)
     }
+
+    /// Remember which password state this login started with (see [`PASSWORD_BINDING_KEY`]).
+    pub fn bind_password(&mut self, user: &User, secret_key: &str) {
+        self.state.insert(PASSWORD_BINDING_KEY.into(), Value::from(user.session_auth_hash(secret_key)));
+    }
+
+    /// Does the user still have the password this login started with? A stashed login without a
+    /// binding (written before this check existed, at most `LOGIN_TIMEOUT` old) passes.
+    pub fn password_unchanged(&self, user: &User, secret_key: &str) -> bool {
+        match self.state.get(PASSWORD_BINDING_KEY) {
+            None => true,
+            Some(Value::String(h)) => {
+                pl_authz::signing::constant_time_eq(h.as_bytes(), user.session_auth_hash(secret_key).as_bytes())
+            }
+            Some(_) => false,
+        }
+    }
 }
 
 /// `unstash_login(request, peek=True)` incl. `LOGIN_TIMEOUT`.
@@ -190,6 +210,8 @@ pub async fn perform_login(ctx: &mut Ctx, user: User, backend: &'static str, mut
     if !user.is_active {
         return Ok(redirect(&page::url(ctx, "account_inactive")));
     }
+    // A login that is parked in a stage (MFA) must restart when the password changes meanwhile.
+    login.bind_password(&user, &ctx.s.secret_key);
     resume_login(ctx, user, backend, &mut login).await
 }
 
@@ -304,6 +326,52 @@ mod tests {
         assert_eq!(base36_to_int("zz"), Some(1295));
         assert_eq!(base36_to_int("ZZ"), Some(1295));
         assert_eq!(base36_to_int(""), None);
+    }
+
+    fn user(password: &str) -> User {
+        User {
+            id: 5,
+            username: "u".into(),
+            password: password.into(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: String::new(),
+            is_active: true,
+            is_staff: false,
+            is_superuser: false,
+            last_login: None,
+            date_joined: chrono::Utc::now(),
+            groups: Vec::new(),
+            permissions: Default::default(),
+        }
+    }
+
+    /// PR-033: a parked login is bound to the password it started with and survives the
+    /// session round trip; a changed password voids it.
+    #[test]
+    fn parked_login_is_bound_to_the_password() {
+        const KEY: &str = "unit-test-only-secret-key-0123456789abcdef";
+        let mut l = Login {
+            user_id: Some(5),
+            email_verification: "none".into(),
+            signup: false,
+            redirect_url: None,
+            email: None,
+            signal_kwargs: Value::Null,
+            state: Map::new(),
+            initiated_at: now_f64(),
+        };
+        // old stashed logins without binding still pass (regular flow keeps working)
+        assert!(l.password_unchanged(&user("pbkdf2_sha256$1$a$b"), KEY));
+        l.bind_password(&user("pbkdf2_sha256$1$a$b"), KEY);
+        let stored = l.serialize();
+        assert!(!stored.to_string().contains("pbkdf2_sha256$1$a$b"), "the hash itself is not stored");
+        let back = Login::deserialize(&stored).unwrap();
+        assert!(back.password_unchanged(&user("pbkdf2_sha256$1$a$b"), KEY));
+        assert!(!back.password_unchanged(&user("pbkdf2_sha256$1$a$CHANGED"), KEY));
+        let mut broken = back.clone();
+        broken.state.insert(PASSWORD_BINDING_KEY.into(), Value::Bool(true));
+        assert!(!broken.password_unchanged(&user("pbkdf2_sha256$1$a$b"), KEY));
     }
 
     #[test]

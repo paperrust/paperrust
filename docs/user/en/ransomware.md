@@ -158,6 +158,9 @@ The **Protection** page shows target, schedule, last success, size and all runs 
 
 ### Restore
 
+> **Mind the version:** restore a backup with the same or a newer PaperRust version. Older versions
+> cannot read database backups made by newer versions; they stop before changing anything.
+
 ```sh
 # list snapshots
 paperrust manage backup list
@@ -187,7 +190,7 @@ PAPERRUST_BACKUP_PASSPHRASE='…' paperrust manage backup restore --snapshot 202
 | `PAPERRUST_BACKUP_S3_REGION` | `us-east-1` | region |
 | `PAPERRUST_BACKUP_S3_ACCESS_KEY` / `_SECRET_KEY` | – | credentials (the secret key is write-only in the UI) |
 | `PAPERRUST_BACKUP_S3_OBJECT_LOCK` | `off` | `governance` or `compliance` |
-| `PAPERRUST_BACKUP_S3_LOCK_DAYS` | `30` | retention per object |
+| `PAPERRUST_BACKUP_S3_LOCK_DAYS` | `30` | retention per object in days (1–36500). With Object Lock on, any other value is reported as an error and no backup is made. |
 | `PAPERRUST_BACKUP_PASSPHRASE` | – | only for `init`/`check`/`restore`, environment only, never stored |
 
 **Limits:** object names are the SHA-256 checksums of the plain files. Someone with access to the target

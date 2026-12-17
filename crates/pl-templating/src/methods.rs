@@ -203,7 +203,7 @@ fn pad_to(s: &str, width: i64, fill: char, align: char) -> Result<String, Error>
     if width <= len {
         return Ok(s.to_string());
     }
-    check_len(width as usize * fill.len_utf8() + s.len())?;
+    crate::pyvalue::check_pad(width, fill.len_utf8(), s.len())?;
     let total = (width - len) as usize;
     let (left, right) = match align {
         '<' => (0, total),
@@ -346,7 +346,7 @@ fn str_method(s: &str, method: &str, args: &PyArgs) -> Result<Value, Error> {
             if w <= len {
                 Value::from(s)
             } else {
-                check_len(w as usize)?;
+                crate::pyvalue::check_pad(w, 1, s.len())?;
                 let (sign, rest) = match s.chars().next() {
                     Some(c @ ('+' | '-')) => (c.to_string(), &s[1..]),
                     _ => (String::new(), s),
@@ -495,6 +495,11 @@ fn apply_padding(body: String, sign: &str, spec: &Spec, default_align: char) -> 
         return Ok(format!("{sign}{body}"));
     }
     let pad = spec.width - len;
+    // PR-454: the fill character may take up to four bytes
+    match pad.checked_mul(fill.len_utf8()).and_then(|n| n.checked_add(body.len() + sign.len())) {
+        Some(n) => check_len(n)?,
+        None => return Err(crate::pyvalue::too_large()),
+    }
     let f = fill.to_string();
     Ok(match align {
         '<' => format!("{sign}{body}{}", f.repeat(pad)),

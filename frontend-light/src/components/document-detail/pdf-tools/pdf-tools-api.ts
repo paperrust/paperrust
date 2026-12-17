@@ -55,12 +55,91 @@ export function redactSearch(documentId: number, terms: string[]) {
   return api.request<RedactSearchResult>('POST', `/api/documents/${documentId}/redact/search/`, { terms })
 }
 
-export function redact(documentId: number, areas: RedactArea[], removeMetadata: boolean, versionLabel?: string) {
-  return api.request<{ task_id: string; report: RedactReport }>('POST', `/api/documents/${documentId}/redact/`, {
+export interface RedactOptions {
+  /** Version the marks were made on (`version` of the search answer / the version drawn in the dialog). */
+  sourceVersion?: number
+  /** Terms of the confirmed search hits that are sent as `areas`; the server checks the result for them. */
+  verifyTerms?: string[]
+  versionLabel?: string
+}
+
+export interface RedactResult {
+  task_id: string
+  document?: number
+  source_version?: number
+  /** false: only metadata was removed, the version does not count as redacted */
+  content_redacted?: boolean
+  report: RedactReport
+}
+
+/** Request body of POST /api/documents/{id}/redact/ (crates/pl-documents-write/src/pdftools.rs `redact`). */
+export function redactBody(areas: RedactArea[], removeMetadata: boolean, opts: RedactOptions = {}): Record<string, unknown> {
+  return {
     areas,
     remove_metadata: removeMetadata,
-    ...(versionLabel ? { version_label: versionLabel } : {}),
+    ...(opts.sourceVersion ? { source_version: opts.sourceVersion } : {}),
+    ...(opts.verifyTerms?.length ? { verify_terms: opts.verifyTerms } : {}),
+    ...(opts.versionLabel ? { version_label: opts.versionLabel } : {}),
+  }
+}
+
+/**
+ * Answers: 409 = a newer version exists than `source_version` (reload, check the marks again);
+ * 422 = confirmed text is still readable under the marks, no version was created;
+ * 503 = the redaction mark could not be recorded (or the tool/queue is missing), no version was created.
+ */
+export function redact(documentId: number, areas: RedactArea[], removeMetadata: boolean, opts: RedactOptions = {}) {
+  return api.request<RedactResult>('POST', `/api/documents/${documentId}/redact/`, redactBody(areas, removeMetadata, opts))
+}
+
+/** Terms of the confirmed hits (each once, in hit order) for `verify_terms`. */
+export function confirmedTerms(hits: RedactHit[], confirmed: Set<number>): string[] {
+  const out: string[] = []
+  hits.forEach((h, i) => {
+    if (confirmed.has(i) && h.term && !out.includes(h.term)) out.push(h.term)
   })
+  return out
+}
+
+/** Newest version of a document: first entry of the API list (newest first), without versions the document itself. */
+export function newestVersionId(versions: { id: number }[] | undefined, documentId: number): number {
+  return versions?.length ? versions[0].id : documentId
+}
+
+/** Preview address of exactly this version (`?version=`); unchanged for the document itself or an unknown version. */
+export function pinVersion(src: string, version: number | undefined, documentId: number): string {
+  if (!version || version === documentId) return src
+  try {
+    const u = new URL(src, typeof location !== 'undefined' ? location.href : 'http://localhost/')
+    u.searchParams.set('version', String(version))
+    return u.toString()
+  } catch {
+    return src
+  }
+}
+
+/**
+ * What a failed redact call means for the dialog. The server also answers 422 for a tool failure that
+ * has nothing to do with the check, so 422 only means "not verified" when terms were sent to be checked.
+ */
+export function redactFailure(e: unknown, termsSent = true): 'stale' | 'unverified' | 'not_recorded' | 'other' {
+  const status = (e as { status?: unknown })?.status
+  if (status === 503 && redactionNotRecorded(e)) return 'not_recorded'
+  return status === 409 ? 'stale' : status === 422 && termsSent ? 'unverified' : 'other'
+}
+
+/**
+ * 503 of the redact call has several causes (tool not installed, no task queue). Only this one means
+ * "the redaction mark could not be stored, nothing was queued, trying again is safe": the server names it
+ * in `detail` (crates/pl-documents-write/src/pdftools.rs `MSG_REDACTION_NOT_RECORDED`); it sends no code.
+ */
+function redactionNotRecorded(e: unknown): boolean {
+  return /redaction could not be recorded/i.test(errorText(e) ?? '')
+}
+
+/** Drawn areas that still lie on an existing page (after a reload with fewer pages). */
+export function areasOnPages(drawn: RedactArea[], pageCount: number): RedactArea[] {
+  return drawn.filter((a) => a.page >= 1 && a.page <= pageCount)
 }
 
 export function shrink(documentId: number, preset: ShrinkPreset) {

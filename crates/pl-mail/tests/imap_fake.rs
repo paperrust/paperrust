@@ -232,3 +232,52 @@ async fn tls_against_plain_server_is_server_error() {
     acc.imap_security = imap::SECURITY_SSL;
     assert!(matches!(run(acc, &opts()).await, Err(TestError::Other(_))));
 }
+
+/// PR-424: a server that answers LOGIN with untagged lines forever (each within the read
+/// timeout) must not keep the connection test open: the command deadline ends it, and the whole
+/// test is bounded.
+#[tokio::test]
+async fn endless_chatter_ends_the_connection_test() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let Ok((sock, _)) = listener.accept().await else { return };
+        let (r, mut w) = sock.into_split();
+        let mut lines = BufReader::new(r).lines();
+        if w.write_all(b"* OK fake IMAP ready\r\n").await.is_err() {
+            return;
+        }
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut parts = line.splitn(3, ' ');
+            let tag = parts.next().unwrap_or("").to_string();
+            let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+            if cmd == "CAPABILITY" {
+                let reply = format!("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n{tag} OK CAPABILITY completed\r\n");
+                if w.write_all(reply.as_bytes()).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            // every other command: talk, never finish
+            loop {
+                if w.write_all(b"* OK still working\r\n").await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+    let acc = TestAccount {
+        imap_server: "127.0.0.1".into(),
+        imap_port: port,
+        imap_security: imap::SECURITY_NONE,
+        username: "admin".into(),
+        password: "secret".into(),
+        is_token: false,
+    };
+    let opts = ConnectOptions { allow_internal_hosts: true, certificate_file: None, timeout: Duration::from_millis(700), extra_roots: Vec::new() };
+    let start = std::time::Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(20), imap::test_connection(acc, &opts, |a| async move { BeforeLogin::Proceed(a) })).await;
+    assert!(matches!(r, Ok(Err(_))), "{r:?}");
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+}

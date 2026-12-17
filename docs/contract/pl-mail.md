@@ -166,7 +166,7 @@ Nur `IsAuthenticated`. Ablauf:
    CAPABILITY stehen). Begrüßung `OK`/`PREAUTH`, dann `CAPABILITY` (IMAP4/IMAP4rev1 nötig).
 6. Konto vorhanden + `is_token` (aus dem Request) + `expiration < now` → OAuth-Refresh des
    gespeicherten Kontos (POST Token-Endpunkt, `client_secret_post`, `Accept: application/json`;
-   HTTP-Fehler/Status ≥ 400/kein JSON → MailError; fehlende `access_token`/`expires_in` → 500;
+   HTTP-Fehler/Status ≥ 400/kein JSON → MailError; fehlende `access_token`/`expires_in` → 500; `expires_in` außerhalb des darstellbaren Zeitbereichs → 500 statt Panic (`oauth::expiration_after`, Lean-Prüfung 2026-12-11 M-1; gilt ebenso im OAuth-Callback);
    Erfolg → Konto gespeichert, neues Passwort verwendet).
 7. Login: `is_token` → `AUTHENTICATE XOAUTH2` (`user=<u>\1auth=Bearer <pw>\1\1`); ASCII-Passwort →
    `LOGIN "<u>" "<pw>"` (imaplib-Quoting); sonst `AUTHENTICATE PLAIN`; danach `SELECT "INBOX"`
@@ -364,6 +364,223 @@ src/documents/mail.py@v3.4.2 `send_email`, src/documents/models.py@v3.4.2 `get_p
     DB-Dateiname → Pfad, der nie existiert; der Versand scheitert wie bei einer fehlenden Datei
     (upstream öffnet den Pfad ungeprüft).
 22. **Passwort-Maske konstant** (2026-11-21, upstream 64bf7f845 / #14784, nach v3.4.2): `password`-Felder werden immer als `"**********"` (10 Sterne) ausgegeben; v3.4.2 sendete `"*" * max(10, len(passwort))` und verriet damit die Länge. „Nur Sterne oder leer“ = unverändert, wie bisher. Betrifft `/api/mail_accounts/`.
+
+### Mail-Abruf (fetch/, Review 2026-11-27) – maßgeblich für `pl-mail-worker.md` (dort nur Verweise)
+
+23. **Kein ordnerweites `EXPUNGE` nach Markier-Aktionen** (`fetch/client.rs` `flag`, `delete`,
+    `uid_expunge`, `move_to`): imap_tools schickt nach jedem `flag()` (MARK_READ, FLAG, TAG mit
+    Schlüsselwort/Apple-Farbe) ein `EXPUNGE`, das **alle** von irgendeinem Client mit `\Deleted`
+    markierten Mails des Ordners endgültig löscht. PaperRust: nach `UID STORE ±FLAGS` kein
+    `EXPUNGE`. DELETE: `UID STORE u +FLAGS (\Deleted)` + `UID EXPUNGE u` (RFC 4315), wenn der Server
+    `UIDPLUS` meldet (vor oder nach der Anmeldung, `[CAPABILITY …]` in der LOGIN-Antwort); MOVE:
+    `UID MOVE` bei `MOVE` (ebenfalls auch nach der Anmeldung gemeldet), sonst `UID COPY` + DELETE wie
+    eben. **Rückfall ohne `UIDPLUS`:** ordnerweites `EXPUNGE` wie upstream (Warnung im Log) – nur
+    noch bei DELETE/MOVE-ohne-MOVE auf Servern ohne UIDPLUS. Tests: `tests/mail_actions.rs`
+    (`mark_read_does_not_expunge_foreign_deleted_mail`, `flag_call_sends_no_expunge`,
+    `delete_with_uidplus_expunges_only_this_uid`, `delete_uses_uidplus_announced_after_login`,
+    `move_without_move_capability_uses_uid_expunge`, `delete_without_uidplus_falls_back_to_folder_expunge`).
+24. **Verzögerte Mail-Aktion prüft Ordner, Konto und UIDVALIDITY** (`fetch/tasks.rs`
+    `ActionTarget`, `run_mail_action`; `fetch/handler.rs` `queue_consumption_tasks`): upstream lädt
+    in `apply_mail_action` Konto/Ordner/Aktion aus der *aktuellen* Regel und handelt auf die
+    gespeicherte UID, ohne `uid_validity` zu vergleichen – nach Neuanlage des Ordners oder
+    Regeländerung trifft die Aktion eine andere Mail. PaperRust legt zusätzlich die kwargs
+    `folder` und `account_id` in `apply_mail_action`/`error_callback` ab. Vor der Aktion: Regel
+    zeigt auf anderes Konto oder anderen Ordner → überspringen (ohne Verbindung); nach `SELECT`
+    UIDVALIDITY aus `OK [UIDVALIDITY n]` (sonst `STATUS`) ≠ gespeicherter Wert → überspringen.
+    Überspringen = Warnung im Log, `ProcessedMail` mit `status=FAILED` und Grund im `error`
+    (Ordner = Import-Ordner), Task-Ergebnis SUCCESS mit dem Grund als Text (das Dokument wurde ja
+    verarbeitet). Unbekannte UIDVALIDITY (bei Import oder jetzt) oder Tasks ohne die neuen kwargs
+    (ältere Versionen) → keine Prüfung, wie upstream. Tests: `changed_uidvalidity_skips_the_action`,
+    `same_uidvalidity_runs_the_action`, `unknown_stored_uidvalidity_keeps_upstream_behaviour`,
+    `changed_rule_folder_skips_without_connecting`, `changed_rule_account_skips_without_connecting`,
+    `target_from_kwargs_reads_paperrust_fields`.
+25. **„Mail und Anhänge verarbeiten“ = ein Chord** (`fetch/handler.rs` `consume_message`):
+    upstream ruft in `_process_eml` und `_process_attachments` je `queue_consumption_tasks` auf →
+    zwei Chords mit derselben Mail-Aktion; die Aktion läuft zweimal und kann die Mail
+    verschieben/löschen, während ein Anhang noch verarbeitet wird oder danach scheitert. PaperRust:
+    alle consume-Tasks einer Mail (eml zuerst, dann die Anhänge in Mail-Reihenfolge) in **einem**
+    `chord(…, apply_mail_action).on_error(error_callback)`; die Aktion läuft einmal und nur, wenn
+    alle Teile erfolgreich waren. Folge: upstream legt bei EVERYTHING ohne passende Anhänge
+    zusätzlich zum eml-Chord einen `PROCESSED_WO_CONSUMPTION`-Eintrag an; PaperRust nur, wenn gar
+    nichts eingereiht wurde. Tests: `handler::tests::everything_scope_queues_one_chord_for_eml_and_attachments`,
+    `attachments_scope_queues_one_chord`.
+26. **Konto-Fehler im Ergebnis von `process_mail_accounts`** (`fetch/tasks.rs` `summarize`,
+    `AccountRun::failure`): upstream loggt Konto-Fehler (MailError, Verbindungs-/Postfachfehler,
+    Regelfehler) und meldet immer „No new documents were added.“ bzw. „Added N document(s).“ –
+    auch wenn jedes Konto scheitert. PaperRust zählt als Konto-Fehler: MailError, Verbindungs-/
+    Postfachfehler, OAuth-Erneuerung gescheitert, **alle** aktiven Regeln des Kontos gescheitert.
+    Alle versuchten Konten gescheitert → Task FAILURE (`MailError: All N mail account(s) failed:
+    <konto>: <fehler>; …`); nur einige → upstream-Text + ` K of N mail account(s) failed: …`.
+    Ohne Fehler: Texte unverändert. Konten ohne aktive Regel zählen nicht. Tests:
+    `unreachable_account_is_reported_as_failure`, `all_accounts_failed_is_a_task_failure`,
+    `partial_failure_keeps_result_and_names_the_account`, `no_failure_keeps_upstream_texts`.
+27. **Gmail-Label: Antwortstatus wird geprüft** (`fetch/client.rs` `gmail_label`): upstream
+    `M.client.uid("STORE", uid, "+X-GM-LABELS", kw)` ignoriert den Status; ein `NO` führte zu
+    `ProcessedMail` SUCCESS. PaperRust: `NO` → `MailboxTaggingError: "NO" received` → FAILED wie
+    jeder andere Aktionsfehler (`BAD` war schon ein Fehler). Tests: `rejected_gmail_label_is_an_error`,
+    `accepted_gmail_label_succeeds`, `gmail_label_no_from_mailbox_call`.
+28. **Neue Task-kwargs nur für PaperRust-Worker – keine gemeinsame Warteschlange mit Python**
+    (Entscheidung 2026-11-28): Die kwargs `folder`/`account_id` (Nr. 24) in `apply_mail_action`/
+    `error_callback` würden einen paperless-ngx-Celery-Worker brechen (`TypeError: unexpected keyword
+    argument`). Das kann nicht eintreten: Seit 2026-11-14 ist `pl_queue::PgQueue` (Tabelle
+    `paperrust_task_queue`) die einzige Warteschlange (`docs/contract/pl-queue.md` Kopf und A-Tabelle
+    `PAPERRUST_QUEUE_BACKEND` „wirkungslos“; Celery-Brücke `CeleryBridge`/`pl_core::celery` entfernt).
+    `PAPERRUST_QUEUE=celery|redis` und `PAPERLESS_REDIS` erzeugen nur einen Starthinweis
+    (`pl_core::config::retired_warnings`), kein Code im Workspace schreibt in Redis/AMQP. Ein Celery-
+    Worker liest nur seinen Broker (Redis), nie `paperrust_task_queue`; umgekehrt liest PaperRust keine
+    Celery-Nachrichten. Gemeinsam ist höchstens die Datenbank, nicht die Warteschlange (Mischbetrieb
+    abgeschafft, `pl-mail-worker.md` Known difference 1). Deshalb keine Kompatibilitätsweiche. Rückweg
+    zu paperless-ngx: noch eingereihte Aufgaben bleiben in `paperrust_task_queue` liegen (ngx ignoriert
+    die Tabelle); ohne gelaufene Aktion gibt es (wie upstream) keine `ProcessedMail`-Zeile, ngx ruft
+    die Mail also erneut ab – betrifft den Umstieg, nicht einen laufenden Mischbetrieb. Umgekehrt liest PaperRust die kwargs tolerant:
+    Aufgaben ohne `folder`/`account_id` laufen ohne Prüfung wie upstream (Nr. 24).
+
+### Audit-Befunde Mail (2026-11-29, PR-062 … PR-453) – ändert teils Nr. 23/24
+
+29. **Kein fremdes `EXPUNGE` ohne `UIDPLUS`** (PR-298, ersetzt den „Rückfall“ in Nr. 23;
+    `fetch/client.rs` `delete`): Ohne `UIDPLUS` fragt PaperRust nach `UID STORE u +FLAGS (\Deleted)`
+    mit `UID SEARCH DELETED`, welche Mails markiert sind. Ist es nur die eigene, folgt das
+    ordnerweite `EXPUNGE` (es trifft dann genau diese Mail). Sind weitere markiert, bleibt es bei
+    der Markierung: kein `EXPUNGE`, `ProcessedMail` `SUCCESS` mit Hinweis im Feld `error`
+    („marked \Deleted but not removed …“), Task-Ergebnis = derselbe Hinweis. Gilt auch für MOVE
+    ohne `MOVE` (COPY + Markierung). upstream löscht in diesem Fall alle markierten Mails des Ordners.
+    Tests: `delete_without_uidplus_never_expunges_foreign_deleted_mail`,
+    `delete_without_uidplus_expunges_when_only_this_mail_is_marked`,
+    `move_without_move_and_uidplus_keeps_foreign_deleted_mail`.
+30. **UIDVALIDITY muss bestätigt werden** (PR-297, verschärft Nr. 24; `fetch/tasks.rs`
+    `uidvalidity_mismatch`, `run_mail_action`): War beim Import eine UIDVALIDITY bekannt, wird die
+    Aktion nur ausgeführt, wenn `SELECT` oder ersatzweise `STATUS` denselben Wert liefert. `STATUS`
+    scheitert → Fehler dieses Versuchs (nichts wird verändert; Verbindungsfehler werden wiederholt,
+    Nr. 32); kein Wert zu bekommen → übersprungen wie bei Abweichung. Nur ohne gespeicherten Wert
+    bleibt es beim upstream-Verhalten. Tests: `unconfirmed_uidvalidity_changes_nothing`,
+    `uidvalidity_confirmed_by_status`.
+31. **`ProcessedMail`-Status `PENDING` als Reservierung** (PR-066; `fetch/handler.rs` `reserve`,
+    `fetch/db.rs` `finalize_processed`): upstream legt `ProcessedMail` erst an, wenn der Chord fertig
+    ist; ein zweiter Abruf während langer Verarbeitung reiht dieselbe Mail erneut ein. PaperRust legt
+    vor dem Einreihen eine Zeile mit `status = "PENDING"` an (kwarg `processed_id`);
+    `apply_mail_action`/`error_callback` setzen genau diese Zeile auf `SUCCESS`/`FAILED`. Schlägt das
+    Einreihen fehl, wird die Zeile wieder gelöscht. Folgen: (a) `/api/processed_mail/` zeigt laufende
+    Mails mit `PENDING`; (b) stürzt der Prozess zwischen Reservierung und Einreihen ab, bleibt die
+    Zeile `PENDING` stehen – Eintrag löschen (`processed_mail.bulk_delete`), dann holt der nächste
+    Abruf die Mail; (c) Aufgaben ohne `processed_id` (ältere Versionen) legen die Zeile wie upstream
+    am Ende an; (d) läuft eine Aufgabe doppelt, entsteht keine zweite Zeile. Ohne DB getestet:
+    `handler::tests::no_chord_without_reservation`; SQL selbst nur per Review (kein DB-Test gelaufen).
+32. **Vorübergehend gescheiterte Mail-Aktion wird wiederholt** (PR-229; `fetch/tasks.rs`
+    `apply_mail_action_attempt`, `is_transient`, `retry_delay`): Verbindungsfehler (`connect …`,
+    `socket …`, `ssl error…`, DNS) beenden die Aktion nicht. Die Aufgabe bittet die Warteschlange um
+    Wiederholung nach 120 s, 900 s und 3600 s; die Reservierung bleibt `PENDING`, die Mail wird also
+    nicht erneut eingelesen. Erst der vierte Fehlschlag, oder ein Fehler, den der Server selbst
+    meldet (`NO`/`BAD`, Anmeldung abgelehnt), ergibt `FAILED` wie upstream. Test:
+    `tasks::tests::transient_failures_are_retried_with_a_bound`. Nicht gegen eine echte Warteschlange
+    gelaufen.
+33. **Aktion wie beim Einreihen** (PR-300; kwargs `action`, `action_parameter`; `fetch/tasks.rs`
+    `changed_action`): Hat die Regel inzwischen eine andere Aktion (oder bei Verschieben/Markieren
+    einen anderen Parameter), wird die eingereihte Mail nicht angefasst: übersprungen, `FAILED` mit
+    Grund (wie Nr. 24), ohne Verbindung. upstream führt die *neue* Aktion aus. Tests:
+    `changed_rule_action_skips_without_connecting`, `unchanged_rule_action_runs`.
+34. **Korrespondent aus Absender nur in der Sicht des Dokument-Besitzers** (PR-299; `fetch/db.rs`
+    `correspondent_from_name`): upstream sucht den Namen über alle Besitzer und legt ihn besitzerlos
+    an. PaperRust: Besitzer = der Besitzer, den das Dokument bekommt (eml: Regelbesitzer; Anhang:
+    Regelbesitzer nur mit `assign_owner_from_rule`). Gesucht wird nur unter dessen eigenen und den
+    besitzerlosen Korrespondenten (eigener zuerst), neu angelegt wird mit diesem Besitzer. Ohne
+    Besitzer: nur besitzerlose. `MultipleObjectsReturned` (Worker Nr. 13) kann nicht mehr auftreten.
+    Kein DB-Test gelaufen.
+35. **IMAP-Argumente** (PR-062): `folder`, `filter_*` und `action_parameter` einer Regel mit
+    Steuerzeichen → 400 `["Control characters are not allowed."]` (upstream nimmt sie an). Vor der
+    Ausgabe: jedes Kommandoargument mit CR/LF/NUL wird abgelehnt; ein Schlüsselwort muss ein
+    IMAP-`atom` sein (sonst Regel-Fehler vor dem Abruf bzw. Fehler vor `UID STORE`), in der Suche geht
+    ein Nicht-Atom als *eine* Zeichenkette hinaus; Gmail-Label, das kein Atom ist, wird in
+    Anführungszeichen gesendet; UIDs der Aktionen müssen Ziffern sein. Tests: `flags_check`,
+    `atoms_and_uids`, `keyword_stays_one_argument`, `keyword_cannot_inject_flags_or_commands`,
+    `gmail_label_with_spaces_is_one_argument`, `rules::tests::imap_text_refuses_control_characters`.
+36. **Speichergrenzen beim Abruf** (PR-064): vor den Inhalten `UID FETCH <uids> (UID RFC822.SIZE)`;
+    Inhalte in Stapeln bis 128 MiB Summe (eine einzelne Mail darf den Stapel allein füllen); Mails
+    über 128 MiB werden nicht geholt (Fehler im Log bei jedem Lauf, Mail bleibt im Postfach).
+    Webhook-Anhang höchstens 64 MiB, sonst scheitert die Aktion mit „document is too large …“.
+    Die IMAP-Befehlsfolge des Abrufs weicht dadurch von upstream ab (zusätzliches Größen-`FETCH`).
+    Tests: `sizes_and_batches`, `fetch_is_planned_by_size`, `oversized_webhook_document_is_refused`.
+37. **Feste Fristen** (PR-424, PR-068, ergänzt Worker Nr. 4 und Nr. 5 oben): jedes IMAP-Kommando hat
+    zusätzlich zur Lesefrist eine Gesamtfrist (= Zeitlimit; Inhalts-`FETCH` 30×) und ein Bytebudget
+    (32 MiB, Inhalts-`FETCH` 272 MiB); der Verbindungstest endet insgesamt nach 3× Zeitlimit. Eine
+    SMTP-Antwort hat eine Gesamtfrist (`EMAIL_TIMEOUT`), höchstens 256 Zeilen und 64 KiB. Tests:
+    `endless_untagged_responses_hit_the_command_deadline`, `endless_chatter_ends_the_connection_test`,
+    `endless_reply_is_bounded`.
+38. **GPG-Ausgabe begrenzt** (PR-420): Klartext höchstens 128 MiB, Diagnose höchstens 1 MiB; bei
+    Überschreitung wird `gpg` beendet, die Mail scheitert mit „Decryption failed: gpg output is larger
+    than …“ und der Abruf läuft weiter. Test: `gpg::tests::child_output_is_capped`.
+39. **Mail-Spool privat** (PR-067): Ordner 0700, Dateien 0600 unabhängig von der umask (Unix).
+    Tests: `spool_is_private` (nur Unix, unter Windows nicht gelaufen), `spool_files_are_created_once`.
+40. **SMTP-Anmeldung nur verschlüsselt** (PR-063): `AUTH PLAIN`, sonst `AUTH LOGIN`; `CRAM-MD5` wird
+    nicht unterstützt. Zugangsdaten gehen nur über TLS (`EMAIL_USE_SSL` oder erfolgreiches STARTTLS)
+    hinaus; Ausnahme: Gegenstelle auf Loopback. Sonst scheitert der Versand mit „SMTP login refused:
+    the connection is not encrypted …“. upstream sendet das Passwort auch im Klartext. Test:
+    `login_needs_encryption`.
+41. **Empfänger = genau ein Postfach** (PR-065): jeder Empfänger muss `adresse` oder
+    `Name <adresse>` mit gültiger Adresse sein (Regeln wie `documents.email`), sonst „Invalid
+    address“ vor dem Versand. Der Absender (`EMAIL_FROM`) wird wie bisher nur auf Zeilenumbrüche
+    geprüft (kann ein SMTP-Benutzername sein). Test: `recipients_are_single_mailboxes`.
+42. **Workflow-Effekte erst nach dem Festschreiben** (PR-349, ersetzt Worker Nr. 8 und Nr. 20):
+    `webhook_in` reiht den Webhook mit der Verbindung des Aufrufers **in dessen Transaktion** ein
+    (Sicherungspunkt; `TaskQueue::enqueue_in_conn`) – zurückgerollt = kein Webhook, festgeschrieben =
+    dauerhafte Aufgabe mit Wiederholungen. E-Mails, und Webhooks ohne solche Warteschlange, gehen im
+    Hintergrund erst hinaus, wenn `txid_status` die Transaktion als festgeschrieben meldet
+    (zurückgerollt oder nach 120 s noch offen → nicht gesendet, Warnung). **Offen:** die E-Mail liegt
+    bis zum Versand nur im Speicher; ein Prozessende dazwischen verliert sie (CROSS-REQUEST).
+    Test: `transaction_state_decides_the_effect`; Ablauf mit echter DB nicht gelaufen.
+43. **Webhook-Ziel in Logs gekürzt** (PR-350): Logs und Task-Fehlertext nennen nur
+    `schema://host[:port]` (`effects::webhook::log_target`). Test: `log_target_hides_secrets`.
+44. **OAuth-Erneuerung** (PR-387, PR-452): Erneuerung sperrt die Kontozeile (`FOR UPDATE`), liest sie
+    neu und speichert nur, wenn sie noch der Stand des Aufrufers ist; ein inzwischen gültiges Token
+    wird übernommen; geänderte Zugangsdaten bleiben. `PUT/PATCH /api/mail_accounts/{id}/` schreibt
+    `refresh_token` nie und `password`/`expiration` nur, wenn gesendet (upstream `save()` schreibt
+    alle Spalten). Client-ID/-Secret werden bei jeder Autorisierung/Erneuerung aktuell gelesen
+    (`MailConfig::gmail_credentials`/`outlook_credentials` über `pl_core::config::var`). Tests:
+    `refresh_respects_changes_made_meanwhile`, `oauth_client_data_is_read_live`; SQL ohne DB-Test.
+45. **Mehrere OAuth-Zustände je Sitzung** (PR-453, nur Leseseite): der Callback akzeptiert neben
+    `oauth_state` die Sitzungsliste `oauth_states` (`{"<state>": <Unix-Sekunden>}`, 600 s gültig).
+    Geschrieben wird sie von pl-auth-api (`ui_settings`); nach einem erfolgreichen Callback (Konto
+    angelegt) entwertet der Callback den benutzten Zustand über `pl_authz::session::consume_oauth_state`
+    (schlägt das fehl: Fehler im Log, der Callback gelingt trotzdem). Test: `several_states_per_session`;
+    das Entwerten braucht eine Sitzung in der Datenbank und ist nur übersetzt.
+46. **Mailregel speichern mit einer Verbindung** (PR-009): `rules::save_in` prüft (`validate_on`) und
+    schreibt vollständig über die Transaktion des Aufrufers; der Pool-Parameter wird nicht mehr benutzt.
+    Die Prüfungen sehen damit auch, was dieselbe Transaktion schon geschrieben hat. Neu, zusätzlich zu
+    den Pool-Fassungen: `perms::{content_type_id_on, guardian_has_perm_on, has_perms_owner_aware_on,
+    permitted_among_on, validate_set_permissions_on, resolve_pk_on, resolve_pks_on, resolve_user_pk_on}`,
+    `util::set_permissions_field_on`, `rules::validate_on`. Kein DB-Test.
+
+47. **E-mailing documents bounded** (audit 2026-12 A; `documents_email.rs`): at most
+    `MAX_RECIPIENTS` = 20 addresses (field error `addresses`: "Too many email addresses (at most 20)."),
+    at most `MAX_ATTACHMENT_BYTES` = 25 MiB of attachments, summed from the file metadata before
+    anything is read (400, text "The selected documents are too large to send by e-mail (limit
+    26214400 bytes). Select fewer documents."), and at most 10 e-mails per user and hour (429
+    "Request was throttled. Expected available in N seconds.", shared cache key
+    `throttle_paperrust_email_documents_<uid>`, same throttle code as `/api/token/`,
+    `pl_auth_api::throttle::allow_cached`; every attempt that passed validation and permissions
+    counts). The message is built (files read, base64) in `spawn_blocking`. upstream: none of these
+    limits. The workflow e-mail action with `include_document` uses the same 25 MiB cap: a larger
+    document is left out, the mail is sent without it and a warning is logged (the workflow does not
+    fail). Tests: `documents_email::tests::{recipients_are_capped, attachment_size_from_metadata}`,
+    `effects::tests::oversized_workflow_attachment_is_dropped`.
+48. **Loop protection for mails and webhooks** (audit 2026-12 B; `loopguard.rs`): every mail built by
+    `smtp::build_message` (workflow e-mails, "e-mail documents") carries `Auto-Submitted:
+    auto-generated` and `X-PaperRust-Instance: <marker>` (32 hex characters of SHA-256 over a fixed
+    label and `PAPERRUST_INSTANCE_ID`, or the secret key without it). The mail fetcher skips a message
+    carrying this instance's marker (log at info, recorded as processed without consumption, no
+    mail action). Mails from other instances or with `Auto-Submitted` alone are consumed as before.
+    Every workflow webhook carries `X-PaperRust-Webhook-Hop: 1` (a value set by the workflow author
+    is replaced). **Open:** incoming requests do not pass their hop count into the consume task and
+    the workflows (that needs a field in `DocumentMetadataOverrides`/task kwargs from pl-server
+    upload through pl-consumer to the webhook action), so a webhook chain between two instances is
+    not cut yet; the header lets the receiver detect it. Tests: `loopguard::tests::*`,
+    `effects::smtp::tests::recipients_are_single_mailboxes` (headers, no header injection),
+    `effects::webhook::tests::webhook_carries_hop_header`.
+49. **Manual mail run coalesced** (AUD-D10b; `accounts.rs` `process`, `celery::waiting_process_task`):
+    `POST /api/mail_accounts/{id}/process/` enqueues no further `process_mail_accounts` task while
+    one for the same account list (or for all accounts) is queued and not yet delivered
+    (`state='queued' AND attempts=0`, not revoked; PaperRust queue only). The answer stays
+    `{"result": "OK"}`. upstream enqueues on every call. A lookup error enqueues as before.
+    Test `celery::tests::waiting_task_query_shape` (query shape; the DB path is untested).
 
 ## Paritätsstand
 

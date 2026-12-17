@@ -5,8 +5,10 @@ import { api } from '../api/client'
 import { t } from '../lib/i18n'
 import { modals } from '../lib/modal.svelte'
 import ConfirmDialog from '../components/common/confirm-dialog/ConfirmDialog.svelte'
+import { toastService } from './toasts.svelte'
+import { claimOpenDocuments, OPEN_DOCUMENTS_KEY } from './account-storage'
 
-export const OPEN_DOCUMENTS_KEY = 'open-documents-service:openDocuments'
+export { OPEN_DOCUMENTS_KEY }
 const MAX_OPEN_DOCUMENTS = 5
 
 export class OpenDocumentsState {
@@ -14,15 +16,53 @@ export class OpenDocumentsState {
   private openDocuments: Document[] = []
   private dirtyDocuments = new Set<number>()
 
-  constructor(private storage: Storage | null = typeof sessionStorage !== 'undefined' ? sessionStorage : null) {
-    this.load()
+  /** Signed-in user the entries belong to; nothing is read from or written to the storage before bind(). */
+  private userId: number | null = null
+
+  constructor(private storage: Storage | null = typeof sessionStorage !== 'undefined' ? sessionStorage : null) {}
+
+  /**
+   * Called once the current user is known (main.ts, before the UI is mounted). Entries stored by another account
+   * in this tab are dropped unread: they hold titles, notes and field values that account was allowed to see.
+   */
+  bind(userId: number | null | undefined) {
+    this.userId = userId ?? null
+    this.openDocuments = []
+    this.dirtyDocuments.clear()
+    if (claimOpenDocuments(userId, this.storage)) {
+      this.load()
+      this.verify()
+    }
+    this.version++
+  }
+
+  /**
+   * Restored entries were stored earlier in this tab: ask the server whether each document may still be read.
+   * A revoked or deleted one is dropped (title and cached fields included); other errors change nothing.
+   */
+  private verify() {
+    for (const { id } of [...this.openDocuments]) {
+      api.getDocument(id, null, 'id').then(
+        () => {},
+        (e) => {
+          const status = (e as { status?: number } | null)?.status
+          if (status !== 403 && status !== 404) return
+          const index = this.openDocuments.findIndex((d) => d.id == id)
+          if (index < 0) return
+          this.openDocuments.splice(index, 1)
+          this.dirtyDocuments.delete(id)
+          this.save()
+        },
+      )
+    }
   }
 
   load() {
     const raw = this.storage?.getItem(OPEN_DOCUMENTS_KEY)
     if (!raw) return
     try {
-      this.openDocuments = JSON.parse(raw)
+      const v = JSON.parse(raw)
+      this.openDocuments = Array.isArray(v) ? v.filter((d) => d && typeof d === 'object' && typeof d.id === 'number') : []
     } catch {
       this.storage?.removeItem(OPEN_DOCUMENTS_KEY)
       this.openDocuments = []
@@ -82,8 +122,7 @@ export class OpenDocumentsState {
 
   /** Take over server state, keep unsaved fields */
   refreshDocument(id: number) {
-    const index = this.openDocuments.findIndex((d) => d.id == id)
-    if (index < 0) return
+    if (!this.openDocuments.some((d) => d.id == id)) return
     api.getDocument(id).then(
       (doc) => {
         const open = this.openDocuments.find((d) => d.id == id)
@@ -92,9 +131,20 @@ export class OpenDocumentsState {
         Object.assign(open, doc, unsaved)
         this.save()
       },
-      () => {
-        this.openDocuments.splice(index, 1)
-        this.save()
+      (e) => {
+        // The list may have changed while the request ran: look the entry up again by id, never by position.
+        const index = this.openDocuments.findIndex((d) => d.id == id)
+        if (index < 0) return
+        const status = (e as { status?: number } | null)?.status
+        if (status === 404 || status === 403) {
+          // gone or no longer permitted: the entry (and its cached content) must not stay
+          this.openDocuments.splice(index, 1)
+          this.dirtyDocuments.delete(id)
+          this.save()
+          return
+        }
+        // transient failure: keep the entry and its unsaved changes, tell the user the refresh failed
+        toastService.showError(t('common.error_while_loading_documents'), e)
       },
     )
   }
@@ -150,8 +200,12 @@ export class OpenDocumentsState {
 
   save() {
     this.version++
+    if (this.userId === null) return
     try {
-      this.storage?.setItem(OPEN_DOCUMENTS_KEY, JSON.stringify(this.openDocuments))
+      // The extracted text is always taken from the server again when a document is shown (DocumentDetail); it is
+      // only kept in the tab storage while it carries an unsaved edit.
+      const slim = this.openDocuments.map((d) => (d.__changedFields?.includes('content') ? d : { ...d, content: undefined }))
+      this.storage?.setItem(OPEN_DOCUMENTS_KEY, JSON.stringify(slim))
     } catch (e) {
       console.error('Error saving open documents to session storage', e)
     }

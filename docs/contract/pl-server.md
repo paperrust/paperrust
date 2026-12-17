@@ -165,6 +165,15 @@ Reihenfolge wie Djangos Antwortweg (umgekehrte `MIDDLEWARE`-Liste):
 `GET|HEAD /__rs/health` nur von Loopback-Peers → `200 {"status":"ok","rust_routes":N}`.
 Andere Peers bzw. andere `/__rs/…`-Pfade → Router-Fallback (404 wie ein unbekannter Pfad).
 
+"Local" (`frontline::health_is_direct_local`, audit PR-280) means: loopback TCP peer, none of the proxy
+headers `X-Forwarded-For/-Host/-Proto/-Port`, `Forwarded`, `X-Real-IP`, `Via`, HTTP/1.1 or newer (nginx
+talks HTTP/1.0 to its upstream by default), and a `Host` header that is absent or names `localhost`,
+`127.x.y.z` or `[::1]` (proxies that keep the public host name). The desktop supervisor, the container
+health check and the smoke scripts meet all of this. **Not covered:** a same-host proxy that speaks
+HTTP/1.1, adds no forwarding header and rewrites `Host` to the loopback address (e.g. nginx with
+`proxy_http_version 1.1` and without `proxy_set_header Host`); such a set-up must block `/__rs/` in the
+proxy. Closing this completely needs a shared secret between supervisor and server (open).
+
 ## Zugriffslog
 
 `target=paperless_rs::access`, Level info: Methode, Pfad **ohne Query** (Tokens/Suchbegriffe),
@@ -267,6 +276,15 @@ Rust-HTML, API/Nicht-Navigation/POST unverändert, `off` byte-transparent, Asset
 14. **415 aus dem Body-Gate** kommt vor der Authentifizierung (DRF parst erst beim Zugriff auf
     `request.data`, also nach Rechteprüfung): ein anonymer Formular-POST bekommt 415 statt 401/403, ohne
     `X-Api-Version`.
+15. **Free-space reserve on upload** (audit 2026-12 D): `POST /api/documents/post_document/` checks
+    once per request, before the body is spooled, that `SCRATCH_DIR` and `MEDIA_ROOT` keep
+    `PAPERRUST_MIN_FREE_BYTES` (default 1 GiB, `0` = off; `pl_consumer::diskspace`, helper
+    `pl_system::sysinfo::storage`); below it 507 `{"detail": "Not enough free disk space on the
+    server: N bytes free, at least M bytes required (PAPERRUST_MIN_FREE_BYTES). Try again later."}`
+    (no path; the path is in the log). upstream: no check. Test `upload::tests` (`low_space`).
+16. **Spool sweep with database** (audit 2026-12 E): the worker passes its pool to
+    `pl_consumer::consumer::scratch_sweeper`, which then also removes orphaned upload/mail spools
+    (see pl-consumer contract).
 
 ## CORE-REQUEST
 
@@ -296,6 +314,11 @@ Workspace-Abhängigkeiten, `Config::bind` = `127.0.0.1:8080`. Historie:
    entfernen oder auf `127.0.0.1:8080` angleichen. Die Django-Settings (Hosts, CORS,
    Cookie-Präfix, Kompression) übernimmt `pl-server` in `main.rs` aus `pl_core::Config`
    (`DjangoSettings::from_core`; Test `agrees_with_pl_core` sichert Gleichheit mit dem eigenen Parser).
+6. ~~pl-documents-write `cfi` without file move~~ done (2026-11-28): pl-documents-write offers
+   `cfi::update_or_create_deferred(conn, ctx, doc_id, field, value)` and
+   `cfi::soft_delete_deferred(conn, ctx, c, transaction_id)` (same DB/auditlog part as
+   `update_or_create` / `soft_delete(then_full_save=false)`, without `after_custom_field_saved`); the local
+   mirror `src/ai_cfi_tx.rs` is gone.
 
 ## Frontend und Betrieb ohne Django (W22, 2026-11-08, `src/frontend/`, `src/shutdown.rs`)
 
@@ -626,7 +649,8 @@ Immer nativ (bis 2026-11-14 nur mit PgQueue, sonst Proxy an Django/Channels). Vo
 ohne Djangos HTTP-Middleware, kein Host-Check). Authentifizierung nur per Session-Cookie (`AuthMiddlewareStack`,
 `pl_authz::Authz::session_user`); anonym → `403` ohne Body (wie granian). Nachrichten = `EventBus`-Ereignisse
 als `json.dumps(event)` (`WsPayload::to_ws_text`), `status_update`/`document_updated` nur bei `visible_to`
-(Superuser, Besitzer, `users_can_view`, Gruppe in `groups_can_view`), `documents_deleted` an alle; Heartbeat
+(Superuser, Besitzer, `users_can_view`, Gruppe in `groups_can_view`), `documents_deleted` nur mit den für
+den Nutzer sichtbaren Kennungen (Known differences 14c; Rechte werden laufend neu gelesen, 14); Heartbeat
 `{"type": "heartbeat"}` alle 30 s; Nachrichten des Clients werden ignoriert.
 
 ### Known differences (Worker/Upload/WebSocket)
@@ -638,8 +662,17 @@ als `json.dumps(event)` (`WsPayload::to_ws_text`), `status_update`/`document_upd
     `filename*`-Kodierung wie multer.
 13. **`csrfmiddlewaretoken` als Formularfeld** (Session-Auth ohne `X-CSRFToken`-Header) prüft pl-authz noch nicht
     (siehe INTEGRATION-TODO); die Angular-UI sendet den Header.
-14. **WebSocket-Gruppen** werden beim Verbindungsaufbau gelesen (upstream: je Ereignis `user.groups…aexists()`);
-    eine Gruppenänderung wirkt ab der nächsten Verbindung.
+14. **WebSocket rights** (changed 2026-11-29, audit PR-259): user, groups and superuser status are read at
+    connect time and read again before an event is delivered (and at every heartbeat) once they are older
+    than `ws::REVALIDATE_AFTER` (10 s), from the session cookie or device token of the handshake. A logout,
+    a deactivated account, a revoked device token or a failed look-up closes the socket; a group or
+    superuser change applies to the next event. Upstream keeps `scope["user"]` for the life of the socket
+    and only re-reads the groups per event.
+14c. **`documents_deleted` per client** (2026-11-29, audit PR-260): upstream sends the id list to every
+    connected user. Here a non-superuser only gets the ids of documents they could view (owner, unowned,
+    shared with them or a group; read from the database with the trashed rows, since the event carries no
+    permission data); if none is left, no event is sent. Ids whose row no longer exists are withheld from
+    non-superusers. Tests: `ws::tests::deleted_ids_are_restricted_per_client`.
 14a. **Geräte-Token am Socket** (2026-11-10): ohne Sitzungs-Cookie nimmt `/ws/status/` zusätzlich
     `Authorization: Bearer prt_…` an (gleiche Prüfung wie die API, `AuthMethod::DeviceToken`; widerrufen →
     403). Grund: Desktop-Modus 2b vermittelt den Socket aus dem Client-Kern (`pl-sync-client::wsrelay`), der
@@ -661,8 +694,18 @@ als `json.dumps(event)` (`WsPayload::to_ws_text`), `status_update`/`document_upd
     `document_id` statt eines gepickelten `Document` (aus Rust nicht sendbar). `remove_document_from_llm_index` wird im Worker noch von
     niemandem ausgelöst (upstream `post_delete` bei endgültigem Löschen; `empty_trash` löscht ohne diesen Empfänger).
 19. ~~`document_updated` ohne LLM-Index~~ – über `hooks::DocumentUpdatedHook` (W13).
-20. **Workflow-Aktion `APPLY_AI_SUGGESTIONS`** bei „Document Added“: pl-consumer reiht
-    `apply_ai_suggestions` noch nicht ein (Warnung im Log; CORE-REQUEST W10) – der Task-Handler selbst ist portiert.
+20. **Workflow action `APPLY_AI_SUGGESTIONS`** (corrected 2026-11-29, audit PR-275): the consumer does
+    enqueue it. After "Document Added" (`crates/pl-consumer/src/consumer.rs`, after `add_to_index`; also after
+    "Document Updated", scheduled, manual and bulk runs) it calls `workflows::enqueue_ai_suggestions`, which
+    puts one `documents.tasks.apply_ai_suggestions(action_id, document_id)` per collected action into the
+    PaperRust queue once the transaction is committed (upstream: `delay_on_commit`), plus the catch-up runs
+    of workflows whose AI condition was deferred. Preconditions: the consumer has a task queue
+    (`Consumer::queue`, always set by `worker::build_consumer`); without one the task is not queued and a
+    warning names the document and action. An enqueue error is logged, the ingestion stays successful.
+    The task itself needs the feature `ai`: a worker built without it registers the name as "not ported"
+    and the task fails with `NotImplementedError` (visible in `/api/tasks/`); with `ai` but AI switched off
+    or without a configured backend the handler `pl_ai::server::workflow::apply_ai_suggestions` ends without
+    changing the document (its result says so).
 21. **PaperRust-Aufgaben `paperrust.ai.*`** und der Beat-Eintrag für den Auslöser-Tag sind Erweiterungen
     (kein upstream-Gegenstück); `llmindex_index` bleibt unter dem upstream-Namen.
 22. **Kein Django, kein Celery, kein Redis** (2026-11-14): Proxy, Celery-Brücke, `param_guard`,
@@ -670,6 +713,119 @@ als `json.dumps(event)` (`WsPayload::to_ws_text`), `status_update`/`document_upd
     Route hat, antwortet 404; Form/Multipart auf JSON-Routen 404; Bodies > 2,5 MiB auf gepufferten Routen
     Djangos 400-Seite. Zugriffslog ohne `upstream_ms`, `via` nur `rust`/`internal`. Mehrprozessbetrieb
     braucht `PAPERRUST_CACHE=postgres` (Warnung sonst).
+23. **Atomic AI writes** (2026-11-27, pl-ai Known differences 24): `worker::ConsumerDocWriter` reports
+    `supports_transaction() = true`. Its `*_tx` methods write on the caller's connection and never
+    begin/commit: `save_tx`/`add_nested_tags_tx`/`remove_tags_tx` via `pl_consumer::docops` (auditlog
+    `LogEntry` as before), `get_or_create_tx` via `pl_ai::server::workflow::sql_get_or_create`, custom
+    fields via pl-documents-write `cfi::update_or_create_deferred` / `cfi::soft_delete_deferred` (same
+    auditlog entries as `cfi::update_or_create` / `cfi::soft_delete(then_full_save=false)`, **without**
+    `after_custom_field_saved`). `update_filename_and_move_files` (pl-consumer `files`) runs only in
+    `after_commit`, in its own transaction after the caller committed – so a rollback (e.g. the AI audit
+    insert fails) never leaves files moved while the row keeps the old name. Difference to the pool path:
+    after a custom-field-only change the file name check always runs (upstream only if the template uses
+    `custom_fields`; same result, one extra template render). The pool methods (`save`,
+    `set_custom_field`, …) are unchanged. See CORE-REQUEST 6 (done).
+    Tests: `tests/ai_writer_tx.rs` (`consumer_writer_is_transactional`; DB `tx_writes_roll_back_completely`
+    `#[ignore]`, needs `PAPERRUST_CONSUMER_TEST_DATABASE_URL` = copy `pl_consumer_test*`).
+24. **Upload limits** (2026-11-29, audit PR-237): upstream/Django spool an upload of any size.
+    `documents.post_document` limits the file content of one request (all file parts together) to
+    `PAPERRUST_UPLOAD_MAX_BYTES` (default 2 GiB, `0` = no limit; same setting as `documents.update_version`)
+    → `413 {"detail": "The uploaded file is too large (limit N bytes)."}`; a declared `Content-Length` that
+    cannot fit is refused before the transfer, otherwise reading stops at the limit and the partial file is
+    removed with the spool directory. At most `PAPERRUST_UPLOAD_PARALLEL` (default 4) uploads of this route
+    spool at the same time; further ones wait up to 60 s and then get `503` with `Retry-After: 30`. Files
+    already accepted and waiting for the worker are not counted (they are bounded by the queue, not here).
+25. **Number of form fields** (audit PR-240): like Django's `DATA_UPLOAD_MAX_NUMBER_FIELDS` the upload form
+    accepts at most 1000 non-file parts (empty ones count) → Django's 400 page (`TooManyFieldsSent`); the
+    bytes of a field name count against the 2.5 MiB limit before its content is read. Django's own counter
+    tolerates two more parts (`+ 2`).
+26. **Related objects of an upload** (audit PR-261): upstream validates `correspondent`, `document_type`,
+    `storage_path`, `tags` and `documentlink` targets against all objects. Here they must be visible to the
+    uploader (owner, unowned, shared with the user or a group; superusers: all), link targets changeable
+    (the rule of the regular document update). A hidden object answers exactly like a missing one
+    (`Invalid pk "N" - object does not exist.` / `Some documents in value don't exist or were specified
+    twice.`). Custom fields have no owner. The folder check (`folder`) is unchanged.
+27. **Request body idle timeout and connection limit** (audit PR-265): a request body that stops arriving
+    for 60 s (`body::BODY_IDLE_TIMEOUT`) ends the request – `408` with `Connection: close` on buffered
+    routes, a read error (the upload is cleaned up) on streaming routes. The listener keeps at most
+    `PAPERRUST_MAX_CONNECTIONS` connections open (default 2048, minimum 16, no "unlimited"; WebSockets
+    count until they close); at the limit new clients get a short 503 and are closed (no. 40). granian/Django have
+    neither (a reverse proxy usually does both there).
+28. **Shutdown waits for writing requests** (audit PR-266): after the listener has stopped, the process
+    waits up to 30 s (`detach::SHUTDOWN_GRACE`) for writing handlers that are still running – also those
+    whose client has disconnected – before worker, pool and runtime stop. What is still running then is
+    aborted and logged with its count (open transactions roll back).
+29. **Access log without secrets** (audit PR-258): besides `/share/<slug>` the access log (and every other
+    log line of pl-server that names a path) replaces the key of `/accounts/password/reset/key/<key>/` and
+    `/accounts/confirm-email/<key>/` by `<redacted>`, for finished, failed and aborted requests.
+30. **No compression for secret-bearing responses** (audit PR-271): responses below
+    `compress::UNCOMPRESSED_PATH_PREFIXES` (account pages, profile, token and auth endpoints, share links,
+    device tokens) are never compressed, so their length does not leak how well a reflected guess matches
+    a secret. Upstream compresses them (gzip with Django's random padding, zstd/br without). Everything
+    else negotiates as before.
+31. **Manual workflow runs are checked again at run time** (audit PR-267): the worker refuses
+    `run_workflows_for_documents` when the workflow has been disabled since it was queued (task result
+    `not run: …`), and – for jobs that carry `actor_id` – when that user no longer exists or is inactive; the
+    run is limited to the documents the user may still change and owns (or that are unowned). Jobs without
+    `actor_id` (system catch-up runs; today also the API jobs, see CROSS-REQUEST) only get the workflow check.
+32. **Reprocessing reports failure** (audit PR-330): `update_document_content_maybe_archive_file` fails
+    with `ReprocessError` when no parser exists or parsing/saving failed; upstream logs and reports success.
+33. **`paperrust.ai.llm_index_compact`** (audit PR-250): result `"compacted"` / `"not needed"`; a compaction
+    deferred because index readers were active succeeds with a `deferred: …` text; a failed one fails.
+34. **routes.toml and optional modules** (audit PR-135): entries `ai.*` are ignored with a warning by a
+    server built without the feature `ai`; every other unknown id is still a start-up error.
+35. **Light UI below `PAPERLESS_FORCE_SCRIPT_NAME`** (audit PR-286): the entry pages reference their files
+    as `<script name>/rs/app/…`, and the redirects of the UI (`/rs/app` → `/rs/app/`, old Angular paths,
+    login redirect incl. `next`) carry the script name. Files loaded by the scripts themselves (pdf.js
+    worker) still use the build-time base (frontend follow-up).
+36. **AI transcript in the document transaction** (audit PR-325/PR-326/PR-327): `worker::AiVisionOcr`
+    implements `records_in_tx() = true` and `record_tx` (`pl_ai::server::vision::record_on`), so pl-consumer
+    writes the transcript and the "KI-Abschrift" label in the transaction that stores the document text;
+    a failure there fails the ingestion/reprocessing instead of leaving AI text without its record. A run
+    without AI text on a database without the table `paperrust_ai_transcript` (pl-ai migrations never
+    applied) is a no-op instead of an error. `record` (after the commit) is no longer called for this service.
+37. **Shared Basic-auth throttle** (audit PR-239): both places that build `Authz` (`build_app`,
+    `api_v2::legacy_router`) call `with_cache(state)`; failed Basic logins count across server processes
+    (pl-authz Known differences 22).
+38. **`GET /rs/api/v2/server` without `sync` while capture is off** (audit PR-166): `SyncFeed::meta()` answers
+    `NotInstalled` when `pl_sync::enabled` is false (after `manage sync disable`); pl-api-v2 then leaves
+    `sync` out of `features` and the feed fields are `null`. Calls that need the feed (`/sync/changes`)
+    keep answering 503 `not_installed`. One extra small query per `meta()` call.
+39. **Manual workflow run names its user** (audit PR-267): the handler of `run_workflows_for_documents`
+    passes `actor_id` from the kwargs to `Consumer::run_workflows_for_documents_by`; the consumer checks the
+    user again and records the user as the audit actor. A run refused there ends as a successful task with
+    the result `not run: <reason>`, like a run refused by the worker gate.
+40. **Overload protection** (DoS audit 2026-12-11; replaces the "wait in the listen backlog" part of no. 27).
+    granian/Django have none of this; a reverse proxy usually does part of it.
+    * Connections (`serve.rs`): every connection is accepted and checked by `ConnLimits::admit`. Over
+      `PAPERRUST_MAX_CONNECTIONS` (2048) or over `PAPERRUST_MAX_CONNECTIONS_PER_IP` (default 128, `0` = off;
+      IPv6 per /64; loopback and `PAPERLESS_TRUSTED_PROXIES` exempt) it gets a best-effort
+      `503 Retry-After: 1` and is closed. `LOOPBACK_RESERVED_CONNECTIONS` (8) slots are for loopback only,
+      so `/__rs/health` still gets in. The accept loop never stalls any more.
+    * Timeouts: first byte 10 s (`FIRST_BYTE_TIMEOUT`; hyper-util's HTTP/1-or-2 detection has none), HTTP/1
+      header read 15 s (`HEADER_READ_TIMEOUT`, was 60 s; also closes idle keep-alive connections), idle
+      connection 90 s without a successful read/write while no handler of the connection is working
+      (`CONN_IDLE_TIMEOUT`, `IdleIo` + `idle_watchdog`), 600 s while one is (`CONN_BUSY_IDLE_TIMEOUT`).
+      Upgraded connections (WebSocket) leave the watchdog; `ws.rs` has its own send timeout.
+    * HTTP/2: keep-alive ping 30 s / ack timeout 20 s, at most 64 concurrent streams per connection.
+      HTTP/1 buffer at most 64 KiB (`H1_MAX_BUF_SIZE`; hyper's minimum is 8 KiB, default ~400 KiB) – also the
+      largest request head.
+    * Requests: at most `PAPERRUST_MAX_REQUESTS_IN_FLIGHT` (512, minimum 16) handled at the same time; over
+      it `503 {"detail": "Server is busy, please try again in a moment."}` with `Retry-After: 1` at once (no
+      queue). Loopback `/__rs/health` is exempt. A reading request holds its permit until the handler
+      answered (streamed response bodies do not count); a writing request's permit moves with the detached
+      handler (`detach.rs`, `serve::InFlight`) and counts until it finished, also after the client left.
+      Sync long polls hold a permit while they wait; they are bounded by the long-poll pool
+      (`PAPERRUST_DB_LONGPOLL_CONNECTIONS`, 8) and the per-credential cap of pl-api-v2. WebSockets hold
+      one only until the 101 answer.
+    * Bodies (`body.rs`): besides the 60 s idle limit per piece a total deadline of
+      `max(60 s, size / PAPERRUST_BODY_MIN_RATE)` (default 16 KiB/s, `0` = off); buffered bodies use the
+      declared length (else what has arrived) → `408`; streamed bodies (uploads) measure from the
+      handler's first read and use the bytes received so far → read error. No change in `upload.rs` needed.
+    * WebSocket (`ws.rs`): client messages/frames at most 4 KiB (`MAX_CLIENT_MESSAGE`), every send at
+      most 10 s (`SEND_TIMEOUT`, then the socket closes), at most 16 sockets per account and process
+      (`MAX_SOCKETS_PER_USER`; the newest is refused with `429`), and the visibility of `documents_deleted`
+      is looked up once per account and event (`DeletedCache`, 5 s).
 
 ## Parität Proxy vs. Django (Geschichte: manuell, 2026-11-08, Referenz granian :8000, paperless-rs :8080 ohne Rust-Route; Proxy seit 2026-11-14 entfernt)
 
@@ -835,7 +991,7 @@ Bewusst behalten (Geschwindigkeit vor Speicher): übersetzte Sprachdaten je benu
 Dokument neu übersetzen, ~0,1–0,5 s), das zwischengespeicherte Klassifikator-Modell der Vorschläge, der
 Suchindex-Leser, geladene PDFium-Bibliothek. Nicht gemessen: Release-Build, Linux/arm64 (PSS), Tesseract
 (hier nicht installiert; wird nach `PAPERRUST_OCR_ENGINE_IDLE_SECS` freigegeben). Die arm64-Zahl
-170–200 MiB ist mit einem Lauf von `tools/bench-arm64` auf dem neuen Stand nachzuprüfen.
+170–200 MiB ist mit einem Lauf von `tools/bench-arm` auf dem neuen Stand nachzuprüfen.
 
 ## Ausfall-Befund C1 (tests/chaos, 2026-11-18)
 
@@ -846,3 +1002,11 @@ Dateien bleiben erreichbar. `cli.rs` startet `pl_core::dbconn::watch_health`. Vo
 Lesende API-Anfragen (GET/HEAD), die schon liefen, als die DB wegbrach, enden mit derselben 503, sobald
 die DB als weg gilt und sie länger als 3 s (`RETRY_LIMIT`) laufen (Gesamtprüfung 2026-11-18: vorher
 wartete so eine Anfrage bis zur Rückkehr der DB, gemessen 17,9 s); schreibende laufen weiter.
+
+## Upload: ASN bound (verification/lean, 2026-12-11)
+
+Known difference: `POST /api/documents/post_document/` refuses `archive_serial_number` above
+`2147483647` with 400 `Ensure this value is less than or equal to 2147483647.` upstream's validator
+allows up to `4294967295`, but the `integer` column cannot store such a value; upstream then fails in
+the consume task with a database error. Constant `upload::ASN_MAX_STORABLE`; same bound as
+`pl_consumer::consumer::ASN_MAX_STORABLE` and `pl_labels::ASN_MAX_STORABLE`.

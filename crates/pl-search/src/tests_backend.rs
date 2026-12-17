@@ -275,3 +275,160 @@ fn query_mode_bare_words_are_anded() {
     let b = SearchBackend::new(settings(&dir, Some("en"), None));
     assert_eq!(text(&b, "invoice electricity"), vec![201]);
 }
+
+// ---------------------------------------------------------------------------
+// Audit findings PR-231 / PR-232 / PR-234
+// ---------------------------------------------------------------------------
+
+/// PR-231: the permission columns of the index are old (the share of user 5 on document 9 was
+/// revoked in the database, the indexer has not caught up or is paused). With the state read from
+/// the database at request time no word of that document may come back – and a document shared
+/// in the meantime works without waiting for the indexer.
+#[test]
+fn autocomplete_follows_the_database_not_the_index_columns() {
+    use crate::backend::AclPatch;
+    let mut revoked = TestDoc::new(9, "secretword", "confidential salary");
+    revoked.owner_id = Some(6);
+    revoked.viewer_ids = vec![5];
+    let mut own = TestDoc::new(10, "seaside", "holiday");
+    own.owner_id = Some(5);
+    let mut foreign = TestDoc::new(11, "sealed", "envelope");
+    foreign.owner_id = Some(6);
+    let (_t, b) = backend_with(&[revoked, own, foreign]);
+    let u = SearchUser { id: 5, group_ids: vec![] };
+    let words = |acl: &AclPatch, term: &str| b.autocomplete_checked(term, 10, Some(&u), acl).unwrap();
+
+    // what the stale index alone would answer
+    assert_eq!(words(&AclPatch::Index, "se"), vec!["seaside", "secretword"]);
+    // document 9 has a pending change and is not visible any more
+    let patch = AclPatch::Patch { deny: vec![9], allow: vec![] };
+    assert_eq!(words(&patch, "se"), vec!["seaside"]);
+    assert!(words(&patch, "sal").is_empty() && words(&patch, "conf").is_empty());
+    // pending change, still (or newly) visible per database: 11 was just shared
+    let patch = AclPatch::Patch { deny: vec![9, 11], allow: vec![11] };
+    assert_eq!(words(&patch, "se"), vec!["sealed", "seaside"]);
+    // no trustworthy index permissions at all (reader not current, table missing)
+    assert_eq!(words(&AclPatch::Only(vec![10]), "se"), vec!["seaside"]);
+    assert_eq!(words(&AclPatch::Only(vec![10, 11]), "se"), vec!["sealed", "seaside"]);
+    assert!(words(&AclPatch::Only(vec![]), "se").is_empty());
+    assert!(words(&AclPatch::Only(vec![424242]), "se").is_empty(), "id not in the index");
+    // superusers are not filtered
+    assert_eq!(b.autocomplete_checked("se", 10, None, &AclPatch::Only(vec![])).unwrap(), vec!["sealed", "seaside", "secretword"]);
+}
+
+/// PR-232: two readers (two server processes) on one index. A commit revokes the visibility of a
+/// hit outside the first page. Without an explicit reload the second reader must show the new
+/// state once `ensure_fresh` was called (count, complete id list and every window).
+#[test]
+fn second_reader_is_current_after_ensure_fresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("index");
+    let doc = |id: u64, viewers: Vec<u64>| {
+        let mut d = TestDoc::new(id, &format!("report {id}"), "quarterly report");
+        d.owner_id = Some(6);
+        d.viewer_ids = viewers;
+        d
+    };
+    write_docs(&dir, Some("en"), &(1..=6).map(|i| doc(i, vec![5])).collect::<Vec<_>>());
+    let a = SearchBackend::new(settings(&dir, Some("en"), None));
+    let b = SearchBackend::new(settings(&dir, Some("en"), None));
+    let u = SearchUser { id: 5, group_ids: vec![] };
+    let window =
+        |be: &SearchBackend, w: Option<usize>| be.search_window("report", Some(&u), Some("created"), false, SearchMode::Text, None, w).unwrap();
+    for be in [&a, &b] {
+        be.ensure_fresh().unwrap();
+        assert_eq!(window(be, Some(2)).total, 6);
+    }
+    let first_page: Vec<i64> = window(&a, Some(2)).ids;
+
+    // revoke the share on a document that is NOT on the first page
+    let all = window(&a, None).ids;
+    let victim = *all.iter().find(|id| !first_page.contains(id)).unwrap();
+    write_docs(&dir, Some("en"), &[doc(victim as u64, vec![])]);
+
+    for be in [&a, &b] {
+        be.ensure_fresh().unwrap();
+        let w = window(be, Some(2));
+        assert_eq!(w.total, 5, "hit count without the revoked document");
+        let full = window(be, None);
+        assert_eq!(full.total, 5);
+        assert!(!full.ids.contains(&victim), "revoked id must not be in the complete id list");
+        assert_eq!(full.ids.len(), 5);
+        assert!(be.autocomplete("rep", 10, Some(&u)).unwrap().contains(&"report".to_string()));
+    }
+    // calling it again without a commit changes nothing
+    a.ensure_fresh().unwrap();
+    assert_eq!(window(&a, None).total, 5);
+}
+
+/// PR-232: if the reader cannot be brought up to the last commit (reload fails), `ensure_fresh`
+/// reports it – the callers then do not use the index permissions (exact path).
+#[test]
+fn failed_reload_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("index");
+    write_docs(&dir, Some("en"), &[TestDoc::new(1, "report", "x")]);
+    let b = SearchBackend::new(settings(&dir, Some("en"), None));
+    b.ensure_fresh().unwrap();
+    // the commit marker is unreadable (index directory damaged or being replaced)
+    let meta = dir.join("meta.json");
+    let saved = std::fs::read(&meta).unwrap();
+    std::fs::remove_file(&meta).unwrap();
+    assert!(b.ensure_fresh().is_err(), "missing meta.json");
+    std::fs::write(&meta, b"{ not a tantivy meta").unwrap();
+    assert!(b.ensure_fresh().is_err(), "reload of a broken meta.json fails");
+    assert!(b.ensure_fresh().is_err(), "and keeps failing: the broken state is not remembered as current");
+    std::fs::write(&meta, &saved).unwrap();
+    b.ensure_fresh().unwrap();
+    // a missing index (in-RAM stand-in) has nothing to show and is "fresh"
+    let none = SearchBackend::new(settings(&tmp.path().join("nope"), Some("en"), None));
+    none.ensure_fresh().unwrap();
+}
+
+/// PR-234: same result as the full "collect everything, sort, truncate" for every limit, across
+/// several segments, with and without a permission filter; and the scan budget stops the work.
+#[test]
+fn autocomplete_top_k_equals_full_ranking_and_is_bounded() {
+    use crate::backend::{ScanBudget, terms_with_prefix, terms_with_prefix_bounded};
+    use tantivy::Index;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("index");
+    // three commits = several segments; words with different and equal frequencies
+    let words = ["alpha", "alpine", "almond", "alto", "album", "alert", "alley", "aloe"];
+    let mut id = 0u64;
+    for round in 0..3usize {
+        let mut docs = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            for _ in 0..((i + round) % 4) {
+                id += 1;
+                let mut d = TestDoc::new(id, w, "x");
+                d.owner_id = Some(if id.is_multiple_of(3) { 6 } else { 5 });
+                docs.push(d);
+            }
+        }
+        write_docs(&dir, Some("en"), &docs);
+    }
+    let index = Index::open_in_dir(&dir).unwrap();
+    crate::tokenizer::register_tokenizers(&index, Some("en"));
+    let searcher = index.reader().unwrap().searcher();
+    let u = SearchUser { id: 5, group_ids: vec![] };
+    let filter = crate::backend::build_permission_filter(&index, &u).unwrap();
+    for f in [None, Some(&*filter)] {
+        let full = terms_with_prefix(&searcher, "autocomplete_word", "al", f, None).unwrap();
+        assert!(full.len() >= 5, "{full:?}");
+        for limit in 1..=full.len() + 1 {
+            let top = terms_with_prefix_bounded(&searcher, "autocomplete_word", "al", f, Some(limit), &ScanBudget::AUTOCOMPLETE).unwrap();
+            assert_eq!(top, full[..limit.min(full.len())], "limit {limit}, filtered {}", f.is_some());
+        }
+        // term budget: only the first terms in dictionary order are looked at
+        let two = ScanBudget { max_terms: 2, max_postings: u64::MAX };
+        let few = terms_with_prefix_bounded(&searcher, "autocomplete_word", "al", f, Some(10), &two).unwrap();
+        assert!(few.len() <= 2 && few.iter().all(|w| w.as_str() <= "alert"), "{few:?}");
+    }
+    // posting budget (filtered counting): nothing is read beyond it
+    let none = ScanBudget { max_terms: usize::MAX, max_postings: 0 };
+    assert!(terms_with_prefix_bounded(&searcher, "autocomplete_word", "al", Some(&*filter), Some(10), &none).unwrap().is_empty());
+    // the request limit is capped
+    let b = SearchBackend::new(settings(&dir, Some("en"), None));
+    assert!(b.autocomplete("al", usize::MAX, None).unwrap().len() <= crate::backend::AUTOCOMPLETE_MAX_LIMIT);
+}

@@ -87,6 +87,12 @@
   }
 
   let reloadKey = $state(0)
+  // password that opened a protected PDF in the preview; handed to the PDF editor, forgotten with the document
+  let pdfPassword = $state<string | undefined>(undefined)
+  $effect(() => {
+    void id
+    pdfPassword = undefined
+  })
   $effect(() => {
     const my = id
     void reloadKey
@@ -162,7 +168,7 @@
           {@const d = doc}
           <Menu label={t('common.actions')} onclose={() => (actionsOpen = false)} width="15rem">
             {#if pdf.isPdf(d)}
-              <button type="button" role="menuitem" class="d2-menu-item" id="d2-act-pdf-editor" disabled={!canEditOwn} onclick={() => act(() => pdf.openPdfEditor(d, afterPdfEdit))}><Icon name="file-earmark-break" />{t('common.pdf_editor')}</button>
+              <button type="button" role="menuitem" class="d2-menu-item" id="d2-act-pdf-editor" disabled={!canEditOwn} onclick={() => act(() => pdf.openPdfEditor(d, afterPdfEdit, pdfPassword))}><Icon name="file-earmark-break" />{t('common.pdf_editor')}</button>
               <button type="button" role="menuitem" class="d2-menu-item" id="d2-act-redact" disabled={!canEditOwn} onclick={() => act(() => pdf.openRedact(d))}><Icon name="eraser" />{t('pdftools.redact_menu')}</button>
               <button type="button" role="menuitem" class="d2-menu-item" id="d2-act-shrink" disabled={!canEditOwn} onclick={() => act(() => pdf.openShrink(d))}><Icon name="arrows-angle-contract" />{t('pdftools.shrink_menu')}</button>
             {/if}
@@ -197,7 +203,7 @@
   {:else if doc}
     <div class="body" class:wide>
       {#if wide}
-        <div class="pvcol"><Preview {doc} /></div>
+        <div class="pvcol"><Preview {doc} bind:password={pdfPassword} /></div>
       {/if}
       <div class="metacol">
         <div class="tabs" role="tablist" aria-label={t('m.workspace.document')}>
@@ -216,7 +222,7 @@
         </div>
         <div class="panel" class:d2-scroll={tab !== 'preview'} role="tabpanel" id="d2-tabpanel" aria-labelledby="d2-tab-{tab}">
           {#if tab === 'preview'}
-            <Preview {doc} />
+            <Preview {doc} bind:password={pdfPassword} />
           {:else if tab === 'details'}
             {#if doc}<AskDocument {doc} />{/if}
             {#key reloadKey}<MetaForm {doc} onsaved={(d) => (doc = { ...doc!, ...d })} onreload={() => reloadKey++} />{/key}

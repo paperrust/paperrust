@@ -435,7 +435,9 @@ async fn swagger(
     h.insert("cross-origin-opener-policy", HeaderValue::from_static("unsafe-none"));
     h.insert(header::ALLOW, allow);
     let expires = (chrono::Utc::now() + chrono::Duration::seconds(31_449_600)).format("%a, %d %b %Y %H:%M:%S GMT");
-    let cookie = format!("{}={secret}; expires={expires}; Max-Age=31449600; Path=/; SameSite=Lax", cfg.csrf_cookie_name);
+    // PR-363: HTTPS-only with `PAPERRUST_COOKIE_SECURE` (read like `pl_auth_api::session::cookie_secure`).
+    let secure = if cfg.env.bool("PAPERRUST_COOKIE_SECURE", "false").unwrap_or(false) { "; Secure" } else { "" };
+    let cookie = format!("{}={secret}; expires={expires}; Max-Age=31449600; Path=/; SameSite=Lax{secure}", cfg.csrf_cookie_name);
     if let Ok(v) = HeaderValue::from_str(&cookie) {
         h.append(header::SET_COOKIE, v);
     }

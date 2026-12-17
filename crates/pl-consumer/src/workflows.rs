@@ -462,7 +462,7 @@ pub async fn record_run(conn: &mut PgConnection, workflow_id: i64, trigger_type:
         ])
         .to_owned();
     let (sql, v) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -822,7 +822,7 @@ async fn native_soft_delete(conn: &mut PgConnection, audit: &AuditLog, doc_id: i
         let sql = format!(
             "UPDATE {table} SET deleted_at = $2, restored_at = NULL, transaction_id = $3 WHERE document_id = $1 AND deleted_at IS NULL"
         );
-        sqlx::query(&sql).bind(doc_id as i32).bind(now).bind(tid).execute(&mut *conn).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc_id as i32).bind(now).bind(tid).execute(&mut *conn).await?;
     }
     sqlx::query("DELETE FROM documents_documentbarcode WHERE document_id = $1").bind(doc_id as i32).execute(&mut *conn).await?;
     let mut doc = DocInstance::from_db(row);
@@ -888,6 +888,37 @@ pub fn deferred_kwargs(d: &DeferredRun) -> serde_json::Map<String, Value> {
     kw.insert("filter_documents".into(), Value::Bool(true));
     kw.insert("match_trigger".into(), Value::from(d.trigger_type));
     kw
+}
+
+/// One task to enqueue after the commit: (task name, kwargs).
+pub type PostCommitTask = (String, serde_json::Map<String, Value>);
+
+/// The tasks of [`enqueue_ai_suggestions`] as data, in the same order (PR-017: the consumer notes
+/// them in the ingestion transaction, so a redelivered consume task can still queue them).
+pub fn post_commit_tasks(outcome: &RunOutcome) -> Vec<PostCommitTask> {
+    let deferred = outcome.deferred.iter().map(|d| (crate::manual::RUN_WORKFLOWS_FOR_DOCUMENTS.to_string(), deferred_kwargs(d)));
+    let ai = outcome.ai_suggestions.iter().map(|(action_id, document_id)| {
+        (APPLY_AI_SUGGESTIONS_TASK.to_string(), ai_suggestions_kwargs(*action_id, *document_id))
+    });
+    deferred.chain(ai).collect()
+}
+
+/// Enqueues `tasks`. With `parent` (id of the consume task) every task gets a fixed id derived
+/// from it and its position, so enqueueing the same list again changes nothing. Error → log.
+pub async fn enqueue_post_commit_tasks(queue: Option<&dyn pl_queue::TaskQueue>, tasks: &[PostCommitTask], parent: Option<&str>) {
+    for (index, (name, kwargs)) in tasks.iter().enumerate() {
+        let Some(q) = queue else {
+            tracing::warn!(target: "paperless.handlers", "No task queue available, follow-up task {name} not queued");
+            continue;
+        };
+        let opts = pl_queue::EnqueueOptions {
+            task_id: parent.map(|p| crate::task::derived_task_id(p, "post-commit", index)),
+            ..Default::default()
+        };
+        if let Err(e) = q.enqueue(name, kwargs.clone(), opts).await {
+            tracing::error!(target: "paperless.handlers", "Could not queue follow-up task {name}: {e}");
+        }
+    }
 }
 
 /// Enqueue the collected `apply_ai_suggestions` and runs to be caught up (after the commit).
@@ -1008,7 +1039,7 @@ pub async fn run_workflows(
     }
     let original_file: PathBuf = match (env.original_file, env.settings) {
         (Some(p), _) => p.to_path_buf(),
-        (None, Some(s)) => crate::files::source_path(s, &doc.row),
+        (None, Some(s)) => crate::files::source_path_for_read(s, &doc.row),
         (None, None) => PathBuf::new(),
     };
     let workflows = match workflow_to_run {
@@ -1036,7 +1067,7 @@ pub async fn run_workflow_list(
     }
     let original_file: PathBuf = match (env.original_file, env.settings) {
         (Some(p), _) => p.to_path_buf(),
-        (None, Some(s)) => crate::files::source_path(s, &doc.row),
+        (None, Some(s)) => crate::files::source_path_for_read(s, &doc.row),
         (None, None) => PathBuf::new(),
     };
     run_workflow_list_inner(conn, env, trigger_type, doc, workflows, original_file, outcome, MatchMode::Evaluate).await
@@ -1074,7 +1105,7 @@ pub async fn run_workflow_as(
     }
     let original_file: PathBuf = match (env.original_file, env.settings) {
         (Some(p), _) => p.to_path_buf(),
-        (None, Some(s)) => crate::files::source_path(s, &doc.row),
+        (None, Some(s)) => crate::files::source_path_for_read(s, &doc.row),
         (None, None) => PathBuf::new(),
     };
     let mode = if skip_matching { MatchMode::Bypass } else { MatchMode::Evaluate };
@@ -1284,7 +1315,7 @@ async fn apply_assignment_to_document(
                     {
                         // W7: `instance.save()` → auditlog `log_update` (old value from the DB)
                         let old: Option<Value> =
-                            sqlx::query_scalar(&format!("SELECT to_jsonb({col_name}) FROM documents_customfieldinstance WHERE id = $1"))
+                            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT to_jsonb({col_name}) FROM documents_customfieldinstance WHERE id = $1")))
                                 .bind(inst_id)
                                 .fetch_optional(&mut *conn)
                                 .await?
@@ -1295,7 +1326,7 @@ async fn apply_assignment_to_document(
                             .and_where(Expr::col(a("id")).eq(inst_id))
                             .to_owned();
                         let (sql, v) = q.build_sqlx(PostgresQueryBuilder);
-                        sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+                        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
                         let repr =
                             format!("{} : {}", f.name, crate::audit::custom_value_for_search(&f.data_type, &value, f.extra_data.as_ref()));
                         audit
@@ -1536,7 +1567,7 @@ async fn apply_removal_to_document(
                 .and_where(Expr::col(a(ident)).is_in(ids.iter().map(|i| *i as i32)))
                 .to_owned();
             let (sql, v) = d.build_sqlx(PostgresQueryBuilder);
-            sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+            sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
         }
     }
     if action.remove_all_custom_fields || !action.remove_custom_fields.is_empty() {
@@ -1546,7 +1577,7 @@ async fn apply_removal_to_document(
             d.and_where(Expr::col(a("field_id")).is_in(action.remove_custom_fields.iter().map(|i| *i as i32)));
         }
         let (sql, v) = d.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
     }
     Ok(())
 }

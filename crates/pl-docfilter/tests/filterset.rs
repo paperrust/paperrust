@@ -216,9 +216,10 @@ fn date_filters() {
 
 #[test]
 fn shared_by_and_duplicates() {
-    assert!(is_internal(&filter_sql("shared_by__id=abc")));
-    // forms.Field: empty string is not None → int("") → 500 like upstream
-    assert!(is_internal(&filter_sql("shared_by__id=")));
+    // int(value) fails: upstream ValueError → 500, here a field error (PR-109)
+    assert_eq!(validation(filter_sql("shared_by__id=abc")), json!({"shared_by__id": ["Enter a number."]}));
+    // forms.Field: empty string is not None → int("") fails the same way
+    assert_eq!(validation(filter_sql("shared_by__id=")), json!({"shared_by__id": ["Enter a number."]}));
     assert_eq!(filter_sql("shared_by__id=99999999999").unwrap(), "WHERE FALSE");
     let s = filter_sql("shared_by__id=5").unwrap();
     assert!(
@@ -362,4 +363,42 @@ fn folder_filters() {
     let p = futures::executor::block_on(pl_docfilter::ast::parse_filters(&qp, &ctx(), &upstream_fields(), false)).unwrap();
     use pl_domain::filter::{FolderCond, Pred};
     assert_eq!(p, Pred::And(vec![Pred::Folder(FolderCond::In(vec![7])), Pred::Not(Box::new(Pred::Folder(FolderCond::Any)))]));
+}
+
+/// PR-342 (v1 part): for a restricted caller a folder filter only counts folders that caller may
+/// see – a hidden folder confirms no members, and a subtree walk neither starts at nor passes one.
+#[test]
+fn folder_filters_respect_folder_visibility() {
+    use pl_domain::filter::{FolderCond, Pred};
+    let user = regular_user();
+    let mut c = ctx();
+    c.viewer = pl_docfilter::Viewer::of(&user);
+    let vis = |alias: &str| {
+        format!(
+            r#"("{alias}"."owner_id" = 7 OR "{alias}"."owner_id" IS NULL OR EXISTS (SELECT 1 FROM "paperrust_folder_grant" AS "pfg" WHERE "pfg"."folder_id" = "{alias}"."id" AND "pfg"."subject" = ANY(string_to_array('7', ',')::bigint[]) AND "pfg"."perms" & 1 <> 0))"#
+        )
+    };
+    let run = |q: &str| filter_sql_with(q, &user, &c, &upstream_fields()).unwrap();
+    let member = format!(r#"EXISTS (SELECT 1 FROM "paperrust_folder" AS "pfv" WHERE "pfv"."id" = "pdf"."folder_id" AND {})"#, vis("pfv"));
+    let s = run("folder__id=5");
+    assert!(s.contains(r#""pdf"."folder_id" IN (5)"#) && s.contains(&member), "{s}");
+    // "Unsorted" for this caller = no folder, or only a folder the caller cannot see
+    let s = run("folder__isnull=1");
+    assert!(s.starts_with("WHERE NOT EXISTS(") && s.contains(&member), "{s}");
+    let s = run("folder__id__tree=3,4");
+    assert!(
+        s.contains(&format!(
+            r#"WITH RECURSIVE "pft"("id") AS (SELECT "pfr"."id" FROM "paperrust_folder" AS "pfr" WHERE "pfr"."id" IN (3, 4) AND {} UNION SELECT "pfc"."id" FROM "paperrust_folder" AS "pfc" INNER JOIN "pft" ON "pfc"."parent_id" = "pft"."id" WHERE {}) SELECT "pft"."id" FROM "pft""#,
+            vis("pfr"),
+            vis("pfc")
+        )),
+        "{s}"
+    );
+    // without a caller in the context (superuser, system) nothing changes
+    let open = filter_sql("folder__id=5").unwrap();
+    assert!(!open.contains("paperrust_folder_grant"), "{open}");
+    // AST: the scope travels with the predicate, so the SQL builder of pl-store needs no change
+    let qp = pl_docfilter::QueryParams::parse("folder__id=7");
+    let p = futures::executor::block_on(pl_docfilter::ast::parse_filters(&qp, &c, &upstream_fields(), false)).unwrap();
+    assert_eq!(p, Pred::Folder(FolderCond::Scoped { cond: Box::new(FolderCond::In(vec![7])), user_id: 7, subjects: vec![7] }));
 }

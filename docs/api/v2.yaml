@@ -301,11 +301,128 @@ components:
         cursor: {type: string}
         include: {type: array, items: {type: string, enum: [content, notes, sharing]}}
         count: {type: boolean}
+    AsnRange:
+      type: object
+      description: ASN number range with usage (pl-labels ranges)
+      properties:
+        id: {type: integer}
+        name: {type: string}
+        code: {type: string}
+        location: {type: string}
+        first_asn: {type: integer}
+        last_asn: {type: integer}
+        note: {type: string}
+        created: {type: string, format: date-time}
+        modified: {type: string, format: date-time}
+        used: {type: integer}
+        next_asn: {type: [integer, "null"]}
+        remaining: {type: integer}
+    AsnRangeWrite:
+      type: object
+      required: [name, code, first_asn, last_asn]
+      properties:
+        name: {type: string}
+        code: {type: string}
+        location: {type: string}
+        first_asn: {type: integer}
+        last_asn: {type: integer}
+        note: {type: string}
+    Folder:
+      type: object
+      description: Folder of the folder view (PaperRust only). Visible to superusers, the owner, everyone if it has no owner, and users/groups with a view share.
+      properties:
+        id: {type: integer}
+        uuid: {type: string, format: uuid}
+        rev: {type: integer}
+        name: {type: string, maxLength: 128}
+        parent: {type: [integer, "null"], description: 'null for a top-level folder and for a parent the caller cannot see'}
+        owner: {type: [integer, "null"]}
+        color: {type: [string, "null"]}
+        sort: {type: integer}
+        user_can_change: {type: boolean}
+        user_can_delete: {type: boolean}
+        document_count: {type: integer, description: 'visible documents directly in the folder; omitted with counts=0'}
+        created: {type: string, format: date-time}
+        modified: {type: string, format: date-time}
+    FolderSubjects:
+      type: object
+      properties:
+        users: {type: array, items: {type: integer}}
+        groups: {type: array, items: {type: integer}}
+    FolderWrite:
+      type: object
+      description: Unknown fields are rejected. On PATCH every field is optional.
+      properties:
+        name: {type: string, maxLength: 128}
+        parent: {type: [integer, "null"], description: 'null = top level'}
+        color: {type: [string, "null"]}
+        sort: {type: integer}
+        owner: {type: [integer, "null"], description: someone else / nobody only for superusers}
+        set_permissions:
+          type: object
+          properties:
+            view: {$ref: '#/components/schemas/FolderSubjects'}
+            change: {$ref: '#/components/schemas/FolderSubjects'}
+            delete: {$ref: '#/components/schemas/FolderSubjects'}
+    Role:
+      type: object
+      properties:
+        id: {type: integer}
+        key: {type: [string, "null"], description: 'read, edit, manage or admin for the fixed roles, null for custom roles'}
+        name: {type: string}
+        description: {type: string}
+        builtin: {type: boolean}
+        admin: {type: boolean}
+        permissions: {type: array, items: {type: string}, description: 'Django permission names, sorted; [] for the administrator role'}
+    RoleOverview:
+      type: object
+      properties:
+        mode: {type: string, enum: [classic, custom]}
+        roles: {type: array, items: {$ref: '#/components/schemas/Role'}}
+        topics: {type: array, items: {type: object, properties: {key: {type: string}, models: {type: array, items: {type: string}}}}}
+        always: {type: array, items: {type: string}}
+    RoleWrite:
+      type: object
+      properties:
+        name: {type: string}
+        description: {type: string}
+        permissions: {type: array, items: {type: string}}
+    SettingItem:
+      type: object
+      description: One system setting with its effective value and origin. Secrets never carry a value (only is_set).
+      properties:
+        key: {type: string}
+        name: {type: string}
+        category: {type: string}
+        class: {type: string}
+        secret: {type: boolean}
+        default: {}
+        value: {}
+        is_set: {type: boolean}
+        source: {type: string}
+        locked: {type: boolean}
+        restart_pending: {type: boolean}
+      additionalProperties: true
+    SettingsList:
+      type: object
+      properties:
+        rev: {type: integer}
+        restart_supported: {type: boolean}
+        restart_pending_count: {type: integer}
+        mixed_mode: {type: boolean, description: always false}
+        items: {type: array, items: {$ref: '#/components/schemas/SettingItem'}}
 paths:
   /server:
     get:
       security: [{}, {session: []}, {token: []}, {device: []}]
       summary: Server info (anonymous - product, api, features only)
+      description: Signed in, the feature "sync" and server_uuid/min_cursor/perm_epoch are only present while the change feed is captured; with capture switched off the three fields are null and "sync" is not listed.
+      responses:
+        "200": {description: OK}
+  /:
+    get:
+      security: [{}, {session: []}, {token: []}, {device: []}]
+      summary: Alias of /server (same handler and response)
       responses:
         "200": {description: OK}
   /me:
@@ -376,7 +493,7 @@ paths:
       - {name: If-None-Match, in: header, schema: {type: string}}
     get:
       responses:
-        "200": {description: File}
+        "200": {description: 'File. Every type except application/pdf carries Content-Security-Policy: sandbox'}
         "206": {description: Partial content}
         "304": {description: Not modified}
         "416": {description: Range not satisfiable}
@@ -407,7 +524,9 @@ paths:
   /saved_views: {get: {responses: {"200": {description: Page}}}}
   /saved_views/{uuid}: {parameters: [{$ref: '#/components/parameters/Uuid'}], get: {responses: {"200": {description: Object}}}}
   /users: {get: {responses: {"200": {description: Page (needs auth.view_user)}}}}
+  /users/{uuid}: {parameters: [{$ref: '#/components/parameters/Uuid'}], get: {responses: {"200": {description: Object (needs auth.view_user)}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}}}
   /groups: {get: {responses: {"200": {description: Page (needs auth.view_group)}}}}
+  /groups/{uuid}: {parameters: [{$ref: '#/components/parameters/Uuid'}], get: {responses: {"200": {description: Object (needs auth.view_group)}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}}}
   /objects/batch:
     post:
       requestBody:
@@ -425,19 +544,23 @@ paths:
     get:
       summary: Change feed (501 until the P2 feed is wired)
       parameters:
-        - {name: cursor, in: query, schema: {type: string, example: c1.1043}}
+        - {name: cursor, in: query, description: 'Opaque. Issued as c2.<instance>.<seq>; c1.<seq> of older servers is still accepted', schema: {type: string, example: c2.3f2b8c1e9d4a.1043}}
         - {name: limit, in: query, schema: {type: integer, maximum: 1000, default: 500}}
         - {name: kinds, in: query, schema: {type: string}}
         - {name: embed, in: query, schema: {type: boolean, default: true}}
-        - {name: wait, in: query, schema: {type: integer, maximum: 30}}
+        - {name: wait, in: query, description: 'Long poll in seconds; at most 4 waiting requests per credential', schema: {type: integer, maximum: 30}}
       responses:
         "200": {description: '{"changes":[…],"next_cursor","has_more","perm_epoch"}'}
-        "410": {$ref: '#/components/responses/Error'}
+        "401": {description: 'Sign-in revoked (also during wait: the caller is authenticated again after waiting)'}
+        "403": {$ref: '#/components/responses/Error'}
+        "410": {description: 'cursor_expired: cursor older than min_cursor, or issued by another instance; synchronise in full'}
+        "429": {description: 'throttled: this credential already holds 4 waiting requests (Retry-After)'}
         "501": {$ref: '#/components/responses/Error'}
+        "503": {description: 'not_installed: change capture is switched off'}
   /sync/ids:
     get:
       parameters: [{name: kind, in: query, required: true, schema: {type: string}}]
-      responses: {"200": {description: '{"items":[[uuid,rev],…],"as_of_seq"}'}}
+      responses: {"200": {description: '{"items":[[uuid,rev],…],"as_of_seq"}, streamed in uuid order (no Content-Length)'}}
   /sync/resolve:
     post:
       requestBody:
@@ -450,14 +573,38 @@ paths:
                 tags: {type: array, items: {type: string, format: uuid}}
                 saved_views: {type: array, items: {type: string, format: uuid}}
                 tag_mode: {type: string, enum: [any, all]}
-      responses: {"200": {description: '{"documents":[{uuid,rev,size}],"as_of_seq"}'}}
+      responses: {"200": {description: '{"documents":[{uuid,rev,size}],"as_of_seq","skipped_saved_views":[uuid]} – skipped_saved_views: requested saved views whose rules cannot be evaluated (full-text, unknown rule type), request order; [] if none'}, "501": {$ref: '#/components/responses/Error'}}
   /asn/presets:
     get: {summary: ASN label sheet presets (pl-labels), responses: {"200": {description: '{"items":[SheetLayout],"default"}'}, "403": {$ref: '#/components/responses/Error'}}}
   /asn/config:
     get: {summary: 'ASN prefix, separator string, barcode switches, next free ASN, setup hints', responses: {"200": {description: OK}}}
+    put:
+      summary: Change the number-range switch and the name of the storage-location field (superuser)
+      requestBody: {content: {application/json: {schema: {type: object, properties: {ranges_enabled: {type: boolean}, location_field_name: {type: string}}}}}}
+      responses: {"200": {description: Same body as GET}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}}
+  /asn/ranges:
+    get:
+      summary: ASN number ranges (needs documents.change_document, like the other /asn routes)
+      responses: {"200": {description: '{"enabled":bool,"items":[AsnRange]}', content: {application/json: {schema: {type: object, properties: {enabled: {type: boolean}, items: {type: array, items: {$ref: '#/components/schemas/AsnRange'}}}}}}}, "403": {$ref: '#/components/responses/Error'}}
+    post:
+      summary: Create a number range (superuser)
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/AsnRangeWrite'}}}}
+      responses: {"201": {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/AsnRange'}}}}, "400": {description: 'Overlapping range or duplicate code (error.fields)'}, "403": {$ref: '#/components/responses/Error'}}
+  /asn/ranges/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
+    get: {summary: One number range (needs documents.change_document), responses: {"200": {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AsnRange'}}}}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}}
+    put:
+      summary: Replace a number range (superuser)
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/AsnRangeWrite'}}}}
+      responses: {"200": {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AsnRange'}}}}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}
+    patch:
+      summary: Partial update of a number range (superuser); same fields as PUT, all optional
+      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}, code: {type: string}, location: {type: string}, first_asn: {type: integer}, last_asn: {type: integer}, note: {type: string}}}}}}
+      responses: {"200": {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AsnRange'}}}}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}
+    delete: {summary: Delete a number range (superuser), responses: {"204": {description: Deleted}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}}
   /asn/preview:
     post:
-      summary: SVG preview of one sheet + collisions + legibility warnings
+      summary: SVG preview of one sheet + collisions (documents the caller may see; documents_hidden true if other numbers are taken) + legibility warnings
       parameters: [{name: page, in: query, schema: {type: integer, minimum: 0}}]
       requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/AsnLabelJob'}}}}
       responses: {"200": {description: '{svg,page,pages,per_sheet,count,first_asn,last_asn,first_content,last_content,sheet,skip,warnings,collisions}'}, "400": {$ref: '#/components/responses/Error'}}
@@ -468,7 +615,7 @@ paths:
         - {name: record, in: query, schema: {type: boolean, default: true}}
         - {name: allow_collisions, in: query, schema: {type: boolean, default: false}}
       requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/AsnLabelJob'}}}}
-      responses: {"200": {description: application/pdf (headers x-paperrust-asn-first/-last/-print-id)}, "400": {$ref: '#/components/responses/Error'}, "409": {description: '{"error":{"code":"asn_collision","collisions":{documents,documents_total,printed}}}'}}
+      responses: {"200": {description: application/pdf (headers x-paperrust-asn-first/-last/-print-id)}, "400": {$ref: '#/components/responses/Error'}, "409": {description: '{"error":{"code":"asn_collision","collisions":{documents,documents_total,printed,documents_hidden?}}}; documents and documents_total only cover documents the caller may see, documents_hidden: true = further numbers of the range are taken'}}
   /asn/printed:
     get: {summary: Printed ASN ranges (newest first), parameters: [{name: limit, in: query, schema: {type: integer, default: 100}}], responses: {"200": {description: '{"items":[PrintedRange]}'}}}
   /asn/printed/{id}:
@@ -560,7 +707,7 @@ paths:
     put:
       summary: Mark done / snooze (per user)
       requestBody: {content: {application/json: {schema: {type: object, properties: {done: {type: boolean}, snoozed_until: {type: [string, "null"], format: date}, snooze_days: {type: integer, minimum: 1, maximum: 366}}}}}}
-      responses: {"200": {description: '{"id","done","done_at","snoozed_until"}'}, "400": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}
+      responses: {"200": {description: '{"id","done","done_at","snoozed_until"}'}, "400": {$ref: '#/components/responses/Error'}, "404": {description: 'Document not visible, or the timeline has no entry of this kind and date for it'}}
     delete: {summary: Reset state, responses: {"204": {description: Reset}, "404": {$ref: '#/components/responses/Error'}}}
   /timeline/reminders:
     get: {summary: Own reminders, responses: {"200": {description: '{"items":[{id,item_id,document,legacy_id,title,kind,date,note,created}]}'}}}
@@ -582,7 +729,7 @@ paths:
     parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
     delete: {summary: Delete own reminder, responses: {"204": {description: Deleted}, "404": {$ref: '#/components/responses/Error'}}}
   /timeline/config:
-    get: {summary: 'Effective date-field mapping, extraction switch and status', responses: {"200": {description: '{"extract_dates","kinds","deadline_kinds","fields":[…],"amount_fields","extraction":{documents,extracted,stale},"backfill_running"}'}}}
+    get: {summary: 'Effective date-field mapping, extraction switch and status', responses: {"200": {description: '{"extract_dates","kinds","deadline_kinds","fields":[…],"amount_fields","extraction":{documents,extracted,stale}|null,"backfill_running"}; extraction is null without the right to global statistics'}}}
   /timeline/backfill:
     post:
       summary: Run content date extraction for all documents (superuser, background)
@@ -623,5 +770,142 @@ paths:
     delete: {summary: Delete all own conversations, responses: {"204": {description: Deleted}}}
   /ask/conversations/{uuid}:
     parameters: [{$ref: '#/components/parameters/Uuid'}]
-    get: {summary: Conversation with messages (citations re-filtered by current visibility), responses: {"200": {description: '{uuid,title,created,updated,messages:[{uuid,role,content,citations,actions,meta,created}]}'}, "404": {$ref: '#/components/responses/Error'}}}
+    get: {summary: Conversation with messages (citations re-filtered by current visibility), responses: {"200": {description: '{uuid,title,created,updated,messages:[{uuid,role,content,citations,actions,meta,created}]}; an answer with a source the caller may no longer see has content "" and meta.content_withheld true'}, "404": {$ref: '#/components/responses/Error'}}}
     delete: {summary: Delete conversation, responses: {"204": {description: Deleted}, "404": {$ref: '#/components/responses/Error'}}}
+  # ---- Folder view (PaperRust only): contract docs/contract/pl-api-v2.md "Ordner /folders" ----
+  # All folder routes need an active user with documents.view_document; creating, changing, deleting
+  # folders and moving documents additionally need documents.change_document.
+  /folders:
+    get:
+      summary: Visible folders as a flat list (tree via parent)
+      parameters: [{name: counts, in: query, schema: {type: boolean, default: true}, description: '0/false/no = no document counts (unsorted is null)'}]
+      responses: {"200": {description: '{"items":[Folder],"unsorted":n|null,"can_organize":bool}', content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Folder'}}, unsorted: {type: [integer, "null"]}, can_organize: {type: boolean}}}}}}, "403": {$ref: '#/components/responses/Error'}}
+    post:
+      summary: Create a folder (needs change on the parent folder, if given)
+      requestBody: {content: {application/json: {schema: {allOf: [{$ref: '#/components/schemas/FolderWrite'}, {required: [name]}]}}}}
+      responses: {"201": {description: 'Folder + path:[{id,name}] + permissions (owner/superuser); ETag "rev"'}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}}
+  /folders/move-documents:
+    post:
+      summary: Move documents into a folder or to "Unsorted" (needs change_document on every document and change on the target folder; at most 50000 documents)
+      requestBody: {content: {application/json: {schema: {type: object, required: [documents], properties: {documents: {type: array, items: {oneOf: [{type: integer}, {type: string, format: uuid}]}}, folder: {oneOf: [{type: integer}, {type: string, format: uuid}, {type: "null"}], description: 'null = Unsorted'}}}}}}
+      responses: {"200": {description: '{"moved":n,"folder":id|null}'}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}
+  /folders/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
+    get: {summary: 'One folder with path and, for owner/superuser, permissions', responses: {"200": {description: 'Folder + path + permissions'}, "403": {$ref: '#/components/responses/Error'}, "404": {description: Not found or not visible}}}
+    patch:
+      summary: Change a folder (change right on the folder; owner and shares only owner/superuser or ownerless folder)
+      parameters: [{$ref: '#/components/parameters/IfMatch'}]
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/FolderWrite'}}}}
+      responses: {"200": {description: 'Like GET; {"id":n,"visible":false} if the folder is no longer visible to the caller afterwards'}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}, "412": {$ref: '#/components/responses/Error'}}
+    delete:
+      summary: Delete a folder; its contents are moved, documents are never deleted (delete right on the folder plus the rights needed to move its contents)
+      parameters:
+        - {$ref: '#/components/parameters/IfMatch'}
+        - {name: contents, in: query, schema: {type: string, enum: [parent, unsorted], default: parent}}
+      responses: {"200": {description: '{"moved_documents":n,"moved_folders":m}'}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}, "412": {$ref: '#/components/responses/Error'}}
+  # ---- Roles (PaperRust only, a layer over the Django permissions): contract "Rollen /roles" ----
+  /roles:
+    get:
+      summary: Role overview (active user who is superuser, staff or has auth.view_user)
+      responses: {"200": {description: Overview, content: {application/json: {schema: {$ref: '#/components/schemas/RoleOverview'}}}}, "403": {$ref: '#/components/responses/Error'}}
+    post:
+      summary: Create a custom role (superuser, only in mode custom)
+      requestBody: {content: {application/json: {schema: {allOf: [{$ref: '#/components/schemas/RoleWrite'}, {required: [name]}]}}}}
+      responses: {"201": {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Role'}}}}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}}
+  /roles/mode:
+    put:
+      summary: Switch the role mode (superuser); custom roles are kept when switching to classic
+      requestBody: {content: {application/json: {schema: {type: object, required: [mode], properties: {mode: {type: string, enum: [classic, custom]}}}}}}
+      responses: {"200": {description: Overview, content: {application/json: {schema: {$ref: '#/components/schemas/RoleOverview'}}}}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}}
+  /roles/resolve:
+    get:
+      summary: Which role the given users/groups currently match (rights like GET /roles; groups additionally need superuser, staff or auth.view_group)
+      parameters:
+        - {name: users, in: query, schema: {type: string}, description: comma-separated user ids}
+        - {name: groups, in: query, schema: {type: string}, description: comma-separated group ids}
+      responses: {"200": {description: '{"users":{"<id>":role id|"individual"},"groups":{"<id>":role id|"individual"}}'}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}}
+  /roles/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
+    patch:
+      summary: Change a custom role (superuser, only in mode custom, not for built-in roles)
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/RoleWrite'}}}}
+      responses: {"200": {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Role'}}}}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}
+    delete: {summary: 'Delete a custom role (superuser, only in mode custom, not for built-in roles); Django permissions of users stay', responses: {"204": {description: Deleted}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}}
+  /roles/{id}/assign:
+    parameters: [{name: id, in: path, required: true, schema: {type: integer}}]
+    post:
+      summary: Replace the direct Django permissions of users/groups with the role set (one transaction)
+      description: |
+        Superusers may assign any role. Other active users need auth.change_user (for users) /
+        auth.change_group (for groups), cannot assign the administrator role and only roles whose
+        permissions they hold themselves. The administrator role cannot be assigned to a group.
+        Custom roles need the mode custom.
+      requestBody: {content: {application/json: {schema: {type: object, properties: {users: {type: array, items: {type: integer}}, groups: {type: array, items: {type: integer}}}}}}}
+      responses: {"200": {description: '{"users":[{"id","role_id"}],"groups":[{"id","role_id"}]}'}, "400": {$ref: '#/components/responses/Error'}, "403": {$ref: '#/components/responses/Error'}, "404": {$ref: '#/components/responses/Error'}}
+  # ---- System settings (docs/SETTINGS.md section 3). Superuser; keys stored in the application configuration
+  # also with paperless.view_/change_applicationconfiguration; desktop.*/app.* keys: superuser on loopback. ----
+  /settings:
+    get:
+      summary: Settings the caller may read, with effective value and origin
+      parameters:
+        - {name: category, in: query, schema: {type: string}}
+        - {name: class, in: query, schema: {type: string}}
+        - {name: q, in: query, schema: {type: string}, description: 'search in key, name and help text'}
+        - {name: changed, in: query, schema: {type: boolean}}
+        - {name: restart_pending, in: query, schema: {type: boolean}}
+      responses: {"200": {description: List, content: {application/json: {schema: {$ref: '#/components/schemas/SettingsList'}}}}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}
+    patch:
+      summary: Change settings (desktop.*/app.* keys must be sent on their own and answer 202)
+      requestBody: {content: {application/json: {schema: {type: object, required: [values], properties: {values: {type: object, description: 'key to new value'}, expected_rev: {type: integer}}}}}}
+      responses: {"200": {description: 'List body restricted to the changed entries, with the new rev'}, "202": {description: '{"applied":true,"restarting":bool} for desktop settings'}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "409": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "422": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}
+  /settings/schema:
+    get: {summary: 'Schema of all readable settings (cacheable, ETag / If-None-Match gives 304)', responses: {"200": {description: '{"categories":[...],"items":[...]}'}, "304": {description: Not modified}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}}
+  /settings/history:
+    get:
+      summary: Change history of the settings the caller may read (newest first)
+      parameters:
+        - {name: key, in: query, schema: {type: string}}
+        - {name: cursor, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 50}}
+      responses: {"200": {description: '{"items":[...],"next_cursor":string|null}'}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "422": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}
+  /settings/restart:
+    post:
+      summary: Restart the server (superuser, password confirmation, only where a supervisor restarts the process)
+      requestBody: {content: {application/json: {schema: {type: object, required: [password], properties: {password: {type: string, format: password}}}}}}
+      responses: {"202": {description: '{"restarting":true,"exit_code":n}'}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "409": {description: restart_not_supported}, "422": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}
+  /settings/app_logo:
+    put:
+      summary: Upload the application logo (same permission as changing PAPERLESS_APP_LOGO)
+      requestBody: {content: {multipart/form-data: {schema: {type: object, required: [app_logo], properties: {app_logo: {type: string, format: binary}}}}}}
+      responses: {"200": {description: Updated entry}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "422": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}
+  /settings/origin:
+    get: {summary: 'Where each setting currently comes from (migration helper; superuser)', responses: {"200": {description: '{"items":[...],"summary":{...},"rev":n}'}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}}
+  /settings/adopt:
+    post:
+      summary: Adopt settings from the environment into the database (superuser)
+      requestBody: {content: {application/json: {schema: {type: object, properties: {keys: {type: array, items: {type: string}}, values: {type: object}}}}}}
+      responses: {"200": {description: '{"adopted":[...],"skipped":[{name,reason,verdict?}],"rev":n}'}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "422": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}
+  /settings/slim-env:
+    get: {summary: 'Slimmed-down env file as a download, secrets masked (superuser)', responses: {"200": {description: text/plain attachment docker-compose.env}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}}
+  /settings/check-file:
+    post:
+      summary: Check an uploaded compose/env file against the settings; secrets are masked in the answer (superuser, at most 1 MiB)
+      requestBody: {content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}}}}, text/plain: {schema: {type: string}}}}
+      responses: {"200": {description: '{"kind","service","env_files","items":[...],"slim_env"}'}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "422": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}
+  /settings/export:
+    post:
+      summary: Export the stored settings (superuser); secrets only as passphrase-encrypted JSON and with password confirmation
+      requestBody: {content: {application/json: {schema: {type: object, properties: {format: {type: string, enum: [json, env], default: json}, include_secrets: {type: boolean, default: false}, password: {type: string, format: password}, passphrase: {type: string, format: password}}}}}}
+      responses: {"200": {description: 'Attachment paperrust-settings.json or paperrust-settings.env'}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "422": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}
+  /settings/import:
+    post:
+      summary: Import a settings export (superuser); dry_run only reports the differences
+      requestBody: {content: {application/json: {schema: {type: object, required: [data], properties: {data: {description: exported document}, passphrase: {type: string, format: password}, dry_run: {type: boolean, default: false}}}}}}
+      responses: {"200": {description: '{"dry_run":bool,"items":[{key,status,current?,new?}],"applied":n,"rev":n}'}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "409": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "422": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}
+  /settings/{key}:
+    parameters: [{name: key, in: path, required: true, schema: {type: string}}]
+    get: {summary: One setting, responses: {"200": {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/SettingItem'}}}}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "404": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}}
+    delete:
+      summary: Reset a setting to its default (stored value removed)
+      parameters: [{$ref: '#/components/parameters/IfMatch'}]
+      responses: {"200": {description: Updated entry}, "403": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "404": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}, "409": {description: 'Error in the v2 format; settings codes: permission_denied, not_found, invalid (422, with fields), rev_conflict / locked_by_environment / not_writable (409)'}}

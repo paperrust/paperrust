@@ -29,7 +29,7 @@ fn db_err(e: sqlx::Error) -> ApiError {
 
 async fn fetch(db: &PgPool, q: &SelectStatement) -> DResult<Vec<sqlx::postgres::PgRow>> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).fetch_all(db).await.map_err(db_err)
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await.map_err(db_err)
 }
 
 /// Category (model + permission) for matching/candidates.
@@ -131,7 +131,7 @@ pub async fn load_doc(db: &PgPool, id: i64) -> DResult<Option<AiDoc>> {
          FROM documents_document d LEFT JOIN documents_document r ON r.id = d.root_document_id \
          WHERE d.id = $1 AND d.deleted_at IS NULL"
     );
-    let Some(r) = sqlx::query(&sql).bind(i32::try_from(id).unwrap_or(-1)).fetch_optional(db).await.map_err(db_err)? else {
+    let Some(r) = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(i32::try_from(id).unwrap_or(-1)).fetch_optional(db).await.map_err(db_err)? else {
         return Ok(None);
     };
     let g = |c: &str| r.try_get::<Option<i32>, _>(c).ok().flatten().map(i64::from);
@@ -266,7 +266,7 @@ pub async fn context_docs(
     let sql = format!(
         "SELECT d.id, d.title, d.filename, ({EFFECTIVE_CONTENT}) AS eff FROM documents_document d WHERE d.id = ANY($1) AND d.deleted_at IS NULL"
     );
-    let rows = sqlx::query(&sql).bind(&ids32).fetch_all(db).await.map_err(db_err)?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(&ids32).fetch_all(db).await.map_err(db_err)?;
     let mut out = BTreeMap::new();
     for r in rows {
         let Some(id) = r.try_get::<i32, _>("id").ok().map(i64::from) else { continue };
@@ -293,6 +293,21 @@ pub async fn doc_titles(db: &PgPool, ids: &[i64]) -> DResult<BTreeMap<i64, (Opti
         .iter()
         .filter_map(|r| Some((i64::from(r.try_get::<i32, _>("id").ok()?), (r.try_get("title").ok(), r.try_get("filename").ok().flatten()))))
         .collect())
+}
+
+/// Those of `ids` that are living documents right now (not in the trash, not deleted). Vector index
+/// entries can outlive their document when the index cleanup is late or failed (audit PR-249).
+pub async fn live_doc_ids(db: &PgPool, ids: &[i64]) -> DResult<std::collections::HashSet<i64>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let ids32: Vec<i32> = ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
+    let rows = sqlx::query("SELECT id FROM documents_document WHERE id = ANY($1) AND deleted_at IS NULL")
+        .bind(&ids32)
+        .fetch_all(db)
+        .await
+        .map_err(db_err)?;
+    Ok(rows.iter().filter_map(|r| r.try_get::<i32, _>(0).ok().map(i64::from)).collect())
 }
 
 /// `root_document_ids([id])` (first root, otherwise the document itself).

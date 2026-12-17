@@ -10,8 +10,28 @@ use pl_core::AppState;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use crate::common::{self, VIEW_WORKFLOW, Who};
+use crate::common::{self, VIEW_DOCUMENT, VIEW_WORKFLOW, Who};
 use crate::error::{AErr, json as json_resp};
+
+/// What the history tells about the document of a run (PR-008). `shown`: id → (title, in trash)
+/// of the documents the user may see – the model permission `view_document` **and** the object
+/// permission. Any other document is only "a document": no id, no title.
+fn document_ref(doc: Option<i64>, shown: &std::collections::HashMap<i64, (String, bool)>) -> Value {
+    match doc {
+        None => Value::Null,
+        Some(d) => match shown.get(&d) {
+            Some((title, trashed)) => json!({"id": d, "title": title, "in_trash": trashed}),
+            None => json!({"id": null, "hidden": true}),
+        },
+    }
+}
+
+/// May the history be narrowed to one document? Only for a document the user may see; otherwise
+/// the answer must not differ from "no runs", or dates and results could be tied to a document
+/// the user cannot open (PR-008).
+fn may_filter_by_document(has_model_perm: bool, object_visible: bool) -> bool {
+    has_model_perm && object_visible
+}
 
 pub const DEFAULT_PAGE: i64 = 50;
 pub const MAX_PAGE: i64 = 200;
@@ -58,6 +78,16 @@ pub async fn list(State(st): State<AppState>, who: Who, Path(id): Path<String>, 
     if !exists {
         return Err(AErr::NotFound);
     }
+    // `view_workflow` opens the history, but not documents: without `view_document` (model
+    // permission) every document stays anonymous, whatever its owner or grants say.
+    let may_view_docs = user.has_perm(VIEW_DOCUMENT);
+    let filter_ok = match document {
+        None => true,
+        Some(d) => {
+            let visible = may_view_docs && !common::permitted_docs(&mut conn, user, "view_document", &[i64::from(d)]).await?.is_empty();
+            may_filter_by_document(may_view_docs, visible)
+        }
+    };
     let rows = sqlx::query(
         "SELECT r.id, r.trigger_type, r.document_id, r.run_at, r.result, r.branch, r.code, r.message, r.changed_fields, r.source \
          FROM paperrust_workflow_run r WHERE r.workflow_id = $1 \
@@ -68,13 +98,14 @@ pub async fn list(State(st): State<AppState>, who: Who, Path(id): Path<String>, 
     .bind(cursor)
     .bind(result.as_deref())
     .bind(document)
-    .bind(limit + 1)
+    // a filter on a document the user may not see matches nothing
+    .bind(if filter_ok { limit + 1 } else { 0 })
     .fetch_all(&mut *conn)
     .await?;
     let has_more = rows.len() as i64 > limit;
     let rows = &rows[..rows.len().min(limit as usize)];
     let doc_ids: Vec<i64> = rows.iter().filter_map(|r| r.try_get::<Option<i32>, _>(2).ok().flatten().map(i64::from)).collect();
-    let visible = common::permitted_docs(&mut conn, user, "view_document", &doc_ids).await?;
+    let visible = if may_view_docs { common::permitted_docs(&mut conn, user, "view_document", &doc_ids).await? } else { Vec::new() };
     let ids32: Vec<i32> = visible.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
     let titles: std::collections::HashMap<i64, (String, bool)> =
         sqlx::query("SELECT id, title, deleted_at IS NOT NULL FROM documents_document WHERE id = ANY($1)")
@@ -90,15 +121,8 @@ pub async fn list(State(st): State<AppState>, who: Who, Path(id): Path<String>, 
     for r in rows {
         let at: chrono::DateTime<chrono::Utc> = r.try_get(3)?;
         let doc: Option<i64> = r.try_get::<Option<i32>, _>(2)?.map(i64::from);
-        let document = match doc {
-            None => Value::Null,
-            Some(d) => match titles.get(&d) {
-                Some((title, trashed)) => json!({"id": d, "title": title, "in_trash": trashed}),
-                // not visible or permanently deleted: just "a document", without id/title
-                None if visible.contains(&d) => json!({"id": d, "title": null, "deleted": true}),
-                None => json!({"id": null, "hidden": true}),
-            },
-        };
+        // not visible or permanently deleted: just "a document", without id/title
+        let document = document_ref(doc, &titles);
         let tt = i64::from(r.try_get::<i16, _>(1)?);
         items.push(json!({
             "id": r.try_get::<i64, _>(0)?,
@@ -149,4 +173,32 @@ pub async fn cleanup(State(st): State<AppState>, who: Who, headers: HeaderMap, b
     let mut conn = st.db().acquire().await?;
     let n = workflow_ext::cleanup(&mut conn, days).await?;
     Ok(json_resp(StatusCode::OK, &json!({"deleted": n, "older_than_days": days})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-008: a document the user may not see gives neither id nor title.
+    #[test]
+    fn hidden_documents_stay_anonymous() {
+        let mut shown = std::collections::HashMap::new();
+        shown.insert(4_i64, ("Invoice".to_string(), false));
+        assert_eq!(document_ref(Some(4), &shown), json!({"id": 4, "title": "Invoice", "in_trash": false}));
+        let hidden = document_ref(Some(5), &shown);
+        assert_eq!(hidden, json!({"id": null, "hidden": true}));
+        assert!(!hidden.to_string().contains('5'));
+        assert_eq!(document_ref(None, &shown), Value::Null);
+        // without the model permission nothing is in `shown` at all
+        assert_eq!(document_ref(Some(4), &std::collections::HashMap::new()), json!({"id": null, "hidden": true}));
+    }
+
+    /// PR-008 role matrix of the `document` filter: model permission x object visibility.
+    #[test]
+    fn document_filter_needs_model_and_object_permission() {
+        assert!(may_filter_by_document(true, true));
+        assert!(!may_filter_by_document(true, false), "foreign private document");
+        assert!(!may_filter_by_document(false, true), "no view_document, even for an own or public document");
+        assert!(!may_filter_by_document(false, false));
+    }
 }

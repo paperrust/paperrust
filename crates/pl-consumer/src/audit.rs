@@ -228,7 +228,7 @@ impl AuditLog {
             ])
             .to_owned();
         let (sql, v) = q.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
         Ok(())
     }
 

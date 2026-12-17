@@ -30,3 +30,13 @@ describe('renderNoteMarkdown', () => {
     expect(renderNoteMarkdown('[x](https://example.com)')).toContain('rel="noopener noreferrer nofollow"')
   })
 })
+
+// PR-333: text typed while a note is being saved stays as the next draft
+describe('draftAfterSave', () => {
+  it('clears the field only if it still holds what was sent', async () => {
+    const { draftAfterSave } = await import('./notes')
+    expect(draftAfterSave('first note', 'first note')).toBe('')
+    expect(draftAfterSave('first note', 'second note')).toBe('second note')
+    expect(draftAfterSave('first note', 'first note and more')).toBe('first note and more')
+  })
+})

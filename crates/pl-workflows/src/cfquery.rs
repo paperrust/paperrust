@@ -5,7 +5,7 @@
 //! Note: belongs functionally to pl-docfilter (CORE-REQUEST: shared validator); local until then.
 
 use crate::drf::{self, VErr, msg};
-use crate::pyfmt::{self, PyInt};
+use crate::pyfmt;
 use crate::schema::T_CF;
 use pl_core::sqlbind::SqlxBinder;
 use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
@@ -171,7 +171,7 @@ impl<'a> P<'a> {
 
     async fn fetch_cf(&mut self, q: &sea_query::SelectStatement) -> Result<Option<Cf>, VErr> {
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-        let row = sqlx::query_with(&sql, values).fetch_optional(&mut *self.db).await?;
+        let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *self.db).await?;
         match row {
             None => Ok(None),
             Some(r) => {
@@ -531,24 +531,12 @@ fn parse_iso_date(s: &str) -> bool {
     false
 }
 
-/// Small subset of dateparser `relative-time` (English). See Known differences.
+/// Relative date expression, decided by the parser the workflow run itself uses
+/// (`pl_docfilter::dates::parse_relative_date`, same `PAPERLESS_DATE_PARSER_LANGUAGES`), so the
+/// editor accepts exactly what the execution understands (PR-180).
 fn relative_date(s: &str) -> bool {
-    let t = pyfmt::py_strip(s).to_lowercase();
-    if matches!(t.as_str(), "today" | "yesterday" | "tomorrow" | "now") {
-        return true;
-    }
-    let words: Vec<&str> = t.split_whitespace().collect();
-    let (core, ok_frame) = match words.as_slice() {
-        ["in", rest @ ..] => (rest.to_vec(), true),
-        [rest @ .., "ago"] => (rest.to_vec(), true),
-        _ => (words.clone(), false),
-    };
-    if !ok_frame || core.len() != 2 {
-        return false;
-    }
-    let num_ok = matches!(pyfmt::parse_int(core[0]), PyInt::Ok(_)) || matches!(core[0], "a" | "an" | "one");
-    let unit = core[1].trim_end_matches('s');
-    num_ok && matches!(unit, "second" | "minute" | "hour" | "day" | "week" | "fortnight" | "month" | "year")
+    let langs = pl_docfilter::parse_date_parser_languages(pl_core::config::var("PAPERLESS_DATE_PARSER_LANGUAGES").as_deref());
+    pl_docfilter::dates::parse_relative_date(s, chrono::Utc::now().naive_utc(), langs.as_deref()).is_some()
 }
 
 #[cfg(test)]
@@ -585,6 +573,14 @@ mod tests {
         );
         assert!(validate_value(&cf("date"), &json!("gt"), &json!("2024-01-31")).is_ok());
         assert!(validate_value(&cf("date"), &json!("gt"), &json!("in 30 days")).is_ok());
+        // PR-180: same decision as the run-time parser (pl-docfilter), not an English-only subset
+        let now = chrono::Utc::now().naive_utc();
+        for expr in ["today", "yesterday", "3 days ago", "in 2 weeks", "vor 2 Tagen", "hace 3 días", "next month", "not a date", "30"] {
+            let runtime = pl_docfilter::dates::parse_relative_date(expr, now, None).is_some();
+            assert_eq!(validate_value(&cf("date"), &json!("gt"), &json!(expr)).is_ok(), runtime, "{expr}");
+        }
+        assert!(validate_value(&cf("date"), &json!("gt"), &json!("vor 2 Tagen")).is_ok());
+        assert!(validate_value(&cf("date"), &json!("gt"), &json!("not a date")).is_err());
         assert_eq!(
             detail(validate_value(&cf("date"), &json!("gt"), &json!(5))),
             json!(["Date has wrong format. Use one of these formats instead: YYYY-MM-DD."])

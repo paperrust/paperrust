@@ -66,7 +66,7 @@ fn from_row(r: &sqlx::postgres::PgRow) -> Result<CfiRow, sqlx::Error> {
 /// Loads instances (`where` with `$1` = document id), order `created, id` (Meta.ordering).
 async fn query(conn: &mut PgConnection, where_: &str, doc_id: i64) -> Result<Vec<CfiRow>, sqlx::Error> {
     let sql = format!("SELECT {COLS} FROM documents_customfieldinstance WHERE {where_} ORDER BY created, id");
-    let rows = sqlx::query(&sql).bind(doc_id as i32).fetch_all(&mut *conn).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc_id as i32).fetch_all(&mut *conn).await?;
     rows.iter().map(from_row).collect()
 }
 
@@ -82,7 +82,7 @@ pub async fn deleted_for_document(conn: &mut PgConnection, doc_id: i64) -> Resul
 
 pub async fn load(conn: &mut PgConnection, id: i64) -> Result<Option<CfiRow>, sqlx::Error> {
     let sql = format!("SELECT {COLS} FROM documents_customfieldinstance WHERE id = $1");
-    let r = sqlx::query(&sql).bind(id as i32).fetch_optional(&mut *conn).await?;
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(id as i32).fetch_optional(&mut *conn).await?;
     r.as_ref().map(from_row).transpose()
 }
 
@@ -92,7 +92,7 @@ pub async fn live_for(conn: &mut PgConnection, doc_id: i64, field_id: i64) -> Re
         "SELECT {COLS} FROM documents_customfieldinstance WHERE document_id = $1 AND field_id = $2 AND deleted_at IS NULL \
          ORDER BY created, id LIMIT 1"
     );
-    let r = sqlx::query(&sql).bind(doc_id as i32).bind(field_id as i32).fetch_optional(&mut *conn).await?;
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc_id as i32).bind(field_id as i32).fetch_optional(&mut *conn).await?;
     r.as_ref().map(from_row).transpose()
 }
 
@@ -183,7 +183,7 @@ fn py_text(v: &Value) -> Option<String> {
 async fn write_value(conn: &mut PgConnection, c: &CfiRow, data_type: &str) -> Result<(), sqlx::Error> {
     let Some(col) = value_field(data_type) else { return Ok(()) };
     let sql = format!("UPDATE documents_customfieldinstance SET {col} = $2 WHERE id = $1");
-    let q = sqlx::query(&sql).bind(c.id as i32);
+    let q = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(c.id as i32);
     let q = match data_type {
         "string" => q.bind(c.value_text.clone()),
         "url" => q.bind(c.value_url.clone()),
@@ -241,6 +241,33 @@ pub async fn update_or_create(
     field: &FieldDef,
     value: &Value,
 ) -> Result<i64, ApiError> {
+    let id = update_or_create_rows(conn, ctx, doc_id, field, value).await?;
+    files::after_custom_field_saved(conn, media, doc_id).await?;
+    Ok(id)
+}
+
+/// [`update_or_create`] without the `post_save` file name update
+/// (`files::after_custom_field_saved`), with identical auditlog entries. For callers that write
+/// inside their own transaction and run `update_filename_and_move_files` only after the commit
+/// (pl-server `ConsumerDocWriter::after_commit`), so a rollback never leaves files moved.
+pub async fn update_or_create_deferred(
+    conn: &mut PgConnection,
+    ctx: &LogCtx,
+    doc_id: i64,
+    field: &FieldDef,
+    value: &Value,
+) -> Result<i64, ApiError> {
+    update_or_create_rows(conn, ctx, doc_id, field, value).await
+}
+
+/// DB and auditlog part of [`update_or_create`].
+async fn update_or_create_rows(
+    conn: &mut PgConnection,
+    ctx: &LogCtx,
+    doc_id: i64,
+    field: &FieldDef,
+    value: &Value,
+) -> Result<i64, ApiError> {
     let col = value_field(&field.data_type).ok_or_else(|| ApiError::Uncaught(format!("data type {}", field.data_type)))?;
     match live_for(conn, doc_id, field.id).await? {
         Some(mut c) => {
@@ -248,10 +275,9 @@ pub async fn update_or_create(
             let only = update_or_create_fields(col);
             save_audit(conn, ctx, &c, Some(&only)).await?;
             write_value(conn, &c, &field.data_type).await?;
-            files::after_custom_field_saved(conn, media, doc_id).await?;
             Ok(c.id)
         }
-        None => create(conn, ctx, media, doc_id, field, value).await,
+        None => create_rows(conn, ctx, doc_id, field, value).await,
     }
 }
 
@@ -264,6 +290,13 @@ pub async fn create(
     field: &FieldDef,
     value: &Value,
 ) -> Result<i64, ApiError> {
+    let id = create_rows(conn, ctx, doc_id, field, value).await?;
+    files::after_custom_field_saved(conn, media, doc_id).await?;
+    Ok(id)
+}
+
+/// DB and auditlog part of [`create`] (INSERT, auditlog CREATE).
+async fn create_rows(conn: &mut PgConnection, ctx: &LogCtx, doc_id: i64, field: &FieldDef, value: &Value) -> Result<i64, ApiError> {
     let mut c = CfiRow {
         id: 0,
         created: now_micros(),
@@ -312,7 +345,6 @@ pub async fn create(
         let r = auditlog::cfi_repr(&field.name, &field.data_type, field.extra_data.as_ref(), &c);
         auditlog::write_diff(conn, ctx, "customfieldinstance", c.id, &r, auditlog::CREATE, ch).await?;
     }
-    files::after_custom_field_saved(conn, media, doc_id).await?;
     Ok(c.id)
 }
 
@@ -334,6 +366,25 @@ pub async fn soft_delete(
     transaction_id: uuid::Uuid,
     then_full_save: bool,
 ) -> Result<(), ApiError> {
+    let n = soft_delete_rows(conn, ctx, c, transaction_id).await?;
+    files::after_custom_field_saved(conn, media, c.document_id).await?;
+    if then_full_save {
+        save_audit(conn, ctx, &n, None).await?;
+        files::after_custom_field_saved(conn, media, c.document_id).await?;
+    }
+    Ok(())
+}
+
+/// [`soft_delete`] with `then_full_save = false`, without the `post_save` file name update
+/// (`files::after_custom_field_saved`), with identical auditlog entries. See
+/// [`update_or_create_deferred`] for when to use it.
+pub async fn soft_delete_deferred(conn: &mut PgConnection, ctx: &LogCtx, c: &CfiRow, transaction_id: uuid::Uuid) -> Result<(), ApiError> {
+    soft_delete_rows(conn, ctx, c, transaction_id).await.map(|_| ())
+}
+
+/// DB and auditlog part of [`soft_delete`] (`save(update_fields=[deleted_at, restored_at,
+/// transaction_id])`); returns the updated row.
+async fn soft_delete_rows(conn: &mut PgConnection, ctx: &LogCtx, c: &CfiRow, transaction_id: uuid::Uuid) -> Result<CfiRow, ApiError> {
     let mut n = c.clone();
     n.deleted_at = Some(now_micros());
     n.restored_at = None;
@@ -341,12 +392,7 @@ pub async fn soft_delete(
     let only = ["deleted_at", "restored_at", "transaction_id"];
     save_audit(conn, ctx, &n, Some(&only)).await?;
     set_delete_fields(conn, &n).await?;
-    files::after_custom_field_saved(conn, media, c.document_id).await?;
-    if then_full_save {
-        save_audit(conn, ctx, &n, None).await?;
-        files::after_custom_field_saved(conn, media, c.document_id).await?;
-    }
-    Ok(())
+    Ok(n)
 }
 
 /// `SoftDeleteModel.restore` + `related_object.save()`.
@@ -404,7 +450,7 @@ pub async fn hard_delete_where(conn: &mut PgConnection, ctx: &LogCtx, doc_ids: &
     let d: Vec<i32> = doc_ids.iter().map(|i| *i as i32).collect();
     let mut rows = Vec::new();
     let sql = format!("SELECT {COLS} FROM documents_customfieldinstance WHERE document_id = ANY($1) AND deleted_at IS NULL");
-    for r in sqlx::query(&sql).bind(&d).fetch_all(&mut *conn).await? {
+    for r in sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(&d).fetch_all(&mut *conn).await? {
         let c = from_row(&r)?;
         if field_ids.is_none_or(|f| f.contains(&c.field_id)) {
             rows.push(c);
@@ -422,11 +468,15 @@ pub async fn remove_doclink(
     field: &FieldDef,
     target_doc_id: i64,
 ) -> Result<(), ApiError> {
+    // Audit PR-398: the back-link list of the target is read, changed here and written back as a
+    // whole. Lock the target document first, so two writers changing the same list (two sources
+    // linking to / unlinking from one target) do it one after the other.
+    pl_consumer::db::lock_documents_sorted(conn, &[target_doc_id]).await?;
     if let Some(mut t) = live_for(conn, target_doc_id, field.id).await? {
         let list: Option<Vec<Value>> = t.value_document_ids.as_ref().and_then(Value::as_array).cloned();
         match list {
-            Some(mut l) if l.iter().any(|x| x.as_i64() == Some(document_id)) => {
-                if let Some(pos) = l.iter().position(|x| x.as_i64() == Some(document_id)) {
+            Some(mut l) if l.iter().any(|x| links_to(x, document_id)) => {
+                if let Some(pos) = l.iter().position(|x| links_to(x, document_id)) {
                     l.remove(pos);
                 }
                 t.value_document_ids = Some(Value::Array(l));
@@ -445,6 +495,38 @@ pub async fn remove_doclink(
     Ok(())
 }
 
+/// Does the stored list entry `x` point to `document_id`? Reads ids in every JSON form the
+/// validator accepts (audit PR-400), so an entry stored as `"7"` by older code is still found.
+fn links_to(x: &Value, document_id: i64) -> bool {
+    crate::drf::django_int_lookup(x).ok().flatten() == Some(document_id)
+}
+
+/// The back-link list of a target after `document_id` was linked to it: `None` = already there.
+/// Audit PR-398: this read-modify-write runs under the target document's row lock (see
+/// [`reflect_doclinks`]); the function itself is the pure part.
+pub(crate) fn with_backlink(current: Option<&Value>, document_id: i64) -> Option<Value> {
+    match current.and_then(Value::as_array) {
+        None => Some(Value::Array(vec![Value::from(document_id)])),
+        Some(l) if !l.iter().any(|x| links_to(x, document_id)) => {
+            let mut l = l.clone();
+            l.push(Value::from(document_id));
+            Some(Value::Array(l))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Lock the documents whose back-link lists are about to be rewritten, in id order (audit PR-398).
+///
+/// The caller holds the row lock of the SOURCE document only; two sources linking to the same
+/// target both read the target's list, appended themselves in memory and wrote the whole list
+/// back – the later write dropped the other back-link. With the target rows locked before the
+/// read, the second writer waits and then reads the committed list. A cross-wise wait (A links
+/// to B while B links to A) ends as a deadlock error, which the callers' transactions retry.
+async fn lock_link_targets(conn: &mut PgConnection, ids: &[i64]) -> Result<(), sqlx::Error> {
+    pl_consumer::db::lock_documents_sorted(conn, ids).await
+}
+
 /// `reflect_doclinks(document, field, target_doc_ids)`.
 pub async fn reflect_doclinks(
     conn: &mut PgConnection,
@@ -454,13 +536,18 @@ pub async fn reflect_doclinks(
     field: &FieldDef,
     target_doc_ids: &[i64],
 ) -> Result<(), ApiError> {
-    if let Some(cur) = live_for(conn, document_id, field.id).await?
-        && let Some(list) = cur.value_document_ids.as_ref().and_then(Value::as_array)
-    {
-        for d in list.iter().filter_map(Value::as_i64) {
-            if !target_doc_ids.contains(&d) {
-                remove_doclink(conn, ctx, media, document_id, field, d).await?;
-            }
+    let previous: Vec<i64> = live_for(conn, document_id, field.id)
+        .await?
+        .and_then(|cur| cur.value_document_ids)
+        .map(|v| crate::serializer::doclink_ids(&v))
+        .unwrap_or_default();
+    // PR-398: every target whose list changes (new and removed ones), locked once in id order
+    let mut touched: Vec<i64> = target_doc_ids.to_vec();
+    touched.extend(previous.iter().copied().filter(|d| !target_doc_ids.contains(d)));
+    lock_link_targets(conn, &touched).await?;
+    for d in previous {
+        if !target_doc_ids.contains(&d) {
+            remove_doclink(conn, ctx, media, document_id, field, d).await?;
         }
     }
     // bulk_create / bulk_update: no signals
@@ -489,16 +576,7 @@ pub async fn reflect_doclinks(
             Some(r) => {
                 let id: i32 = r.try_get(0)?;
                 let v: Option<Value> = r.try_get(1)?;
-                let new = match v.as_ref().and_then(Value::as_array) {
-                    None => Some(Value::Array(vec![Value::from(document_id)])),
-                    Some(l) if !l.iter().any(|x| x.as_i64() == Some(document_id)) => {
-                        let mut l = l.clone();
-                        l.push(Value::from(document_id));
-                        Some(Value::Array(l))
-                    }
-                    Some(_) => None,
-                };
-                if let Some(n) = new {
+                if let Some(n) = with_backlink(v.as_ref(), document_id) {
                     sqlx::query("UPDATE documents_customfieldinstance SET value_document_ids = $2 WHERE id = $1")
                         .bind(id)
                         .bind(n)
@@ -513,4 +591,37 @@ pub async fn reflect_doclinks(
         pl_consumer::db::touch_modified_sorted(conn, target_doc_ids, now_micros()).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Audit PR-398: two sources (11, 12) link to the same target. Under the target's row lock the
+    /// second writer builds its list from what the first one committed – both back-links stay.
+    /// (Before, both started from the same old list and the later write dropped one.)
+    #[test]
+    fn serialised_backlinks_keep_both_sources() {
+        let start = json!([3]);
+        let after_first = with_backlink(Some(&start), 11).unwrap();
+        let after_second = with_backlink(Some(&after_first), 12).unwrap();
+        assert_eq!(after_second, json!([3, 11, 12]));
+        // the lost update this prevents: both computed from `start`
+        assert_eq!(with_backlink(Some(&start), 12).unwrap(), json!([3, 12]));
+        // already linked / empty field
+        assert_eq!(with_backlink(Some(&after_second), 11), None);
+        assert_eq!(with_backlink(None, 11), Some(json!([11])));
+        assert_eq!(with_backlink(Some(&Value::Null), 11), Some(json!([11])));
+    }
+
+    /// Audit PR-400: ids stored in another accepted JSON form are still recognised.
+    #[test]
+    fn stored_ids_in_any_accepted_form() {
+        assert!(links_to(&json!(7), 7));
+        assert!(links_to(&json!("7"), 7));
+        assert!(!links_to(&json!("x"), 7));
+        assert!(!links_to(&json!(8), 7));
+        assert_eq!(with_backlink(Some(&json!(["7"])), 7), None, "no duplicate next to the old form");
+    }
 }

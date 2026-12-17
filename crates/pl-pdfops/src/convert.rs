@@ -326,7 +326,8 @@ fn image_xobject(img: &image::DynamicImage) -> Stream {
             d.set("BitsPerComponent", 1);
             let row = w.div_ceil(8) as usize;
             let mut packed = vec![0u8; row * h as usize];
-            for (y, line) in g.as_raw().chunks(w as usize).enumerate() {
+            // `w.max(1)`: `chunks(0)` panics; empty images are rejected in `pages_to_pdf` (PR-095)
+            for (y, line) in g.as_raw().chunks(w.max(1) as usize).enumerate() {
                 for (x, px) in line.iter().enumerate() {
                     if *px == 255 {
                         packed[y * row + x / 8] |= 0x80 >> (x % 8);
@@ -365,6 +366,11 @@ pub fn pages_to_pdf(pages: &[PageImage<'_>]) -> Result<Vec<u8>> {
     let mut kids = Vec::new();
     for p in pages {
         let (img, dpi) = (p.image, p.dpi);
+        // Audit PR-095: an image without pixels has no PDF representation (and would panic in
+        // the 1-bit packing); a controlled error instead.
+        if img.width() == 0 || img.height() == 0 {
+            return Err(crate::PdfOpsError::Value("image with zero width or height cannot be converted to PDF".into()));
+        }
         let wpt = f64::from(img.width()) * 72.0 / dpi.0;
         let hpt = f64::from(img.height()) * 72.0 / dpi.1;
         let xobj = match p.raw {
@@ -465,6 +471,27 @@ pub fn convert_from_tiff_to_pdf(tiff_path: &Path, target_directory: &Path) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit PR-095: an image with a zero dimension is a controlled error, not a panic
+    /// (`chunks(0)` in the 1-bit packing of gray images).
+    #[test]
+    fn zero_sized_images_are_rejected() {
+        use image::DynamicImage as D;
+        let empties = [
+            D::ImageLuma8(image::GrayImage::new(0, 5)),
+            D::ImageLuma8(image::GrayImage::new(5, 0)),
+            D::ImageLuma8(image::GrayImage::new(0, 0)),
+            D::ImageRgb8(image::RgbImage::new(0, 3)),
+        ];
+        for img in empties {
+            let e = images_to_pdf(std::slice::from_ref(&img), (72.0, 72.0)).unwrap_err();
+            assert_eq!(e.to_string(), "image with zero width or height cannot be converted to PDF");
+            // the private encoder itself must not panic either
+            let _ = image_xobject(&img);
+        }
+        // a 1×1 black/white image still converts
+        assert!(images_to_pdf(&[D::ImageLuma8(image::GrayImage::from_pixel(1, 1, image::Luma([255])))], (72.0, 72.0)).is_ok());
+    }
 
     fn media_box(d: &lopdf::Document, page: lopdf::ObjectId) -> (f32, f32) {
         let mb = d.get_dictionary(page).unwrap().get(b"MediaBox").unwrap().as_array().unwrap().clone();

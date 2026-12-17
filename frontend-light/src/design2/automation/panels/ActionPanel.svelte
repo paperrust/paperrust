@@ -9,6 +9,7 @@
   import Entries from './Entries.svelte'
   import CfValues from './CfValues.svelte'
   import { WorkflowActionType, type NameKind } from '../model'
+  import { hasMaskedSecret } from '../../../components/common/edit-dialog/workflow-edit-dialog/workflow-edit'
   import { auto } from '../store.svelte'
 
   let {
@@ -171,6 +172,7 @@
       </div>
     {/if}
     <Entries id="{pid}-webhook_headers" label={t('dialog.workflow.webhook_headers')} value={action.webhook.headers} onchange={(v) => (action.webhook.headers = v)} />
+    {#if hasMaskedSecret(action)}<p class="au-hint" data-testid="au-secret-mask">{t('dialog.workflow.secret_mask_hint')}</p>{/if}
     <label class="au-check"><input type="checkbox" id="{pid}-webhook_include_document" checked={!!action.webhook.include_document} onchange={(e) => (action.webhook.include_document = e.currentTarget.checked)} />{t('dialog.workflow.include_document')}</label>
   {:else if action.type === WorkflowActionType.PasswordRemoval}
     <div class="au-field">
@@ -178,6 +180,7 @@
       <textarea id="{pid}-passwords" class="d2-textarea" rows="4" autocomplete="off" spellcheck="false" value={passwordsText} oninput={(e) => (action.passwords = e.currentTarget.value)}></textarea>
       <p class="au-hint">{t('dialog.workflow.one_password_per_line')}</p>
       <p class="au-hint"><Icon name="exclamation-triangle" /> {t('dialog.workflow.passwords_stored_in_plain')}</p>
+      {#if hasMaskedSecret(action)}<p class="au-hint" data-testid="au-secret-mask">{t('dialog.workflow.secret_mask_hint')}</p>{/if}
     </div>
   {:else if action.type === WorkflowActionType.MoveToTrash}
     <p class="au-hint">{t('dialog.workflow.document_moved_trash_end')}</p>

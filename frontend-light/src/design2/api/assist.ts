@@ -3,6 +3,7 @@
 // the client throws `Unavailable`; demo data (mock.ts) only with ?mock=1 or localStorage
 // `paperrust.design2.mock=1` (tests, demonstration) – never silently.
 // Responses are translated into UI types (documents via `legacy_id`, so that links go to the workspace).
+import { withPrefix } from '../../lib/script-prefix'
 import { getCookie } from '../../api/v1'
 
 /** Date kinds according to the contract */
@@ -92,7 +93,7 @@ export class Unavailable extends Error {
   }
 }
 
-const V2 = '/rs/api/v2'
+const V2 = withPrefix('/rs/api/v2')
 const UNAVAILABLE = new Set([404, 405, 501, 503])
 
 export function mockEnabled(loc: { search: string } = location, store: Pick<Storage, 'getItem'> | null = safeStorage()): boolean {
@@ -320,6 +321,8 @@ export interface StoredMessage {
   actions: AskAction[]
   notes: string[]
   answerError: string | null
+  /** the server withheld the answer text: a source document is no longer visible (`meta.content_withheld`) */
+  withheld?: boolean
 }
 /** History of a conversation (`GET /ask/conversations/{uuid}`) */
 export async function conversation(uuid: string): Promise<StoredMessage[]> {
@@ -331,6 +334,7 @@ export async function conversation(uuid: string): Promise<StoredMessage[]> {
     actions: ((m.actions ?? []) as any[]).map(normalizeAction),
     notes: m.meta?.notes ?? [],
     answerError: m.meta?.answer_error ?? null,
+    withheld: m.meta?.content_withheld === true,
   }))
 }
 

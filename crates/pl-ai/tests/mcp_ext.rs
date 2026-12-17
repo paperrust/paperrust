@@ -604,3 +604,76 @@ async fn notes_and_custom_fields_are_audited() {
     assert_eq!(sc(&r)["updated"], true);
     assert!(b.document(100).unwrap().custom_fields.is_empty());
 }
+
+/// Audit PR-318: a token that was revoked after its login got cached must not start a new outgoing
+/// document fetch during the rest of the cache time.
+#[tokio::test]
+async fn revoked_token_starts_no_url_fetch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let pdf_server = serve(axum::Router::new().route(
+        "/doc.pdf",
+        get(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                PDF.to_vec()
+            }
+        }),
+    ))
+    .await;
+    let settings = McpSettings { allow_url_fetch: true, url_fetch_allow_internal_for_tests: true, ..all_groups() };
+    assert!(settings.auth_cache_secs > 0, "the login cache is on by default");
+    let (base, b) = start_with(settings, None, None).await;
+    let mut c = client(&base, ALICE).await;
+    let r = c.call("add_document", json!({"url": format!("{pdf_server}/doc.pdf")})).await.unwrap();
+    assert_eq!(sc(&r)["filename"], "doc.pdf", "{r}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    b.revoke_token(ALICE);
+    let r = c.call("add_document", json!({"url": format!("{pdf_server}/doc.pdf")})).await.unwrap();
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("no longer valid"), "{r}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "no outgoing request after the revocation");
+    assert_eq!(b.submissions().len(), 1, "nothing was handed to processing either");
+}
+
+/// Audit PR-328: behind a transport with a smaller request limit the inline limit is the effective
+/// one and the error names it; the configured maximum still applies to URL fetches.
+#[tokio::test]
+async fn inline_upload_limit_is_the_effective_one() {
+    let pdf_server = serve(axum::Router::new().route(
+        "/doc.pdf",
+        get(|| async {
+            let mut pdf = PDF.to_vec();
+            pdf.resize(5_000, b' ');
+            pdf
+        }),
+    ))
+    .await;
+    let settings = McpSettings {
+        max_upload_bytes: 3_000_000,
+        max_inline_upload_bytes: Some(1_000),
+        allow_url_fetch: true,
+        url_fetch_allow_internal_for_tests: true,
+        ..all_groups()
+    };
+    let (base, b) = start_with(settings, None, None).await;
+    let mut c = client(&base, ALICE).await;
+    let mut pdf = PDF.to_vec();
+    pdf.resize(1_001, b' ');
+    let r = c.call("add_document", json!({"file_base64": b64(&pdf), "filename": "a.pdf"})).await.unwrap();
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("at most 1000 bytes"), "the real limit is shown: {r}");
+    let r = c.call("add_document", json!({"text": "x".repeat(1_001)})).await.unwrap();
+    assert!(r.to_string().contains("at most 1000 bytes"), "{r}");
+    pdf.truncate(1_000);
+    let r = c.call("add_document", json!({"file_base64": b64(&pdf), "filename": "a.pdf"})).await.unwrap();
+    assert_eq!(r["isError"], false, "{r}");
+    // fetched by the server itself: not bound by the request size
+    let r = c.call("add_document", json!({"url": format!("{pdf_server}/doc.pdf")})).await.unwrap();
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(b.submissions().len(), 2);
+    assert_eq!(b.submissions()[1].2.bytes.len(), 5_000);
+}

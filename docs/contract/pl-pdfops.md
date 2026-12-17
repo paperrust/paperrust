@@ -190,7 +190,8 @@ ist). Der Aufrufer bildet das über `outcome.exit_code()` nach; der Vorschaubild
 
 `make_text_thumbnail(path, font, tempdir)` → `tempdir/thumb.webp`: > 50 MiB → Text
 `[File too large to preview]`, sonst UTF-8 mit Ersatzzeichen, universelle Zeilenenden, erste 100 000
-Zeichen; Bild 500×700 weiß, Text ab (5, 5), Em 20 px, Zeilenabstand = Oberlänge (aufgerundet) + 4,
+Zeichen (gelesen werden dafür höchstens 4 × 100 000 + 8 Bytes, wie upstream `f.read(max_chars)` nicht
+die ganze Datei; Audit PR-429); Bild 500×700 weiß, Text ab (5, 5), Em 20 px, Zeilenabstand = Oberlänge (aufgerundet) + 4,
 schwarz mit Kantenglättung, Unterschneidung aus der Schrift. Schrift `PAPERLESS_THUMBNAIL_FONT_NAME`
 (Standard `/usr/share/fonts/liberation/LiberationSerif-Regular.ttf`; fehlt sie → `Unavailable`,
 Aufrufer nimmt dann wie bisher `document.webp`). Für **Office/Mail** (upstream: erste Seite des
@@ -266,6 +267,34 @@ Standardbilds verwenden (keine weitere Abhängigkeit nötig; kein Layout/keine B
    weitere Warnungen (z. B. reparierte Ströme), die hier als `Clean` gelten.
 9. **Verschlüsselung**: Public-Key-Handler und fremde Handler nicht unterstützt (upstream/qpdf
    ebenfalls nicht für Public-Key) → `UnsupportedEncryption` statt `PasswordError`.
+10. **Seitenauszug ohne fremde Seiten** (seit 2026-11-29, Audit PR-096): qpdf `copyForeignObject`
+   kopiert eine über Link-Ziel oder `/P` einer Annotation erreichbare **andere** Seite samt
+   `/Contents` mit (sie steht dann nicht im Seitenbaum, ihr Inhalt aber in der Datei). `PageCopier`
+   (split, edit_pdf, Barcode-Trennung, merge) kopiert solche Seiten nicht: der Verweis zeigt auf die
+   Seite, falls sie ebenfalls übernommen wird (Reihenfolge egal), sonst auf `null`. `remove_pages`
+   ersetzt das Objekt einer entfernten Seite durch `null` (qpdf lässt es stehen, solange z. B. ein
+   Lesezeichen darauf zeigt); Lesezeichen/Links auf entfernte Seiten führen danach ins Leere.
+   Tests: `pdf::tests::extract_does_not_carry_linked_pages`,
+   `pdf::tests::extract_keeps_links_between_selected_pages`,
+   `ops::tests::remove_pages_drops_content_of_referenced_pages`.
+11. **Barcode-Vergrößerung begrenzt** (seit 2026-11-29, Audit PR-094): `barcode_upscale` wird auf den
+   größten Faktor gekürzt, bei dem das Raster die Grenzen des Renderers einhält
+   (`pl_ocr::render::MAX_RENDER_PIXELS`, `MAX_RENDER_SIDE`); liegt die Seite schon an der Grenze,
+   entfällt die Vergrößerung (Warnung im Log). Upstream vergrößert unbegrenzt.
+12. **Bild ohne Pixel** (`images_to_pdf`/`pages_to_pdf`, seit 2026-11-29, Audit PR-095): Breite oder
+   Höhe 0 → `ValueError` „image with zero width or height cannot be converted to PDF“ statt Absturz.
+13. **Stream-Bomben** (seit 2026-12-11, Audit AUD-1a-pdfops): `remove_unreferenced_resources` entpackt
+   den Seiteninhalt höchstens bis `pdf::MAX_PAGE_CONTENT_BYTES` (256 MiB je Seite) und jeden
+   Form-XObject-Stream höchstens bis `pdf::MAX_STREAM_BYTES` (64 MiB). Darüber schlägt die ganze
+   Operation (rotate, delete_pages, build_pdfs/split/edit, merge, decrypt) mit `PdfError`
+   „… decompresses to more than N MiB; the PDF cannot be processed“ fehl; nie mit abgeschnittenem
+   Inhalt weiter. qpdf entpackt unbegrenzt.
+14. **Barcode-Trennung** (seit 2026-12-11, Audit AUD-4): `separate_pages` erzeugt höchstens
+   `barcodes::MAX_SPLIT_DOCUMENTS` (500) Dokumente; mehr → `ValueError` „Barcode separation would
+   create N documents, more than the limit of 500; the file was not split“, bevor eine Datei
+   geschrieben wird. Upstream hat keine Grenze.
+15. **`/Count` beim Seitenlöschen** (seit 2026-12-11, Lean-Befund D-1): `/Count - 1` sättigt
+   (`i64::MIN` bleibt `i64::MIN`) statt zu überlaufen.
 
 ## CORE-REQUEST
 

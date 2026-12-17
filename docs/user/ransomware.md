@@ -162,6 +162,10 @@ Auf der Seite **Schutz** stehen Ziel, Zeitplan, letzter Erfolg, Umfang und alle 
 
 ### Wiederherstellen
 
+> **Version beachten:** Eine Sicherung stellt man mit derselben oder einer neueren PaperRust-Version
+> wieder her. Ältere Versionen können Datenbank-Sicherungen neuerer Versionen nicht einlesen; sie
+> brechen ab, bevor sie etwas ändern.
+
 ```sh
 # Stände anzeigen
 paperrust manage backup list
@@ -191,7 +195,7 @@ PAPERRUST_BACKUP_PASSPHRASE='…' paperrust manage backup restore --snapshot 202
 | `PAPERRUST_BACKUP_S3_REGION` | `us-east-1` | Region |
 | `PAPERRUST_BACKUP_S3_ACCESS_KEY` / `_SECRET_KEY` | – | Zugang (der Geheimschlüssel ist in der Oberfläche nur schreibbar) |
 | `PAPERRUST_BACKUP_S3_OBJECT_LOCK` | `off` | `governance` oder `compliance` |
-| `PAPERRUST_BACKUP_S3_LOCK_DAYS` | `30` | Sperrfrist je Objekt |
+| `PAPERRUST_BACKUP_S3_LOCK_DAYS` | `30` | Sperrfrist je Objekt in Tagen (1–36500). Mit eingeschaltetem Object Lock führt ein anderer Wert zu einer Fehlermeldung; es wird dann nicht gesichert. |
 | `PAPERRUST_BACKUP_PASSPHRASE` | – | nur für `init`/`check`/`restore`, nur aus der Umgebung, nie gespeichert |
 
 **Grenzen:** Die Namen der Objekte sind die SHA-256-Prüfsummen der Klartexte. Wer Zugriff aufs Ziel

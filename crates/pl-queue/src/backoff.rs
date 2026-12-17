@@ -34,7 +34,10 @@ impl Default for Backoff {
 
 impl Backoff {
     pub fn new(initial: Duration, max: Duration) -> Self {
-        Self { initial: initial.max(Duration::from_millis(1)), max: max.max(initial), failures: 0 }
+        // Lean finding Q-F4: `max` is raised to the clamped `initial`; before, `new(0, 0)` gave a
+        // backoff whose every wait was zero.
+        let initial = initial.max(Duration::from_millis(1));
+        Self { initial, max: max.max(initial), failures: 0 }
     }
 
     /// One failure: wait time of the new step. Whoever logs one line per failure and then waits
@@ -89,6 +92,17 @@ mod tests {
         for _ in 0..100 {
             assert!(b.fail().delay <= Duration::from_secs(5));
         }
+    }
+
+    /// Lean finding Q-F4: no setting gives a backoff without a pause.
+    #[test]
+    fn zero_settings_still_wait() {
+        let mut b = Backoff::new(Duration::ZERO, Duration::ZERO);
+        for _ in 0..30 {
+            assert!(b.fail().delay >= Duration::from_millis(1));
+        }
+        let mut b = Backoff::new(Duration::from_secs(2), Duration::ZERO);
+        assert_eq!(b.fail().delay, Duration::from_secs(2));
     }
 
     /// Log rate: one line per step → at most ~26 lines in 10 minutes of continuous failure instead of ~600,000.

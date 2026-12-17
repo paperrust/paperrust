@@ -105,6 +105,29 @@ pub fn arc_target(root: &Path, arcname: &str) -> CliResult<PathBuf> {
     Ok(p)
 }
 
+/// [`arc_target`] for writing into an existing export directory (PR-322): additionally none of
+/// the existing components below `root` – folders on the way and the target itself – may be a
+/// link (symlink, on Windows also a junction). Otherwise a prepared or foreign-writable target
+/// could redirect copies and JSON files to a place outside the chosen folder. `root` itself is
+/// the user's choice and may be a link. What does not exist yet is created by the export itself
+/// (files exclusively, see `exporter`).
+pub fn arc_target_nolink(root: &Path, arcname: &str) -> CliResult<PathBuf> {
+    let target = arc_target(root, arcname)?;
+    let refuse = |p: &Path| CliError::Command(format!("Refusing to export through the link \"{}\" (target \"{arcname}\")", p.display()));
+    let mut cur = root.to_path_buf();
+    for comp in target.strip_prefix(root).unwrap_or(&target).components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return Err(refuse(&cur)),
+            Ok(_) => {}
+            // the rest does not exist yet
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(CliError::Command(format!("Cannot check the export target \"{}\": {e}", cur.display()))),
+        }
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +202,34 @@ mod tests {
         assert!(matches!(source_in(&src, "missing.pdf"), Ok(None)));
         assert!(existing_source_in(&src, "missing.pdf").is_err());
         assert!(existing_source_in(&src, "doc.pdf").is_ok());
+    }
+
+    /// PR-322: existing links below the export root are refused, as a folder on the way and as the
+    /// target file itself.
+    #[cfg(unix)]
+    #[test]
+    fn arc_target_nolink_rejects_links() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("export");
+        let outside = d.path().join("outside");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("victim.json"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("originals")).unwrap();
+        std::os::unix::fs::symlink(outside.join("victim.json"), root.join("manifest.json")).unwrap();
+        assert!(arc_target_nolink(&root, "originals/a.pdf").is_err());
+        assert!(arc_target_nolink(&root, "manifest.json").is_err());
+        assert_eq!(arc_target_nolink(&root, "real/new/a.pdf").unwrap(), root.join("real").join("new").join("a.pdf"));
+        assert!(arc_target_nolink(&root, "../x").is_err());
+    }
+
+    #[test]
+    fn arc_target_nolink_plain_paths() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("a")).unwrap();
+        std::fs::write(d.path().join("a").join("b.pdf"), b"x").unwrap();
+        assert_eq!(arc_target_nolink(d.path(), "a/b.pdf").unwrap(), d.path().join("a").join("b.pdf"));
+        assert_eq!(arc_target_nolink(d.path(), "new/c.pdf").unwrap(), d.path().join("new").join("c.pdf"));
+        assert!(arc_target_nolink(d.path(), "a/../../x").is_err());
     }
 }

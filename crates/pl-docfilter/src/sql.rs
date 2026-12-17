@@ -161,22 +161,75 @@ pub const FOLDER: &str = "paperrust_folder";
 /// `EXISTS (SELECT 1 FROM paperrust_document_folder pdf WHERE pdf.document_id = doc.id [AND folder in …])`
 /// for a [`pl_domain::filter::FolderCond`]. `Tree` resolves the subfolders with a recursive CTE (one
 /// uncorrelated subquery, hashed once).
+///
+/// [`FolderCond::Scoped`](pl_domain::filter::FolderCond::Scoped) (audit PR-342) counts only folders
+/// the caller may see ([`folder_visible_sql`]): for `In`/`Any` the folder of the document, for `Tree`
+/// every folder of the walk (start folders and each step), so a hidden folder neither confirms its
+/// members nor reveals what hangs below it.
 pub fn folder_exists(c: &pl_domain::filter::FolderCond) -> SimpleExpr {
     use pl_domain::filter::FolderCond;
+    let mut c = c;
+    let mut scope: Option<(i64, &[i64])> = None;
+    while let FolderCond::Scoped { cond, user_id, subjects } = c {
+        scope = Some((*user_id, subjects.as_slice()));
+        c = cond.as_ref();
+    }
+    // `$1` = user id, `$2` = subjects as CSV (bound, one parameter for any number of groups)
+    let binds = |uid: i64, subjects: &[i64]| -> [SimpleExpr; 2] {
+        [Expr::val(uid).into(), Expr::val(subjects.iter().map(i64::to_string).collect::<Vec<_>>().join(",")).into()]
+    };
     let mut sel = select_one_from(DOC_FOLDER, "pdf");
     sel.and_where(col("pdf", "document_id").eq(doc_col("id")));
+    let member_visible = |sel: &mut SelectStatement| {
+        if let Some((uid, subjects)) = scope {
+            sel.and_where(Expr::cust_with_exprs(
+                format!(r#"EXISTS (SELECT 1 FROM "{FOLDER}" AS "pfv" WHERE "pfv"."id" = "pdf"."folder_id" AND {})"#, folder_visible_sql("pfv")),
+                binds(uid, subjects),
+            ));
+        }
+    };
     match c {
-        FolderCond::Any => {}
+        FolderCond::Any => member_visible(&mut sel),
         FolderCond::In(ids) => {
             sel.and_where(col("pdf", "folder_id").is_in(ids.iter().copied()));
+            member_visible(&mut sel);
         }
         FolderCond::Tree(ids) => {
             let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
             let list = if list.is_empty() { "NULL".to_string() } else { list };
-            sel.and_where(Expr::cust(format!(
-                r#""pdf"."folder_id" IN (WITH RECURSIVE "pft"("id") AS (SELECT "pfr"."id" FROM "{FOLDER}" AS "pfr" WHERE "pfr"."id" IN ({list}) UNION SELECT "pfc"."id" FROM "{FOLDER}" AS "pfc" INNER JOIN "pft" ON "pfc"."parent_id" = "pft"."id") SELECT "pft"."id" FROM "pft")"#
-            )));
+            match scope {
+                None => {
+                    sel.and_where(Expr::cust(format!(
+                        r#""pdf"."folder_id" IN (WITH RECURSIVE "pft"("id") AS (SELECT "pfr"."id" FROM "{FOLDER}" AS "pfr" WHERE "pfr"."id" IN ({list}) UNION SELECT "pfc"."id" FROM "{FOLDER}" AS "pfc" INNER JOIN "pft" ON "pfc"."parent_id" = "pft"."id") SELECT "pft"."id" FROM "pft")"#
+                    )));
+                }
+                Some((uid, subjects)) => {
+                    let (root_vis, child_vis) = (folder_visible_sql("pfr"), folder_visible_sql("pfc"));
+                    sel.and_where(Expr::cust_with_exprs(
+                        format!(
+                            r#""pdf"."folder_id" IN (WITH RECURSIVE "pft"("id") AS (SELECT "pfr"."id" FROM "{FOLDER}" AS "pfr" WHERE "pfr"."id" IN ({list}) AND {root_vis} UNION SELECT "pfc"."id" FROM "{FOLDER}" AS "pfc" INNER JOIN "pft" ON "pfc"."parent_id" = "pft"."id" WHERE {child_vis}) SELECT "pft"."id" FROM "pft")"#
+                        ),
+                        binds(uid, subjects),
+                    ));
+                }
+            }
+        }
+        // unwrapped above
+        FolderCond::Scoped { .. } => {
+            sel.and_where(Expr::cust("FALSE"));
         }
     }
     exists(sel)
+}
+
+/// Shares of a folder (same encoding as `paperrust_object_grant`: subject > 0 user, < 0 -group).
+pub const FOLDER_GRANT: &str = "paperrust_folder_grant";
+
+/// "Folder `alias` is visible to the caller" as SQL text with the placeholders `$1` (user id) and
+/// `$2` (subjects `user_id,-group_id,…` as CSV): owner, folder without owner, or a share with the
+/// view bit. Same rule as `pl_api_v2::folders::Access::cond(alias, BIT_VIEW)`; keep both in step.
+pub fn folder_visible_sql(alias: &str) -> String {
+    format!(
+        r#"("{alias}"."owner_id" = $1 OR "{alias}"."owner_id" IS NULL OR EXISTS (SELECT 1 FROM "{FOLDER_GRANT}" AS "pfg" WHERE "pfg"."folder_id" = "{alias}"."id" AND "pfg"."subject" = ANY(string_to_array($2, ',')::bigint[]) AND "pfg"."perms" & 1 <> 0))"#
+    )
 }

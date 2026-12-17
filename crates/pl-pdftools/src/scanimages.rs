@@ -17,7 +17,10 @@
 //!    original content under the mark remains).
 //!
 //! Anything that does not fit here (CMYK, masks, errors on unpacking) stays as it is; PdfCraft
-//! then still removes such images under a mark entirely (safe, but coarse).
+//! then removes such an image under a mark entirely. That is only acceptable when the mark covers
+//! the whole image: [`partly_marked_images`] (before `apply`) and [`lost_images`] (after) find
+//! images that were only partly marked and are gone, and the redaction is refused then (PR-308) –
+//! a small mark must not silently turn a scanned page into an empty one.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -136,6 +139,149 @@ fn jpeg_pixels(doc: &Document, s: &Stream) -> Option<Vec<u8>> {
         _ => return None,
     };
     (data.len() as u64 == (w as u64) * (h as u64) * n as u64).then_some(data)
+}
+
+// ------------------------------------------------------------------ PR-308: images lost entirely
+
+/// Decode limit per content stream. A further stream of a page is only decoded while fewer than
+/// this many bytes were collected, so one page collects at most `2 * MAX_CONTENT_BYTES` bytes
+/// (proved in verification/lean/PaperRustProof/Pdftools.lean, finding T-1; the
+/// earlier wording "at most this many per page" was too strong). A nested form decodes up to this
+/// many bytes itself.
+const MAX_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+/// At most this many operators per page are walked (nested forms included).
+const MAX_WALK_OPS: usize = 2_000_000;
+
+type Rect = [f64; 4];
+
+fn content_bytes(doc: &Document, contents: Option<&Object>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let Some(c) = contents else { return out };
+    let c = doc.resolve(c);
+    let mut push = |o: &Object| {
+        if let Object::Stream(s) = o
+            && out.len() < MAX_CONTENT_BYTES
+            && let Ok(d) = s.decoded_within(MAX_CONTENT_BYTES)
+        {
+            out.extend_from_slice(&d);
+            out.push(b'\n');
+        }
+    };
+    match &*c {
+        Object::Array(a) => {
+            for item in a {
+                push(&doc.resolve(item));
+            }
+        }
+        other => push(other),
+    }
+    out
+}
+
+/// A drawn image: its box in page space and whether PdfCraft treats it as layer content.
+struct Drawn {
+    bbox: Rect,
+    layered: bool,
+}
+
+/// Boxes of all images drawn by `data` (image XObjects, inline images, forms followed).
+fn walk_images(
+    doc: &Document,
+    data: &[u8],
+    res: &Dict,
+    ctm0: pdfcraft_content::Matrix,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<Drawn>,
+) {
+    use pdfcraft_content::Matrix;
+    let xobjects = resolved_dict(doc, res.get(b"XObject"));
+    let unit = [0.0, 0.0, 1.0, 1.0];
+    let mut stack: Vec<Matrix> = Vec::new();
+    let mut ctm = ctm0;
+    for op in pdfcraft_content::ops(data) {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        if op.inline.is_some() {
+            out.push(Drawn { bbox: ctm.bbox(unit), layered: false });
+        } else if op.is("q") {
+            stack.push(ctm);
+        } else if op.is("Q") {
+            if let Some(m) = stack.pop() {
+                ctm = m;
+            }
+        } else if op.is("cm") {
+            if let Some(m) = op.nums::<6>() {
+                ctm = Matrix(m).then(&ctm);
+            }
+        } else if op.is("Do") {
+            let Some(r) = op.last_name().and_then(|n| xobjects.as_ref().and_then(|x| x.get(n))).and_then(Object::as_ref) else { continue };
+            let obj = doc.get(r);
+            let Object::Stream(s) = &*obj else { continue };
+            match s.dict.name(b"Subtype") {
+                Some(b"Image") => out.push(Drawn { bbox: ctm.bbox(unit), layered: s.dict.contains(b"OC") }),
+                Some(b"Form") if depth < MAX_FORM_DEPTH => {
+                    let m = s
+                        .dict
+                        .get(b"Matrix")
+                        .map(|o| doc.resolve(o))
+                        .and_then(|o| o.as_array().map(|a| a.iter().filter_map(Object::as_f64).collect::<Vec<_>>()))
+                        .and_then(|v| <[f64; 6]>::try_from(v).ok())
+                        .map_or(Matrix::IDENTITY, Matrix);
+                    let Ok(inner) = s.decoded_within(MAX_CONTENT_BYTES) else { continue };
+                    let inner_res = resolved_dict(doc, s.dict.get(b"Resources")).unwrap_or_else(|| res.clone());
+                    walk_images(doc, &inner, &inner_res, m.then(&ctm), depth + 1, budget, out);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn page_images(doc: &Document, page: usize) -> Vec<Drawn> {
+    let all = pdfcraft_model::pages(doc);
+    let mut out = Vec::new();
+    let Some(p) = all.get(page) else { return out };
+    let res = resolved_dict(doc, p.dict.get(b"Resources")).unwrap_or_default();
+    let data = content_bytes(doc, p.dict.get(b"Contents"));
+    let mut budget = MAX_WALK_OPS;
+    walk_images(doc, &data, &res, pdfcraft_content::Matrix::IDENTITY, 0, &mut budget, &mut out);
+    out
+}
+
+/// Before `apply`: images on the marked pages that a mark touches without covering them (the
+/// same two tests PdfCraft uses: any overlap, and "inside one mark" within 0.01 pt). Such an
+/// image must still be drawn afterwards. Returns `(page, box)`.
+pub fn partly_marked_images(doc: &Document, marks: &std::collections::BTreeMap<usize, Vec<Rect>>) -> Vec<(usize, Rect)> {
+    let mut out = Vec::new();
+    for (page, rects) in marks {
+        for d in page_images(doc, *page) {
+            let hit = rects.iter().any(|r| pdfcraft_content::overlaps(*r, d.bbox, 0.0));
+            let covered = rects.iter().any(|r| pdfcraft_content::contains(*r, d.bbox, 0.01));
+            // images of hidden layers are removed by PdfCraft for another reason
+            if hit && !covered && !d.layered {
+                out.push((*page, d.bbox));
+            }
+        }
+    }
+    out
+}
+
+/// After `apply`: pages (0-based, ascending) on which an image from [`partly_marked_images`] is
+/// no longer drawn at its place – PdfCraft could not clear it in part and removed it entirely.
+pub fn lost_images(doc: &Document, partly: &[(usize, Rect)]) -> Vec<usize> {
+    let mut lost = std::collections::BTreeSet::new();
+    let mut cache: std::collections::BTreeMap<usize, Vec<Drawn>> = std::collections::BTreeMap::new();
+    for (page, bbox) in partly {
+        let now = cache.entry(*page).or_insert_with(|| page_images(doc, *page));
+        let still = now.iter().any(|d| d.bbox.iter().zip(bbox).all(|(a, b)| (a - b).abs() <= 0.5));
+        if !still {
+            lost.insert(*page);
+        }
+    }
+    lost.into_iter().collect()
 }
 
 /// Step 1: unpack JPEG images on the pages `pages` (0-based) for PdfCraft.

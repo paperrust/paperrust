@@ -11,6 +11,7 @@ pub mod django_cache;
 pub mod fields;
 pub mod groups;
 pub mod http;
+pub mod mfa_budget;
 pub mod password;
 pub mod profile;
 pub mod qr;

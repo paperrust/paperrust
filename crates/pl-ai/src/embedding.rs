@@ -64,11 +64,12 @@ impl Embedder {
                 (huggingface_url(&endpoint, &model), model)
             }
         };
+        let api_key = embedding_api_key(c, &endpoint);
         Ok(Self {
             backend: b,
             model,
             endpoint: endpoint.trim_end_matches('/').to_string(),
-            api_key: nz(&c.llm_embedding_api_key).or(nz(&c.llm_api_key)).unwrap_or_else(|| PLACEHOLDER_API_KEY.into()),
+            api_key,
             context_size: c.llm_context_size,
             allow_internal: c.llm_allow_internal_endpoints,
             timeout: Duration::from_secs(u64::from(c.llm_request_timeout)),
@@ -179,6 +180,39 @@ impl Embedder {
         let mut v = self.call(&http, &[q.to_string()], true).await?;
         v.pop().ok_or_else(|| LlmError::InvalidConfig("empty embedding".into()))
     }
+}
+
+/// Origin (scheme, host, effective port) of an endpoint URL; `None` when it cannot be parsed.
+fn origin_of(url: &str) -> Option<(String, String, u16)> {
+    let u = reqwest::Url::parse(url).ok()?;
+    Some((u.scheme().to_ascii_lowercase(), u.host_str()?.to_ascii_lowercase(), u.port_or_known_default()?))
+}
+
+/// Endpoint the chat key (`llm_api_key`) is configured for: `llm_endpoint`, else the default
+/// of the chat backend (same rule as `LlmClient::from_config`).
+fn chat_endpoint(c: &AiConfig) -> Option<String> {
+    c.llm_endpoint.clone().filter(|s| !s.is_empty()).or_else(|| {
+        c.llm_backend.map(|b| match b {
+            crate::config::LlmBackend::Ollama => "http://localhost:11434".to_string(),
+            crate::config::LlmBackend::OpenAiLike => "https://api.openai.com/v1".to_string(),
+        })
+    })
+}
+
+/// Key sent to the embedding endpoint (audit PR-241). An explicit `llm_embedding_api_key`
+/// always wins. The chat key is only reused (upstream `embedding_api_key or api_key`) when the
+/// embedding endpoint has the same origin as the chat endpoint; a different provider or a
+/// keyless local TEI server never receives the chat secret.
+fn embedding_api_key(c: &AiConfig, embedding_endpoint: &str) -> String {
+    let nz = |o: &Option<String>| o.clone().filter(|s| !s.is_empty());
+    if let Some(k) = nz(&c.llm_embedding_api_key) {
+        return k;
+    }
+    let same_origin = match (origin_of(embedding_endpoint), chat_endpoint(c).as_deref().and_then(origin_of)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    if same_origin { nz(&c.llm_api_key).unwrap_or_else(|| PLACEHOLDER_API_KEY.into()) } else { PLACEHOLDER_API_KEY.into() }
 }
 
 /// Target URL for `huggingface`: complete URLs (`…/embed`, `…/models/…`,
@@ -300,6 +334,73 @@ mod tests {
         assert_eq!(v[11], vec![1.0, 0.5]);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(e.embed_query("q").await.expect("query"), vec![0.0, 0.5]);
+    }
+
+    /// PR-241: the chat key only goes to the embedding endpoint when both share one origin.
+    #[test]
+    fn chat_key_stays_with_its_origin() {
+        let cfg = |pairs: &[(&str, &str)]| {
+            let mut env = std::collections::HashMap::new();
+            env.insert("PAPERLESS_AI_ENABLED".to_string(), "true".to_string());
+            env.insert("PAPERLESS_AI_LLM_API_KEY".to_string(), "chat-secret".to_string());
+            for (k, v) in pairs {
+                env.insert(k.to_string(), v.to_string());
+            }
+            AiConfig::from_env_map(&env).expect("config")
+        };
+        let key = |pairs: &[(&str, &str)]| Embedder::from_config(&cfg(pairs)).expect("embedder").api_key;
+        // keyless local TEI next to a hosted chat provider: no chat key
+        assert_eq!(
+            key(&[
+                ("PAPERLESS_AI_LLM_BACKEND", "openai-like"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_BACKEND", "huggingface"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_ENDPOINT", "http://127.0.0.1:8080"),
+            ]),
+            PLACEHOLDER_API_KEY
+        );
+        // two different OpenAI-compatible providers: no chat key
+        assert_eq!(
+            key(&[
+                ("PAPERLESS_AI_LLM_BACKEND", "openai-like"),
+                ("PAPERLESS_AI_LLM_ENDPOINT", "https://chat.example.com/v1"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_BACKEND", "openai-like"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_ENDPOINT", "https://embed.example.org/v1"),
+            ]),
+            PLACEHOLDER_API_KEY
+        );
+        // same host, other port: other origin
+        assert_eq!(
+            key(&[
+                ("PAPERLESS_AI_LLM_BACKEND", "openai-like"),
+                ("PAPERLESS_AI_LLM_ENDPOINT", "https://chat.example.com/v1"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_BACKEND", "openai-like"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_ENDPOINT", "https://chat.example.com:8443/v1"),
+            ]),
+            PLACEHOLDER_API_KEY
+        );
+        // explicit embedding key always wins
+        assert_eq!(
+            key(&[
+                ("PAPERLESS_AI_LLM_BACKEND", "openai-like"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_BACKEND", "huggingface"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_ENDPOINT", "http://127.0.0.1:8080"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_API_KEY", "embed-secret"),
+            ]),
+            "embed-secret"
+        );
+        // same provider (inherited or equal origin, other path): chat key is reused as upstream does
+        assert_eq!(key(&[("PAPERLESS_AI_LLM_BACKEND", "openai-like"), ("PAPERLESS_AI_LLM_EMBEDDING_BACKEND", "openai-like")]), "chat-secret");
+        assert_eq!(
+            key(&[
+                ("PAPERLESS_AI_LLM_BACKEND", "openai-like"),
+                ("PAPERLESS_AI_LLM_ENDPOINT", "https://chat.example.com/v1"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_BACKEND", "openai-like"),
+                ("PAPERLESS_AI_LLM_EMBEDDING_ENDPOINT", "https://CHAT.example.com:443/embed/v1"),
+            ]),
+            "chat-secret"
+        );
+        // chat backend not configured, embedding default endpoint: nothing to bind the key to
+        assert_eq!(key(&[("PAPERLESS_AI_LLM_EMBEDDING_BACKEND", "openai-like")]), PLACEHOLDER_API_KEY);
     }
 
     #[test]

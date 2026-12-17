@@ -146,7 +146,7 @@ pub async fn get_object_id(db: &PgPool, raw: &str) -> HResult<i64> {
     let mut q = base_select();
     q.and_where(Expr::col((a("auth_user"), a("id"))).eq(pk));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    match sqlx::query_with(&sql, values).fetch_optional(db).await? {
+    match sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await? {
         Some(r) => Ok(r.try_get::<i64, _>("id")?),
         None => Err(ApiError::not_found_model("User").into()),
     }
@@ -197,7 +197,7 @@ async fn username_taken(db: &PgPool, username: &str, exclude: Option<i64>) -> Re
         q.and_where(Expr::col(a("id")).ne(id));
     }
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    Ok(sqlx::query_with(&sql, values).fetch_optional(db).await?.is_some())
+    Ok(sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await?.is_some())
 }
 
 /// `UserSerializer(data=..., partial=...).is_valid(raise_exception=True)`.
@@ -284,7 +284,8 @@ async fn validate_user(state: &AppState, data: &Data, partial: bool, instance: O
                 }
             }
             Value::Null => errs.add("password", "This field may not be null."),
-            _ => return Err(server_error("password is not a string")),
+            // PR-373: field error instead of upstream's unhandled exception (Known difference).
+            _ => errs.add("password", "Not a valid string."),
         }
     }
 
@@ -345,9 +346,9 @@ async fn set_m2m(
         .and_where(Expr::col(a(owner_col)).eq(owner))
         .and_where(Expr::col(a(target_col)).is_not_in(targets.iter().copied()))
         .build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
     if let Some((sql, values)) = m2m_insert(table, owner_col, owner, target_col, targets)? {
-        sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
     }
     Ok(())
 }
@@ -380,7 +381,95 @@ pub(crate) fn m2m_insert(
 }
 
 async fn hash(pw: String) -> HResult<String> {
-    tokio::task::spawn_blocking(move || pl_authz::hashers::make_password(&pw)).await.map_err(server_error)
+    // DoS audit 2026-12: bounded hashing slots (503 when overloaded)
+    pl_authz::hashers::make_password_gated(&pw).await.map_err(|e| crate::http::HErr::Api(e.into()))
+}
+
+/// The superuser boundary of `UserViewSet.update`: `Some(text)` = 403 with that text. Evaluated
+/// before validation (as upstream) and again on the row state read under the row lock (PR-059).
+fn update_guard(
+    me_superuser: bool,
+    target_superuser: bool,
+    target_staff: bool,
+    want_superuser: Option<bool>,
+    want_staff: Option<bool>,
+) -> Option<&'static str> {
+    if me_superuser {
+        return None;
+    }
+    if target_superuser {
+        return Some("Superusers can only be modified by other superusers");
+    }
+    if want_superuser.is_some_and(|b| b != target_superuser) {
+        return Some("Superuser status can only be changed by a superuser");
+    }
+    if want_staff.is_some_and(|b| b != target_staff) {
+        return Some("Staff status can only be changed by a superuser");
+    }
+    None
+}
+
+/// `(is_superuser, is_staff)` the guard on the locked row decides on: the raw request value when
+/// it is a valid boolean, otherwise the validated value that will be written (`None` = column
+/// not written).
+fn effective_flags(requested: (Option<bool>, Option<bool>), validated: (Option<bool>, Option<bool>)) -> (Option<bool>, Option<bool>) {
+    (requested.0.or(validated.0), requested.1.or(validated.1))
+}
+
+/// Text of the 403 when a non-superuser assigns a group they are not a member of.
+pub const GROUP_NOT_DELEGABLE: &str = "You can only assign groups you are a member of";
+/// Text of the 403 when a non-superuser grants a permission they do not hold.
+pub const PERMISSION_NOT_DELEGABLE: &str = "You can only grant permissions you have yourself";
+
+/// PR-369: may a non-superuser set `requested` as the groups of an account that currently has
+/// `current`? Only groups the account already has or the actor is a member of. Removing is free.
+fn groups_delegable(actor_groups: &[i64], current: &[i64], requested: &[i64]) -> bool {
+    requested.iter().all(|g| current.contains(g) || actor_groups.contains(g))
+}
+
+/// PR-369 (PaperRust, not in upstream): the right to create or change accounts does not include
+/// handing out arbitrary rights. A non-superuser can add to an account only groups they belong to
+/// and only direct permissions they hold themselves (directly or through a group), because group
+/// membership immediately carries the group's object grants and model permissions. What the account
+/// already has may stay. Runs in the write transaction (for updates under the user row lock).
+async fn check_delegation(
+    tx: &mut sqlx::PgConnection,
+    me: &pl_authz::User,
+    target: Option<i64>,
+    groups: Option<&[i64]>,
+    permissions: Option<&[i64]>,
+) -> HResult<()> {
+    if me.is_superuser {
+        return Ok(());
+    }
+    if let Some(requested) = groups.filter(|g| !g.is_empty()) {
+        let current: Vec<i64> = match target {
+            Some(id) => {
+                sqlx::query_scalar("SELECT group_id::int8 FROM auth_user_groups WHERE user_id = $1::int8").bind(id).fetch_all(&mut *tx).await?
+            }
+            None => Vec::new(),
+        };
+        if !groups_delegable(&me.groups, &current, requested) {
+            return Err(django_text(StatusCode::FORBIDDEN, GROUP_NOT_DELEGABLE));
+        }
+    }
+    if let Some(requested) = permissions.filter(|p| !p.is_empty()) {
+        // Names of the requested permissions the account does not have yet.
+        let added: Vec<String> = sqlx::query_scalar(
+            "SELECT ct.app_label || '.' || p.codename FROM auth_permission p \
+             JOIN django_content_type ct ON ct.id = p.content_type_id \
+             WHERE p.id = ANY($1) AND NOT EXISTS (SELECT 1 FROM auth_user_user_permissions up \
+                                                  WHERE up.user_id = $2::int8 AND up.permission_id = p.id)",
+        )
+        .bind(requested)
+        .bind(target.unwrap_or(-1))
+        .fetch_all(&mut *tx)
+        .await?;
+        if added.iter().any(|p| !me.has_perm(p)) {
+            return Err(django_text(StatusCode::FORBIDDEN, PERMISSION_NOT_DELEGABLE));
+        }
+    }
+    Ok(())
 }
 
 /// `POST /api/users/`
@@ -405,6 +494,7 @@ pub async fn create(State(state): State<AppState>, req: Request) -> Response {
                 None => String::new(),
             };
             let mut tx = state.db().begin().await?;
+            check_delegation(&mut tx, &me, None, input.groups.as_deref(), input.user_permissions.as_deref()).await?;
             let username = input.username.clone().unwrap_or_default();
             let date_joined: sea_query::SimpleExpr = match input.date_joined {
                 Some(d) => Expr::val(d).into(),
@@ -439,7 +529,7 @@ pub async fn create(State(state): State<AppState>, req: Request) -> Response {
                 .map_err(crate::db::qerr)?
                 .returning(Query::returning().column(a("id")))
                 .build_sqlx(PostgresQueryBuilder);
-            let row = sqlx::query_with(&sql, values)
+            let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| if crate::db::is_unique_violation(&e) { server_error("IntegrityError: username") } else { e.into() })?;
@@ -471,19 +561,15 @@ async fn update_impl(state: AppState, raw_id: String, req: Request, partial: boo
         return Err(django_text(StatusCode::FORBIDDEN, "Superusers can only be modified by other superusers"));
     }
     let data = r.data().await?;
-    if !me.is_superuser {
-        if let Some(b) = requested_bool(&data, "is_superuser")
-            && b != target.is_superuser
-        {
-            return Err(django_text(StatusCode::FORBIDDEN, "Superuser status can only be changed by a superuser"));
-        }
-        if let Some(b) = requested_bool(&data, "is_staff")
-            && b != target.is_staff
-        {
-            return Err(django_text(StatusCode::FORBIDDEN, "Staff status can only be changed by a superuser"));
-        }
+    let (want_superuser, want_staff) = (requested_bool(&data, "is_superuser"), requested_bool(&data, "is_staff"));
+    if let Some(text) = update_guard(me.is_superuser, target.is_superuser, target.is_staff, want_superuser, want_staff) {
+        return Err(django_text(StatusCode::FORBIDDEN, text));
     }
     let input = validate_user(&state, &data, partial, Some(id), &user_attrs(&target)).await?;
+    // PR-057: a device token cannot set the password of its own account (see `profile`).
+    if id == me.id && input.password.as_deref().is_some_and(has_real_password) {
+        crate::profile::deny_device_credentials(&auth)?;
+    }
     let mut q = Query::update();
     q.table(a("auth_user")).and_where(Expr::col(a("id")).eq(id));
     let mut any = false;
@@ -501,6 +587,8 @@ async fn update_impl(state: AppState, raw_id: String, req: Request, partial: boo
             }
         };
     }
+    // PR-365: remembered for the withdrawal of the replaced address inside the transaction below.
+    let new_email = input.email.clone();
     set!("username", input.username);
     set!("email", input.email);
     set!("first_name", input.first_name);
@@ -510,9 +598,29 @@ async fn update_impl(state: AppState, raw_id: String, req: Request, partial: boo
     set!("is_active", input.is_active);
     set!("is_superuser", input.is_superuser);
     let mut tx = db.begin().await?;
+    // Group membership, flags and direct permissions change under the user row lock, so rights checks
+    // that lock this row (pl-api-v2 folders `fresh_caller`) see the change or finish before it.
+    // PR-059: the superuser boundary is decided on the row state read under this lock. A role change
+    // that committed between the check above and the lock is seen here; one that comes later waits
+    // for this transaction. The early check stays for upstream's order of errors.
+    let Some(locked) = lock_user_row(&mut tx, id).await? else {
+        return Err(ApiError::not_found_model("User").into());
+    };
+    // The flags that will be written also count, not only the raw request values: a form-encoded
+    // PUT without `is_staff`/`is_superuser` validates to `false` (DRF `BooleanField` for HTML
+    // input), which the "not provided" of the raw value would let through (Lean finding B1).
+    let (want_superuser, want_staff) = effective_flags((want_superuser, want_staff), (input.is_superuser, input.is_staff));
+    if let Some(text) = update_guard(me.is_superuser, locked.is_superuser, locked.is_staff, want_superuser, want_staff) {
+        return Err(django_text(StatusCode::FORBIDDEN, text));
+    }
+    check_delegation(&mut tx, &me, Some(id), input.groups.as_deref(), input.user_permissions.as_deref()).await?;
+    if let Some(email) = new_email.as_deref() {
+        // PR-365: the address being replaced or cleared no longer belongs to the account.
+        crate::db::withdraw_replaced_email_tx(&mut tx, id, email).await?;
+    }
     if any {
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, values)
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values)
             .execute(&mut *tx)
             .await
             .map_err(|e| if crate::db::is_unique_violation(&e) { server_error("IntegrityError: username") } else { e.into() })?;
@@ -523,13 +631,13 @@ async fn update_impl(state: AppState, raw_id: String, req: Request, partial: boo
     if let Some(p) = input.user_permissions {
         set_m2m(&mut tx, "auth_user_user_permissions", "user_id", id, "permission_id", &p).await?;
     }
-    tx.commit().await?;
     if password_changed {
-        // PaperRust: revoke the user's device tokens (`prt_…`); DRF token stays as upstream
-        // (security review 2026-11-19 F13). After the commit: if the table is missing, no
-        // running transaction is aborted.
-        pl_authz::device::revoke_all_for_user(db, id).await?;
+        // PaperRust: revoke the user's device tokens (`prt_…`) in the same transaction as the
+        // password UPDATE; DRF token stays as upstream (security review 2026-11-19 F13). A missing
+        // table is handled in a savepoint, so it does not abort this transaction.
+        pl_authz::device::revoke_all_for_user_tx(&mut tx, id).await?;
     }
+    tx.commit().await?;
     let body = users_repr(db, state.tz(), &[id]).await?.pop().ok_or_else(|| server_error("user vanished"))?;
     Ok(Drf::ok(body).into_response())
 }
@@ -650,9 +758,27 @@ pub async fn destroy(State(state): State<AppState>, Path(id): Path<String>, req:
             return Err(django_text(StatusCode::FORBIDDEN, "Superusers can only be deleted by other superusers"));
         }
         let mut tx = db.begin().await?;
+        // Group membership, flags and direct permissions change under the user row lock, so rights checks
+        // that lock this row (pl-api-v2 folders `fresh_caller`) see the change or finish before it.
+        // PR-059: decide the superuser boundary on the row state read under the lock.
+        let Some(locked) = lock_user_row(&mut tx, id).await? else {
+            return Err(ApiError::not_found_model("User").into());
+        };
+        if !me.is_superuser && locked.is_superuser {
+            return Err(django_text(StatusCode::FORBIDDEN, "Superusers can only be deleted by other superusers"));
+        }
+        // PR-372: who takes over the objects the deleted account owns. The deleting account; if an
+        // account deletes itself, the active superuser with the lowest id. Never "nobody": an
+        // ownerless object is visible to every account with the model permission. The heir's row is
+        // locked against concurrent deletion until commit.
+        let heir: Option<i64> = sqlx::query_scalar(HEIR_SQL).bind(id).bind(me.id).fetch_optional(&mut *tx).await?;
+        let Some(heir) = heir else {
+            return Err(django_text(StatusCode::BAD_REQUEST, NO_HEIR));
+        };
         let names: Vec<String> = USER_CASCADE
             .iter()
             .chain(USER_SET_NULL)
+            .chain(USER_PERSONAL_DATA)
             .map(|(t, _)| (*t).to_string())
             .chain(["account_emailconfirmation".to_string(), "socialaccount_socialtoken".to_string()])
             .collect();
@@ -686,8 +812,28 @@ pub async fn destroy(State(state): State<AppState>, Path(id): Path<String>, req:
                 .from_table(a(table))
                 .and_where(Expr::col(a(col)).eq(uid))
                 .build_sqlx(PostgresQueryBuilder);
-            sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+            sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
         }
+        // PR-380: personal PaperRust data of the account (no FK, so nothing else removes it).
+        for (table, col) in USER_PERSONAL_DATA {
+            if !has(table) {
+                continue;
+            }
+            let (sql, values) = Query::delete()
+                .from_table(a(table))
+                .and_where(Expr::col(a(col)).eq(uid))
+                .build_sqlx(PostgresQueryBuilder);
+            sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
+        }
+        // PR-372: hand owned objects over to the heir; object grants (guardian) stay as they are.
+        let heir_id = i32::try_from(heir).map_err(|_| server_error("user id out of range"))?;
+        for (table, unique_name) in USER_OWNED_HANDOVER {
+            if !has(table) {
+                continue;
+            }
+            sqlx::query(sqlx::AssertSqlSafe(&*handover_sql(table, *unique_name))).bind(heir_id).bind(uid).execute(&mut *tx).await?;
+        }
+        // What is left (non-ownership relations, name clashes with the heir) is cleared as upstream.
         for (table, col) in USER_SET_NULL {
             if !has(table) {
                 continue;
@@ -697,13 +843,13 @@ pub async fn destroy(State(state): State<AppState>, Path(id): Path<String>, req:
                 .value(a(col), Option::<i32>::None)
                 .and_where(Expr::col(a(col)).eq(uid))
                 .build_sqlx(PostgresQueryBuilder);
-            sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+            sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
         }
         let (sql, values) = Query::delete()
             .from_table(a("auth_user"))
             .and_where(Expr::col(a("id")).eq(uid))
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
 
         // post_delete → cleanup_user_deletion(User)
         let rows = sqlx::query("SELECT id::int8 AS id, settings FROM documents_uisettings ORDER BY id").fetch_all(&mut *tx).await?;
@@ -730,6 +876,74 @@ pub async fn destroy(State(state): State<AppState>, Path(id): Path<String>, req:
     }
     .await)
 }
+
+/// Flags of the user row as read under the row lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LockedUser {
+    is_superuser: bool,
+    is_staff: bool,
+}
+
+/// Statement of [`lock_user_row`]: locks the row and returns the flags the guards decide on.
+const LOCK_USER_SQL: &str = "SELECT is_superuser, is_staff FROM auth_user WHERE id = $1::int8 FOR UPDATE";
+
+/// Row lock taken by every writer of this user's rights (see pl-api-v2 folders `fresh_caller`).
+/// Returns the role flags of the locked row (PR-059: guards must decide on these, not on a read
+/// from before the lock); `None` = the user was deleted meanwhile.
+async fn lock_user_row(tx: &mut sqlx::PgConnection, id: i64) -> Result<Option<LockedUser>, sqlx::Error> {
+    let row: Option<(bool, bool)> = sqlx::query_as(LOCK_USER_SQL).bind(id).fetch_optional(&mut *tx).await?;
+    Ok(row.map(|(is_superuser, is_staff)| LockedUser { is_superuser, is_staff }))
+}
+
+/// `ModelWithOwner` tables whose rows are handed over when their owner is deleted (PR-372), as
+/// `(table, unique_name_per_owner)`. `true`: the model has `UniqueConstraint(name, owner)`; a row
+/// whose name the new owner already uses is not handed over (it keeps upstream's `SET_NULL`).
+/// Not listed (stay `SET_NULL` only): `auditlog_logentry.actor`, `documents_note.user`,
+/// `documents_workflowaction.assign_owner` – these are no access-relevant ownership.
+pub const USER_OWNED_HANDOVER: &[(&str, bool)] = &[
+    ("documents_document", false),
+    ("documents_correspondent", true),
+    ("documents_documenttype", true),
+    ("documents_storagepath", true),
+    ("documents_tag", true),
+    ("documents_savedview", false),
+    ("documents_sharelink", false),
+    ("documents_sharelinkbundle", false),
+    ("documents_paperlesstask", false),
+    ("paperless_mail_mailaccount", false),
+    ("paperless_mail_mailrule", true),
+    ("paperless_mail_processedmail", false),
+];
+
+/// Statement that hands the rows of `table` owned by `$2` over to `$1` (see [`USER_OWNED_HANDOVER`]).
+fn handover_sql(table: &str, unique_name_per_owner: bool) -> String {
+    let mut sql = format!("UPDATE {table} x SET owner_id = $1 WHERE x.owner_id = $2");
+    if unique_name_per_owner {
+        sql.push_str(&format!(" AND NOT EXISTS (SELECT 1 FROM {table} o WHERE o.owner_id = $1 AND o.name = x.name)"));
+    }
+    sql
+}
+
+/// Personal PaperRust data without a foreign key to `auth_user` (PR-380), as `(table, column)`:
+/// deleted together with the account, so nothing private stays behind and a later account that
+/// gets the same numeric id can never see it. `paperrust_ask_message` goes with its conversation
+/// (`ON DELETE CASCADE`). Rows with `user_id IS NULL` (instance defaults) are not touched.
+/// Retention rule: personal data of a deleted account is deleted, not kept.
+pub const USER_PERSONAL_DATA: &[(&str, &str)] = &[
+    ("paperrust_ask_conversation", "user_id"),
+    ("paperrust_timeline_state", "user_id"),
+    ("paperrust_life_area", "user_id"),
+    ("paperrust_doc_date", "created_by"),
+];
+
+/// The account that takes over the owned objects of deleted user `$1` when `$2` deletes it: `$2`
+/// itself, or for a self-deletion the active superuser with the lowest id. Locks that row.
+const HEIR_SQL: &str = "SELECT id::int8 FROM auth_user \
+     WHERE id <> $1::int8 AND (id = $2::int8 OR ($1::int8 = $2::int8 AND is_superuser AND is_active)) \
+     ORDER BY id LIMIT 1 FOR KEY SHARE";
+
+/// Text of the 400 when an account that deletes itself cannot hand its objects over.
+pub const NO_HEIR: &str = "This account cannot be deleted: there is no other active superuser to take over the objects it owns";
 
 #[cfg(test)]
 mod tests {
@@ -765,6 +979,79 @@ mod tests {
         assert_eq!(requested_bool(&d, "is_superuser"), Some(true));
         assert_eq!(requested_bool(&d, "is_staff"), None);
         assert_eq!(requested_bool(&d, "missing"), None);
+    }
+
+    /// PR-059: the guard used on the locked row rejects a non-superuser as soon as the target is
+    /// (or has meanwhile become) a superuser, and the lock statement reads the flags it decides on.
+    #[test]
+    fn superuser_guard_on_locked_state() {
+        // target promoted between the first check and the lock
+        assert_eq!(update_guard(false, true, true, None, None), Some("Superusers can only be modified by other superusers"));
+        // flags changed concurrently: an unchanged-looking request is now a change
+        assert_eq!(update_guard(false, false, true, None, Some(false)), Some("Staff status can only be changed by a superuser"));
+        assert_eq!(update_guard(false, false, false, Some(true), None), Some("Superuser status can only be changed by a superuser"));
+        assert_eq!(update_guard(false, false, false, Some(false), Some(false)), None);
+        assert_eq!(update_guard(true, true, true, Some(false), Some(false)), None, "superusers may do all of it");
+        assert!(LOCK_USER_SQL.contains("is_superuser") && LOCK_USER_SQL.ends_with("FOR UPDATE"));
+    }
+
+    /// Lean finding B1: a form-encoded PUT that leaves out `is_staff` validates the flag to
+    /// `false`. The guard on the locked row must see that value, so a non-superuser cannot take
+    /// the staff flag away from another account by omitting the field.
+    #[test]
+    fn omitted_form_flag_cannot_remove_staff() {
+        let form = Data::Form(vec![("username".into(), "bob".into())]);
+        let requested = (requested_bool(&form, "is_superuser"), requested_bool(&form, "is_staff"));
+        assert_eq!(requested, (None, None), "the raw request does not mention the flags");
+        // what `validate_user` produces for a non-partial form request
+        let field = |name: &str| match get_value(&form, name, FieldOpts { bool_field: true, ..Default::default() }) {
+            FieldInput::Value(v) => drf_bool(&v),
+            FieldInput::Missing => None,
+        };
+        let validated = (field("is_superuser"), field("is_staff"));
+        assert_eq!(validated, (Some(false), Some(false)));
+        let (want_superuser, want_staff) = effective_flags(requested, validated);
+        // target is staff: the write would clear the flag -> 403
+        assert_eq!(update_guard(false, false, true, want_superuser, want_staff), Some("Staff status can only be changed by a superuser"));
+        // target is not staff: nothing changes -> allowed as before
+        assert_eq!(update_guard(false, false, false, want_superuser, want_staff), None);
+        // PATCH (partial) writes nothing for an omitted flag
+        assert_eq!(get_value(&form, "is_staff", FieldOpts { partial: true, bool_field: true, ..Default::default() }), FieldInput::Missing);
+        // an explicit valid value wins over the validated one (they are the same value anyway)
+        assert_eq!(effective_flags((Some(true), None), (Some(true), Some(false))), (Some(true), Some(false)));
+    }
+
+    /// PR-369: a non-superuser can add only groups they are a member of; existing ones may stay.
+    #[test]
+    fn group_delegation_boundary() {
+        assert!(groups_delegable(&[1, 2], &[], &[2, 1]));
+        assert!(!groups_delegable(&[1, 2], &[], &[2, 3]), "group 3 is foreign");
+        assert!(groups_delegable(&[1], &[3], &[3, 1]), "the account already has group 3");
+        assert!(groups_delegable(&[], &[3, 4], &[4]), "removing is free");
+        assert!(!groups_delegable(&[], &[], &[9]));
+    }
+
+    /// PR-372: ownership is handed over, never dropped, where the model allows it; name clashes
+    /// with the heir stay out of the hand-over. Every hand-over table is also in the SET_NULL list
+    /// (rest handling), and the heir is never the deleted account.
+    #[test]
+    fn owned_objects_are_handed_over() {
+        assert_eq!(handover_sql("documents_document", false), "UPDATE documents_document x SET owner_id = $1 WHERE x.owner_id = $2");
+        let tag = handover_sql("documents_tag", true);
+        assert!(tag.ends_with("AND NOT EXISTS (SELECT 1 FROM documents_tag o WHERE o.owner_id = $1 AND o.name = x.name)"), "{tag}");
+        for (t, _) in USER_OWNED_HANDOVER {
+            assert!(USER_SET_NULL.iter().any(|(s, c)| s == t && *c == "owner_id"), "{t}");
+        }
+        assert!(USER_OWNED_HANDOVER.iter().any(|(t, _)| *t == "documents_document"));
+        assert!(HEIR_SQL.contains("id <> $1::int8") && HEIR_SQL.contains("FOR KEY SHARE"));
+    }
+
+    /// PR-380: the personal PaperRust tables are part of the account deletion.
+    #[test]
+    fn personal_data_is_deleted_with_the_account() {
+        for t in ["paperrust_ask_conversation", "paperrust_timeline_state", "paperrust_life_area", "paperrust_doc_date"] {
+            assert!(USER_PERSONAL_DATA.iter().any(|(n, _)| *n == t), "{t}");
+        }
     }
 
     #[test]

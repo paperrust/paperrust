@@ -109,6 +109,16 @@ fn is_pdf(p: &Page) -> bool {
     p.data.starts_with(b"%PDF")
 }
 
+/// Physical pages in one `NextDocument` answer (PR-340): a device may deliver a whole multi-page
+/// PDF in one answer; an image is one page. An unreadable PDF counts as one page here – building
+/// the PDF fails on it later ([`write_pdf`]).
+pub fn physical_pages(p: &Page) -> usize {
+    if !is_pdf(p) {
+        return 1;
+    }
+    pl_pdfops::pdf::load_bytes(&p.data, "scan", None).map(|d| d.get_pages().len()).unwrap_or(1).max(1)
+}
+
 /// Pages (in scan order) → PDF file `dst`. Returns the page count.
 pub fn write_pdf(pages: &[Page], dpi: u32, dst: &Path) -> Result<usize, ScanError> {
     if pages.is_empty() {
@@ -219,6 +229,11 @@ mod tests {
         ];
         let dst = t.path().join("all.pdf");
         assert_eq!(write_pdf(&pages, 100, &dst).unwrap(), 3);
+        // PR-340: a multi-page PDF in one answer counts with all its pages
+        let bundle = Page { content_type: "application/pdf".into(), data: std::fs::read(&dst).unwrap() };
+        assert_eq!(physical_pages(&bundle), 3);
+        assert_eq!(pages.iter().map(physical_pages).collect::<Vec<_>>(), [1, 1, 1]);
+        assert_eq!(physical_pages(&Page { content_type: "application/pdf".into(), data: b"%PDF-broken".to_vec() }), 1);
         assert!(write_pdf(&[Page { content_type: "x/y".into(), data: b"garbage".to_vec() }], 100, &dst).is_err());
         assert!(write_pdf(&[], 100, &dst).is_err());
     }

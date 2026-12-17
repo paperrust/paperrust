@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "apps/desktop"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.3"
@@ -59,7 +60,7 @@ tower-http = { version = "0.6", features = ["trace", "fs"] }
 hyper = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "json", "uuid", "macros"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "json", "uuid", "macros"] }
 sea-query = { version = "0.32", features = ["with-chrono", "with-json", "with-uuid", "backend-postgres", "backend-sqlite"] }
 sea-query-binder = { version = "0.7", features = ["sqlx-postgres", "with-chrono", "with-json", "with-uuid"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -86,7 +87,7 @@ url = "2"
 
 # Aus den Crate-Berichten uebernommen (Versionen wie bisher in den Crates fest gepinnt).
 # =0.26.2: dieselbe Version, die tantivy-py 0.26.2 (upstream uv.lock) einbettet.
-tantivy = "=0.26.2"
+tantivy = "=0.27.0"
 minijinja = { version = "=2.19.0", default-features = false, features = ["builtins", "macros", "multi_template", "adjacent_loop_items", "std_collections", "serde", "loop_controls", "fuel", "preserve_order", "json", "urlencode", "unstable_machinery"] }
 fancy-regex = "=0.14.0"
 unicode-normalization = "=0.1.26"
@@ -113,7 +114,7 @@ tiff = "=0.11.3"
 rust-stemmers = "=1.2.0"
 # pl-pdfops: zxing-cpp-Ersatz (ohne Funktion `image`, die pinnt image =0.25.8) und Text-Vorschau
 rxing = { version = "=0.9.3", default-features = false, features = ["full_barcode_format_support", "multi_barcode_readers", "decoders", "encoding_rs"] }
-ab_glyph = "=0.2.32"
+ab_glyph = "=0.2.33"
 # pl-cli: Passphrase-Verschluesselung des Exports (wie upstream cryptography AES)
 aes = "=0.9.4"
 # pl-server: optionaler Allokator (Feature `mimalloc`, O1-Messung)
@@ -137,9 +138,31 @@ wordcraft-docbin = { git = "https://github.com/storytold/wordcraft", rev = "a4b8
 wordcraft-formats = { git = "https://github.com/storytold/wordcraft", rev = "a4b898f820eb28626865292fd037a155e4a07aef" }
 wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "a4b898f820eb28626865292fd037a155e4a07aef" }
 craft-heif = { git = "https://github.com/storytold/craft-libs", rev = "6e03f65bf45181db77ba6229716e6624db9eb25b" }
+# PP-OCR engine (docs/OCR-NEXT.md): ONNX Runtime loaded at run time (no build-time download, no
+# linking); the rc is pinned exactly because its API still changes between release candidates.
+pl-ppocr = { path = "crates/pl-ppocr", default-features = false }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"] }
+# Declared locally in single crates so far (audit PR-174); same requirements as there, so the lock
+# file does not change. The crates switch to `<dep>.workspace = true`.
+# pl-ai: tokenizer and vector index (SQLite + sqlite-vec, built statically)
+tiktoken-rs = "=0.12.1"
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+sqlite-vec = "=0.1.9"
+# pl-guard (Content-MD5 for S3 Object Lock), pl-dbmigrate (legacy MD5 data)
+md-5 = "=0.10.6"
+# pl-guard: backup encryption
+age = { version = "=0.13.0", default-features = false, features = ["legacy"] } # legacy = x25519 backups (age 0.13 moved it there)
+# pl-settings: secrets (XChaCha20-Poly1305, HKDF-SHA256), snapshot per process
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+hkdf = "0.12.4"
+arc-swap = "1.9.4"
+# pl-sync-client: own ServerCertVerifier (same rustls as reqwest/tokio-rustls), password wiping
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+zeroize = "1"
 # nur dev-dependencies
 tempfile = "=3.27.0"
 tokio-tungstenite = "0.29.0"
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "pem"] }
 
 [profile.dev]
 # Keep debug builds small: 12 agents share one target dir on a 15 GB laptop.
@@ -182,6 +205,8 @@ panic = "unwind"
 # pl-pdftools (PdfCraft, MIT OR Apache-2.0): PdfCraft braucht seine gepatchten hayro-Kopien
 # (vendor/ im selben Repository, dieselbe Revision). Betrifft nur hayro-*, das sonst niemand nutzt.
 [patch.crates-io]
+# sea-query-binder 0.7 on sqlx 0.9 (vendor/sea-query-binder/Cargo.toml says why; RUSTSEC-2026-0459)
+sea-query-binder = { path = "vendor/sea-query-binder" }
 hayro-jbig2 = { git = "https://github.com/storytold/pdfcraft", rev = "0f22627bff6cde9930817e891290f653d882bbda" }
 hayro-syntax = { git = "https://github.com/storytold/pdfcraft", rev = "0f22627bff6cde9930817e891290f653d882bbda" }
 # WordCraft (pl-pdftools, Funktion `office`): craft-pdf braucht die krilla-Fassung aus craft-libs

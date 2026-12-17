@@ -35,6 +35,12 @@ const REVIEWED: &[&str] = &[
     "INSERT INTO paperrust_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING",
     "SELECT COALESCE((SELECT verified FROM account_emailaddress WHERE user_id = $1 AND email = $2 LIMIT 1), false)",
     "SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE id <> $1 AND verified AND email = $2)",
+    // pl-accounts case-insensitive e-mail lookups (2026-11-29, audit PR-375): i64 + text at every place
+    "SELECT COALESCE((SELECT verified FROM account_emailaddress WHERE user_id = $1 AND lower(email) = $2 ORDER BY verified DESC LIMIT 1), false)",
+    "SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE id <> $1 AND verified AND lower(email) = lower($2))",
+    "SELECT id::int8, email FROM auth_user WHERE lower(email) = $1",
+    // pl-cli export/import table probe (2026-11-29): table name as &str at both places
+    "SELECT to_regclass('public.' || quote_ident($1)) IS NOT NULL",
     "SELECT EXISTS(SELECT 1 FROM account_emailaddress WHERE user_id = $1 AND \"primary\")",
     "SELECT count(*) FROM auth_user WHERE UPPER(username::text) = UPPER($1)",
     "SELECT email FROM account_emailaddress WHERE user_id = $1",
@@ -50,6 +56,23 @@ const REVIEWED: &[&str] = &[
     "SELECT id::int8, email FROM auth_user WHERE email = $1",
     "SELECT owner_id FROM documents_document WHERE id = $1",
     "SELECT paperrust_sync_ensure($1, $2::int8[])",
+    // Audit follow-up round (2026-11-29), duplicates introduced by other crates, bind types checked
+    // at every place: i32 document id (pl-indexer, pl-timeline)
+    "SELECT COALESCE(d.root_document_id, d.id) FROM documents_document d WHERE d.id = $1",
+    // i32 workflow id (pl-automation, pl-server)
+    "SELECT enabled FROM documents_workflow WHERE id = $1",
+    // Vec<i32> (pl-ai, pl-documents-write)
+    "SELECT id FROM documents_document WHERE id = ANY($1) AND deleted_at IS NULL",
+    // kind code + &[i64] (pl-store, twice)
+    "SELECT local_id::int8, uuid, rev FROM paperrust_sync_object WHERE kind = $1 AND local_id = ANY($2::int8[])",
+    // (i32 class, i32 key) at pl-ai vision and both pl-timeline places
+    "SELECT pg_advisory_xact_lock($1, $2)",
+    // i64 bundle id (pl-fields-views tests, twice)
+    "SELECT status FROM documents_sharelinkbundle WHERE id = $1::int8",
+    // i64 rev + text[] keys (pl-settings, twice)
+    "UPDATE paperrust_setting SET rev = $1 WHERE key = ANY($2)",
+    // pl-consumer::db and pl-store::legacy (2026-11-27): text key (&str / String)
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
     "SELECT pg_notify($1, $2)",
     "SELECT saved_view_id::int8 AS sv, rule_type::int8 AS rule_type, value FROM documents_savedviewfilterrule WHERE saved_view_id = ANY($1::int8[]) ORDER BY id",
     "SELECT session_data FROM django_session WHERE session_key = $1 AND expire_date > now()",
@@ -62,6 +85,8 @@ const REVIEWED: &[&str] = &[
     "UPDATE documents_document SET filename = $2, archive_filename = $3, modified = $4 WHERE id = $1",
     "UPDATE documents_document SET modified = $2 WHERE id = $1 AND deleted_at IS NULL",
     "UPDATE documents_document SET modified = $2, filename = CASE WHEN $3 THEN $4 ELSE filename END, archive_filename = CASE WHEN $5 THEN $6 ELSE archive_filename END WHERE id = $1 AND deleted_at IS NULL",
+    // pl-ai::server::vision and pl-consumer::system_note (2026-11-27): text, i32
+    "UPDATE documents_note SET note = $1 WHERE id = $2",
     "UPDATE documents_sharelinkbundle SET status = 'pending', last_error = NULL, size_bytes = NULL, built_at = NULL, file_path = '' WHERE id = $1::int8",
     "UPDATE mfa_authenticator SET data = $1 WHERE id = $2",
     "{RANGE_SELECT} WHERE p.id = $1",

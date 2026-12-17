@@ -403,7 +403,7 @@ async fn name_taken(db: &mut PgConnection, name: &str, instance: Option<i64>) ->
         q.and_where(Expr::col(Alias::new("id")).ne(id));
     }
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    Ok(sqlx::query_with(&sql, values).fetch_optional(&mut *db).await?.is_some())
+    Ok(sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *db).await?.is_some())
 }
 
 /// Is there a child row of the workflow with `type = ty` (or `!= ty`)?
@@ -429,7 +429,7 @@ async fn child_type_exists(
         .and_where(cond)
         .limit(1)
         .build_sqlx(PostgresQueryBuilder);
-    Ok(sqlx::query_with(&sql, values).fetch_optional(&mut *db).await?.is_some())
+    Ok(sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *db).await?.is_some())
 }
 
 async fn workflow_validate(db: &mut PgConnection, input: &WorkflowInput, instance: Option<i64>) -> Result<(), VErr> {

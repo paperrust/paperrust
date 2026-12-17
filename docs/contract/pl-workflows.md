@@ -222,6 +222,10 @@ Fehlen `actions`/`triggers` im Input (PATCH), werden die gespeicherten des Workf
 
 ## Schreiben (Nebenwirkungen)
 
+Die Stichpunkte beschreiben upstream. Wo PaperRust seit 2026-11-29 bewusst anders arbeitet (ids fremder
+Zeilen, Transaktion, gezieltes Aufräumen, `id` bei PUT, Geheimnisse), steht es unter „Known differences“
+15–18.
+
 ### `/api/workflow_triggers/`, `/api/workflow_actions/` (ModelSerializer.create/update)
 - create: INSERT mit den validierten Spalten (inkl. explizitem `id`, falls angegeben – bestehende
   id → IntegrityError → 500), Defaults der Modelle für fehlende Spalten; danach m2m `.set()`.
@@ -381,11 +385,12 @@ Nach dem Commit wird **eine** Aufgabe eingereiht:
    (Meldungen 1:1 übernommen, alle Statements inkl. `extends`/`include`/`import`/`from`/`macro`/`call`/
    `filter`/`with`/`autoescape`/`raw`/`break`/`continue`). Nicht portiert: Zeilen-Statements/-Kommentare
    (in paperless aus) und die Konstantenfaltung (siehe 7).
-4. `filter_custom_field_query`: relative Datumsausdrücke (`dateparser`, z. B. "in 30 days") werden
-   nur für einfache englische Formen erkannt (`today`, `yesterday`, `tomorrow`, `now`,
-   `N <unit>(s) ago`, `in N <unit>(s)`); andere Ausdrücke, die dateparser akzeptieren würde, lehnt
-   Rust mit `Expected a date or a relative date such as "today" or "in 30 days".` ab.
-   CORE-REQUEST: gemeinsamer Validator in `pl-docfilter`.
+4. `filter_custom_field_query`: relative Datumsausdrücke (`dateparser`, z. B. "in 30 days", "vor 2 Tagen")
+   prüft seit 2026-11-29 (PR-180) derselbe Parser wie die Ausführung
+   (`pl_docfilter::dates::parse_relative_date`, gleiche Einstellung `PAPERLESS_DATE_PARSER_LANGUAGES`):
+   Editor und Lauf entscheiden gleich. Es bleibt die Grenze von pl-docfilter (nur die Sprachen aus
+   `relative_dp_data.rs`, nicht alle ~200 dateparser-Sprachen). Die übrige Prüfung der Abfrage
+   (Operatoren, Feldtypen) ist weiter der lokale Port `cfquery.rs`.
 5. Nur JSON-Bodies (DRF akzeptiert auch Form/Multipart). Ungültiges JSON → Meldung von pl-core
    statt Python-`json`-Meldung.
 6. JSON-Ganzzahlen außerhalb i64/u64 (Python: beliebig groß) werden von serde_json als f64 gelesen.
@@ -418,12 +423,56 @@ Nach dem Commit wird **eine** Aufgabe eingereiht:
 - **W2-Schreiblauf 2026-11-08:** alle Schreib-Fälle (`cases.json` + `cases-w2.json` mit
   Komplett-Abzug aller `documents_workflow*`-Tabellen per SQL) identisch; offen nur Form-Bodies (415).
 
+### Abweichungen aus der Prüfung 2026-11-29 (PR-175 bis PR-179) – bewusst anders als upstream
+
+15. **Geheimnisse werden nie ausgegeben (PR-175).** `passwords` einer Aktion und die **Werte** von `headers`
+    eines Webhooks stehen in keiner Antwort mehr im Klartext (Liste, Detail, Antworten auf Schreiben, globale
+    Suche, `/rs/api/v2/automation`): jedes Passwort und jeder Header-Wert erscheint als `"**********"`
+    (`schema::SECRET_MASK`, gleiche feste Maske wie das Mailkonto-Passwort); Anzahl der Passwörter und die
+    Header-Namen bleiben sichtbar. Upstream gibt beides jedem mit `view_workflow` aus.
+    **Schreiben:** schickt ein Client die Maske zurück, bleibt der gespeicherte Wert (Passwörter: gleiche
+    Position, die Liste muss gleich lang bleiben; Header: gleicher Name). Neue Werte ersetzen gezielt. Lässt
+    sich eine Maske nicht zuordnen (neue Aktion, andere Listenlänge, umbenannter Header) → 400
+    `{"passwords": [...]}` bzw. `{"webhook": {"headers": [...]}}`. Die Zeichenkette `**********` selbst lässt
+    sich deshalb nicht als Passwort/Header-Wert speichern. Nicht maskiert: `url`, `params`, `body` des Webhooks
+    (Zugangsdaten gehören in `headers`).
+16. **Ids in verschachtelten Objekten gelten nur für eigene Zeilen (PR-176).** Beim **Anlegen** eines
+    Workflows werden alle mitgeschickten ids verworfen (Trigger, Aktionen, E-Mail, Webhook) → immer neue
+    Zeilen; upstream übernimmt Trigger- und E-Mail-/Webhook-ids und ändert damit Zeilen fremder Workflows
+    (nur mit `add_workflow`). Beim **Ändern** gilt eine Trigger-/Aktions-id nur, wenn die Zeile schon an
+    diesem Workflow hängt, eine E-Mail-/Webhook-id nur, wenn die Aktion schon auf diese Zeile zeigt; sonst
+    wird die id verworfen und eine neue Zeile angelegt (Kopie statt Übernahme). Eine id ohne Zeile legt keine
+    Zeile mit diesem Primärschlüssel mehr an.
+17. **Eine Transaktion je Schreibanfrage (PR-177)** für alle drei ViewSets (upstream: keine). Schlägt ein
+    Schritt fehl (z. B. die erneute Prüfung von `email`/`webhook`), bleibt nichts Halbes zurück. Alle
+    Schreiber nehmen eine Sperre (`write::lock_writes`, `pg_advisory_xact_lock`), auch pl-automation.
+    **Aufräumen nur noch gezielt:** nach `update` und `destroy` werden genau die Trigger/Aktionen gelöscht,
+    die diese Anfrage vom Workflow gelöst hat und die danach niemand mehr nutzt (samt deren E-Mail/Webhook);
+    eigenständig über `/api/workflow_triggers/` bzw. `/api/workflow_actions/` angelegte, noch nicht verknüpfte
+    Zeilen bleiben stehen (upstream löscht bei jedem Workflow-Update **alle** unverknüpften). Löschen eines
+    Workflows räumt seine nur von ihm genutzten Trigger/Aktionen sofort mit ab (upstream: erst beim nächsten
+    Update irgendeines Workflows). Löschen einer Aktion löscht ihr E-Mail-/Webhook-Objekt, wenn keine andere
+    Aktion es nutzt. `write::prune` (alles Unverknüpfte) gibt es weiter, wird aber von keiner Route aufgerufen.
+18. **`id` im Body von PUT (PR-178).** PUT auf `/api/workflow_triggers/{id}/` und `/api/workflow_actions/{id}/`
+    mit abweichender `id` im Body → 400 `ID in body does not match URL` (upstream prüft nur PATCH und
+    schreibt bei PUT in die Zeile, die der Body nennt, bzw. legt sie an). Ein Update schreibt immer in die
+    Zeile der URL und legt nie eine an.
+19. **Grenzen für `assign_title` (PR-179).** Höchstens 16 384 Bytes (`jinja::MAX_TEMPLATE_BYTES`), höchstens
+    60 gleichzeitig offene Verschachtelungen im Parser (`parser::MAX_NESTING`; eine Klammerebene kostet 4),
+    höchstens 12 ineinander geschachtelte Block-Tags (`MAX_BLOCK_NESTING`), Syntaxbaum höchstens 64 Ebenen
+    (`MAX_AST_DEPTH`, auch Ketten wie `a + a + …`, `a.b.c…`, `a|f|f…`). Darüber → 400
+    `{"assign_title": "Template is too long (at most 16384 bytes)."}` bzw.
+    `{"assign_title": "Template syntax error: template is nested too deeply"}`. Upstream: unbegrenzt, bei sehr
+    tiefer Verschachtelung `RecursionError` → 500.
+
 ## CORE-REQUEST
 
 1. **pl-docfilter**: gemeinsamer Validator für `custom_field_query`, z. B.
    `pub async fn validate_custom_field_query(conn: &mut PgConnection, prefix: &str, query: &str) -> Result<(), serde_json::Value /* DRF-Detail */>`,
    und Abhängigkeit pl-workflows → pl-docfilter erlauben (oder Validator nach pl-core). Bis dahin lokaler
-   Port `pl_workflows::cfquery` (darf von pl-docfilter übernommen werden).
+   Port `pl_workflows::cfquery` (darf von pl-docfilter übernommen werden). Stand 2026-11-29: die Abhängigkeit
+   besteht (PR-180), relative Datumsausdrücke nutzen bereits den Parser von pl-docfilter; offen bleibt der
+   gemeinsame Validator für die ganze Abfrage.
 2. **pl-core**: Request-Body wie DRF-Parser (`JSONParser`, `FormParser`, `MultiPartParser`) inkl.
    Python-`json`-Fehlermeldung. Bis dahin lokal `api::parse_body` (nur JSON, sonst 415).
 3. **pl-authz**: `models::WORKFLOW_TRIGGER` / `models::WORKFLOW_ACTION` (`documents.workflowtrigger`,

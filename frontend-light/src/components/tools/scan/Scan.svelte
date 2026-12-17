@@ -2,6 +2,7 @@
      Choose scanner, source/duplex/resolution/color, then progress and result. API: /api/x-scan/… (crates/pl-scan).
      The result goes into processing like an upload and belongs to the logged-in user. -->
 <script lang="ts">
+  import { withPrefix } from '../../../lib/script-prefix'
   import { onDestroy, onMount } from 'svelte'
   import { t } from '../../../lib/i18n'
   import { icon } from '../../common/bootstrap-icon/icon'
@@ -14,7 +15,7 @@
     type Capabilities, type ColorId, type ScanJob, type Scanner, type SourceId,
   } from './scan-api'
 
-  const DOCS = '/rs/docs/scanner.md'
+  const DOCS = withPrefix('/rs/docs/scanner.md')
 
   let scanners = $state<Scanner[]>([])
   let loading = $state(true)

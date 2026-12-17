@@ -24,8 +24,8 @@ async fn admin() -> PgPool {
 #[ignore = "needs the reference PostgreSQL on 127.0.0.1:54329"]
 async fn clears_only_expired_sessions_in_batches() {
     let a = admin().await;
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&a).await.expect("drop");
-    sqlx::query(&format!("CREATE DATABASE {DB} TEMPLATE template0")).execute(&a).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&a).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {DB} TEMPLATE template0"))).execute(&a).await.expect("create");
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
         .connect(&format!("postgres://paperless:paperless@127.0.0.1:54329/{DB}"))
@@ -67,5 +67,5 @@ async fn clears_only_expired_sessions_in_batches() {
     assert_eq!((r.deleted, r.batches), (0, 1));
 
     db.close().await;
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&a).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&a).await.expect("drop");
 }

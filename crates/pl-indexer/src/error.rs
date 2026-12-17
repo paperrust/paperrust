@@ -16,6 +16,17 @@ pub enum IndexerError {
     InvalidValue(String),
     #[error("index directory does not exist: {0}")]
     MissingIndexDir(String),
+    /// The lock file cannot be opened for lack of file permissions (PR-431): an access error of
+    /// the installation, not a writer holding the lock. Never transient.
+    #[error("search index lock file {path} is not accessible ({source}); check owner and permissions of the index directory")]
+    LockAccess { path: String, source: std::io::Error },
+    /// The reader could not be reloaded after an index commit (PR-232); the noted documents stay in
+    /// `paperrust_search_dirty`.
+    #[error("search reader reload failed: {0}")]
+    ReaderReload(String),
+    /// The index directory holds something that is not a search index (PR-448); nothing was changed.
+    #[error("{0} does not look like a search index directory; refusing to modify it")]
+    ForeignIndexDir(String),
 }
 
 pub type Result<T> = std::result::Result<T, IndexerError>;
@@ -53,6 +64,9 @@ mod tests {
         assert!(IndexerError::Tantivy(t).is_transient());
         assert!(!IndexerError::LockExhausted { attempts: 4, timeout_secs: 10.0 }.is_transient());
         assert!(!IndexerError::InvalidValue("x".into()).is_transient());
+        let denied = IndexerError::LockAccess { path: "x".into(), source: std::io::Error::from(std::io::ErrorKind::PermissionDenied) };
+        assert!(!denied.is_transient(), "missing permissions are not retried as a file hiccup");
+        assert!(!IndexerError::ReaderReload("x".into()).is_transient());
         assert!(!IndexerError::Tantivy(tantivy::TantivyError::SchemaError("x".into())).is_transient());
     }
 }

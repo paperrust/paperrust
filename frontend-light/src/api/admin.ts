@@ -1,5 +1,6 @@
 // v1 calls of the management/administration screens (saved views, email, users/groups, workflows,
 // tasks, logs, trash, configuration) – same paths, parameters and order as the Angular services.
+import { withPrefix } from '../lib/script-prefix'
 import { api } from './client'
 import { listParams } from './objects'
 import { ApiError, getCookie, type Paged } from './v1'
@@ -19,7 +20,7 @@ export const deleteOf = (endpoint: string, id: number) => api.request<void>('DEL
 /** Multipart form (file upload, e.g. ConfigService.uploadFile) with CSRF header like the v1 client */
 export async function uploadForm<T>(method: string, path: string, body: FormData): Promise<T> {
   const csrf = getCookie('csrftoken')
-  const res = await fetch(path, {
+  const res = await fetch(withPrefix(path), {
     method,
     headers: { Accept: 'application/json; version=10', ...(csrf ? { 'X-CSRFToken': csrf } : {}) },
     credentials: 'same-origin',

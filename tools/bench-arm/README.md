@@ -1,6 +1,6 @@
 # Benchmark paperless-ngx 3.4.2 gegen PaperRust (kleiner arm64-Rechner)
 
-Ergebnis vom 2026-11-18: `results/benchmark/2026-11-18-arm64/bericht.md` (Rohdaten daneben).
+Ergebnis vom 2026-11-18: siehe Benchmark-Bericht unter `results/benchmark/`.
 
 ## Aufstellungen
 
@@ -52,5 +52,13 @@ Hinweise:
 - Beide Systeme warten standardmäßig 5 s, bis eine Datei im Eingangsordner „ruhig“ ist
   (`CONSUMER_STABILITY_DELAY`). Diese 5 s stecken in jeder S7-Zeit „bis durchsuchbar“;
   `breakdown.py` weist die reine Verarbeitungszeit getrennt aus.
-- Das `docker/Dockerfile` im Stand c97f15c ließ sich nicht parsen; `build.sh` nutzte eine korrigierte
-  Kopie (im Repo inzwischen behoben).
+- `build.sh` baut mit dem versionierten `docker/Dockerfile` aus `~/prbench/src` (anderes Dockerfile nur
+  ausdrücklich über `PRBENCH_DOCKERFILE=<pfad>`). Die Messung vom November 2026 lief mit einer
+  korrigierten, nicht versionierten Kopie `docker/Dockerfile.prbench`, weil sich das `docker/Dockerfile`
+  im Stand c97f15c nicht parsen ließ (im Repo inzwischen behoben).
+- Sperre: `build.sh`, `run_all.sh` und ein direkt gestartetes `bench.py` schließen sich gegenseitig aus
+  (`flock` auf `~/jobs/paperrust_bench.lock.flock`); ein zweiter Start bricht sofort ab. Die sichtbare
+  Reservierung `~/jobs/paperrust_bench.lock` schreibt und löscht nur der Besitzer.
+- `run_all.sh` schreibt `run_all.done` nur, wenn jede Runde vollständig ist (Exit 0, Ergebnis mit
+  `conditions_end`, ohne `error`); sonst `run_all.failed` und Exit 1. Ein neuer Start wiederholt genau
+  die unvollständigen Runden.

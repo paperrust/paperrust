@@ -56,13 +56,13 @@ fn note_from_row(r: &sqlx::postgres::PgRow) -> Result<NoteRow, sqlx::Error> {
 
 pub async fn load_note(conn: &mut PgConnection, id: i64) -> Result<Option<NoteRow>, sqlx::Error> {
     let sql = format!("SELECT {NOTE_COLS} FROM documents_note WHERE id = $1");
-    let r = sqlx::query(&sql).bind(id as i32).fetch_optional(&mut *conn).await?;
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(id as i32).fetch_optional(&mut *conn).await?;
     r.as_ref().map(note_from_row).transpose()
 }
 
 async fn notes_where(conn: &mut PgConnection, where_: &str, doc_id: i64, tid: Option<Uuid>) -> Result<Vec<NoteRow>, sqlx::Error> {
     let sql = format!("SELECT {NOTE_COLS} FROM documents_note WHERE {where_} ORDER BY created, id");
-    let rows = sqlx::query(&sql).bind(doc_id as i32).bind(tid).fetch_all(&mut *conn).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc_id as i32).bind(tid).fetch_all(&mut *conn).await?;
     rows.iter().map(note_from_row).collect()
 }
 
@@ -114,7 +114,7 @@ async fn plain_soft(conn: &mut PgConnection, table: &str, doc_id: i64, tid: Uuid
     let sql = format!(
         "UPDATE {table} SET deleted_at = $2, restored_at = NULL, transaction_id = $3 WHERE document_id = $1 AND deleted_at IS NULL"
     );
-    sqlx::query(&sql).bind(doc_id as i32).bind(now_micros()).bind(tid).execute(&mut *conn).await?;
+    sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc_id as i32).bind(now_micros()).bind(tid).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -123,7 +123,7 @@ async fn plain_restore(conn: &mut PgConnection, table: &str, doc_id: i64, tid: O
         "UPDATE {table} SET deleted_at = NULL, restored_at = $2, transaction_id = NULL \
          WHERE document_id = $1 AND deleted_at IS NOT NULL AND transaction_id IS NOT DISTINCT FROM $3"
     );
-    sqlx::query(&sql).bind(doc_id as i32).bind(now_micros()).bind(tid).execute(&mut *conn).await?;
+    sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc_id as i32).bind(now_micros()).bind(tid).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -272,18 +272,97 @@ async fn restore_inner(
     Ok(())
 }
 
+/// Documents deleted for good by [`empty_trash_rows`] whose media files still exist.
+#[derive(Debug, Default)]
+pub struct Emptied {
+    /// The deleted rows (ascending id), as they were before the deletion.
+    pub docs: Vec<DocRow>,
+    /// The files are noted in `paperrust_file_cleanup` (same transaction as the deletion).
+    pub journaled: bool,
+}
+
+impl Emptied {
+    /// Remove the media files. Call ONLY after the deleting transaction has committed.
+    pub async fn remove_files(self, pool: &sqlx::PgPool, media: &MediaCfg) {
+        crate::file_cleanup::finish(pool, media, &self.docs, self.journaled).await;
+    }
+}
+
+/// PaperRust tables that hold data derived from a document without a foreign key to it
+/// (`crates/pl-timeline/migrations/0001_paperrust_design2.sql`): detected dates with the quoted
+/// phrase and the users' own reminders/notes, the detection state and the per-user timeline state
+/// (done/snoozed). They must not outlive the document (audit PR-381).
+const DOCUMENT_DERIVED_TABLES: &[&str] = &["paperrust_doc_date", "paperrust_doc_date_state", "paperrust_timeline_state"];
+
+/// Delete the rows of [`DOCUMENT_DERIVED_TABLES`] for `doc_ids` (tables that do not exist are
+/// skipped: the timeline migration is optional for this crate).
+async fn delete_derived_rows(conn: &mut PgConnection, doc_ids: &[i32]) -> Result<(), sqlx::Error> {
+    for t in DOCUMENT_DERIVED_TABLES {
+        let exists: bool =
+            sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL").bind(format!("public.{t}")).fetch_one(&mut *conn).await?;
+        if exists {
+            let sql = format!("DELETE FROM {t} WHERE document_id = ANY($1)");
+            sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(doc_ids).execute(&mut *conn).await?;
+        }
+    }
+    Ok(())
+}
+
 /// `empty_trash(doc_ids)`: hard deletion (collector) incl. cascade, clean up files,
 /// remove LogEntries of the deleted documents.
+///
+/// Runs the database part in its own transaction, commits, and only then removes the files
+/// (audit PR-216/PR-217; contract "Known differences"). `conn` must therefore NOT be inside a
+/// transaction of the caller – a caller with its own transaction uses [`empty_trash_rows`] and
+/// calls [`Emptied::remove_files`] after its commit.
 pub async fn empty_trash(conn: &mut PgConnection, ctx: &LogCtx, media: &MediaCfg, doc_ids: &[i64]) -> Result<(), ApiError> {
-    let ids32: Vec<i32> = doc_ids.iter().map(|i| *i as i32).collect();
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let emptied = empty_trash_rows(&mut tx, ctx, doc_ids).await?;
+    tx.commit().await?;
+    for d in emptied.docs.iter().rev() {
+        files::cleanup_document_deletion(media, d).await;
+    }
+    if emptied.journaled {
+        let ids: Vec<i32> = emptied.docs.iter().map(|d| d.id as i32).collect();
+        sqlx::query("DELETE FROM paperrust_file_cleanup WHERE document_id = ANY($1)").bind(&ids).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// Ids as the `integer` key column takes them. An id outside `integer` names no document and is
+/// dropped (verification/lean DocumentsWrite DW-1): the former wrapping cast turned e.g.
+/// `2^32 + 5` into `5`, so a task called with such an id deleted document 5 for good.
+fn ids_as_int4(ids: &[i64]) -> Vec<i32> {
+    ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect()
+}
+
+/// Documents of a list that are in the trash (`Document.deleted_objects.filter(id__in=…)`).
+const IN_TRASH_SQL: &str = "SELECT id FROM documents_document WHERE id = ANY($1) AND deleted_at IS NOT NULL ORDER BY id";
+
+/// Database part of [`empty_trash`], inside the caller's transaction: delete the rows (collector
+/// order), write the audit entries, drop derived PaperRust rows and note the media files for
+/// removal. No file is touched here; if the transaction rolls back, everything is as before and
+/// the documents can still be restored from the trash.
+///
+/// The selected rows are locked (`FOR UPDATE`) and checked again before anything is deleted, so
+/// a document restored between selection and deletion survives. Must run inside a transaction.
+pub async fn empty_trash_rows(conn: &mut PgConnection, ctx: &LogCtx, doc_ids: &[i64]) -> Result<Emptied, ApiError> {
+    let ids32 = ids_as_int4(doc_ids);
     // Document.deleted_objects.filter(id__in=doc_ids)
-    let selected: Vec<i32> =
-        sqlx::query_scalar("SELECT id FROM documents_document WHERE id = ANY($1) AND deleted_at IS NOT NULL ORDER BY id")
-            .bind(&ids32)
-            .fetch_all(&mut *conn)
-            .await?;
+    let candidates: Vec<i32> = sqlx::query_scalar(IN_TRASH_SQL).bind(&ids32).fetch_all(&mut *conn).await?;
+    if candidates.is_empty() {
+        return Ok(Emptied::default());
+    }
+    // Same race as audit PR-003 (pl-cli `document_trash`): the selection above holds no lock, a
+    // restore may commit right after it and the rows below would be deleted by id all the same.
+    // Lock the rows (id order, before any file work, like everywhere) and select again: what was
+    // restored meanwhile is no longer in the trash and stays; a restore that comes later waits for
+    // this transaction and then finds no row.
+    let cand64: Vec<i64> = candidates.iter().map(|i| i64::from(*i)).collect();
+    pl_consumer::medialock::lock_document_rows(conn, &cand64).await?;
+    let selected: Vec<i32> = sqlx::query_scalar(IN_TRASH_SQL).bind(&candidates).fetch_all(&mut *conn).await?;
     if selected.is_empty() {
-        return Ok(());
+        return Ok(Emptied::default());
     }
     // Cascade via root_document (all versions, also deleted), recursive
     let mut all: Vec<i32> = selected.clone();
@@ -294,6 +373,9 @@ pub async fn empty_trash(conn: &mut PgConnection, ctx: &LogCtx, media: &MediaCfg
             .fetch_all(&mut *conn)
             .await?;
         frontier = next.into_iter().filter(|i| !all.contains(i)).collect();
+        // versions are deleted with their root: lock them too (root first, then versions)
+        let versions: Vec<i64> = frontier.iter().map(|i| i64::from(*i)).collect();
+        pl_consumer::medialock::lock_document_rows(conn, &versions).await?;
         all.extend(frontier.iter().copied());
     }
     all.sort_unstable();
@@ -307,7 +389,7 @@ pub async fn empty_trash(conn: &mut PgConnection, ctx: &LogCtx, media: &MediaCfg
     // collect dependent rows (for the post_delete audit)
     let notes: Vec<NoteRow> = {
         let sql = format!("SELECT {NOTE_COLS} FROM documents_note WHERE document_id = ANY($1) ORDER BY id");
-        let rows = sqlx::query(&sql).bind(&all).fetch_all(&mut *conn).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(&all).fetch_all(&mut *conn).await?;
         rows.iter().map(note_from_row).collect::<Result<_, _>>()?
     };
     let mut cfis = Vec::new();
@@ -336,10 +418,12 @@ pub async fn empty_trash(conn: &mut PgConnection, ctx: &LogCtx, media: &MediaCfg
         ["documents_note", "documents_documentbarcode", "documents_sharelink", "documents_customfieldinstance", "documents_workflowrun"]
     {
         let sql = format!("DELETE FROM {t} WHERE document_id = ANY($1)");
-        sqlx::query(&sql).bind(&all).execute(&mut *conn).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(&all).execute(&mut *conn).await?;
     }
     sqlx::query("DELETE FROM documents_document_tags WHERE document_id = ANY($1)").bind(&all).execute(&mut *conn).await?;
     sqlx::query("DELETE FROM documents_sharelinkbundle_documents WHERE document_id = ANY($1)").bind(&all).execute(&mut *conn).await?;
+    // PaperRust (audit PR-381): detected dates incl. quoted text, own reminders, timeline state
+    delete_derived_rows(conn, &all).await?;
     // Versions before roots
     sqlx::query("DELETE FROM documents_document WHERE id = ANY($1) AND root_document_id IS NOT NULL")
         .bind(&all)
@@ -362,7 +446,7 @@ pub async fn empty_trash(conn: &mut PgConnection, ctx: &LogCtx, media: &MediaCfg
             let ch = auditlog::diff(Some(&auditlog::document_fields(d)), None, auditlog::DOCUMENT_REVERSE, None);
             auditlog::write_diff(conn, ctx, "document", d.id, r, auditlog::DELETE, ch).await?;
         }
-        files::cleanup_document_deletion(media, d).await;
+        // upstream removes the files here (`post_delete`); PaperRust after the commit (PR-216)
     }
     if ctx.enabled {
         // LogEntry.objects.filter(content_type=Document, object_id__in=deleted_document_ids).delete()
@@ -376,5 +460,42 @@ pub async fn empty_trash(conn: &mut PgConnection, ctx: &LogCtx, media: &MediaCfg
         .execute(&mut *conn)
         .await?;
     }
-    Ok(())
+    let docs: Vec<DocRow> = docs_rows.into_iter().map(|(d, _)| d).collect();
+    let journaled = crate::file_cleanup::journal(conn, &docs).await?;
+    Ok(Emptied { docs, journaled })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// verification/lean DocumentsWrite DW-1: an id outside `integer` is dropped, never wrapped
+    /// onto the id of another document.
+    #[test]
+    fn out_of_range_ids_never_alias_a_document() {
+        assert_eq!(ids_as_int4(&[5, (1_i64 << 32) + 5, -(1_i64 << 32) + 7, i64::from(i32::MAX), i64::MAX]), vec![5, i32::MAX]);
+        assert!(ids_as_int4(&[1_i64 << 32]).is_empty());
+        for id in ids_as_int4(&[1, 2, 3, (1_i64 << 33) + 4]) {
+            assert!([1, 2, 3].contains(&id));
+        }
+    }
+
+    /// Audit PR-381: the document-derived PaperRust tables cleaned on hard deletion are exactly
+    /// the `document_id` tables of the timeline migration (no foreign key there).
+    #[test]
+    fn derived_tables_match_timeline_migration() {
+        let sql = include_str!("../../pl-timeline/migrations/0001_paperrust_design2.sql");
+        let mut with_document_id: Vec<String> = Vec::new();
+        for block in sql.split("CREATE TABLE IF NOT EXISTS ").skip(1) {
+            let name = block.split_whitespace().next().unwrap_or_default().to_string();
+            let body = block.split(");").next().unwrap_or_default();
+            if body.lines().any(|l| l.split_whitespace().next() == Some("document_id")) {
+                with_document_id.push(name);
+            }
+        }
+        with_document_id.sort();
+        let mut ours: Vec<String> = DOCUMENT_DERIVED_TABLES.iter().map(|s| (*s).to_string()).collect();
+        ours.sort();
+        assert_eq!(with_document_id, ours);
+    }
 }

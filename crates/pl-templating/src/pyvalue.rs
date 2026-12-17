@@ -39,6 +39,17 @@ pub(crate) fn check_len(n: usize) -> Result<(), Error> {
     if n > MAX_STRING_BYTES { Err(too_large()) } else { Ok(()) }
 }
 
+/// Byte budget of a padding operation, checked before anything is allocated (PR-454):
+/// `width * fill_bytes + extra` in overflow-checked arithmetic. A width that is negative, not
+/// representable or over the budget is a sandbox error on every platform and build profile.
+pub(crate) fn check_pad(width: i64, fill_bytes: usize, extra: usize) -> Result<(), Error> {
+    let total = usize::try_from(width).ok().and_then(|w| w.checked_mul(fill_bytes)).and_then(|n| n.checked_add(extra));
+    match total {
+        Some(n) => check_len(n),
+        None => Err(too_large()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Objects
 // ---------------------------------------------------------------------------

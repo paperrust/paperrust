@@ -408,7 +408,12 @@ fn convert_contents(doc: &mut Document, t: Target) -> usize {
     for pid in pages {
         let res = page_resources(doc, pid);
         let names = resource_cs_names(doc, res.as_ref());
-        let content = doc.get_page_content(pid);
+        // AUD-1a: bounded; a page over the limit is left unchanged (like a form that cannot be
+        // decoded below), never rewritten from truncated content
+        let Ok(content) = doc.get_page_content_with_limit(pid, crate::pdfwrite::MAX_PAGE_CONTENT) else {
+            tracing::warn!("page content exceeds the decompression limit; colours of this page are not converted");
+            continue;
+        };
         if let Some(new) = rewrite_content(&content, t, &names) {
             let sid = doc.add_object(Stream::new(Dictionary::new(), new));
             if let Ok(d) = doc.get_dictionary_mut(pid) {
@@ -435,7 +440,7 @@ fn convert_contents(doc: &mut Document, t: Target) -> usize {
         let Ok(Object::Stream(s)) = doc.get_object(id) else { continue };
         let res = s.dict.get(b"Resources").ok().and_then(|o| doc.dereference(o).ok()).and_then(|(_, o)| o.as_dict().ok());
         let names = resource_cs_names(doc, res);
-        let Ok(content) = s.decompressed_content_with_limit(pdfimage::MAX_DECODED) else { continue };
+        let Ok(content) = s.decompressed_content_with_limit(crate::pdfwrite::MAX_PAGE_CONTENT) else { continue };
         if let Some(new) = rewrite_content(&content, t, &names)
             && let Ok(Object::Stream(s)) = doc.get_object_mut(id)
         {

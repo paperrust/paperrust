@@ -76,12 +76,21 @@ pub async fn load_options(db: &sqlx::PgPool) -> AiOptions {
 
 /// Custom fields (all; `supported` = the AI can handle the type).
 pub async fn load_field_defs(db: &sqlx::PgPool) -> Result<Vec<FieldDef>, ApiError> {
-    let rows = sqlx::query("SELECT id, name, data_type, extra_data FROM documents_customfield ORDER BY name, id")
-        .fetch_all(db)
-        .await
-        .map_err(ApiError::internal)?;
-    Ok(rows
-        .iter()
+    let rows = sqlx::query(FIELD_DEFS_SQL).fetch_all(db).await.map_err(ApiError::internal)?;
+    Ok(field_defs_from(&rows))
+}
+
+/// [`load_field_defs`] on the caller's connection: inside a transaction no second pool connection
+/// is taken (audit PR-242, a pool of size one must not wait for itself).
+pub async fn load_field_defs_conn(conn: &mut sqlx::PgConnection) -> Result<Vec<FieldDef>, String> {
+    let rows = sqlx::query(FIELD_DEFS_SQL).fetch_all(&mut *conn).await.map_err(|e| e.to_string())?;
+    Ok(field_defs_from(&rows))
+}
+
+const FIELD_DEFS_SQL: &str = "SELECT id, name, data_type, extra_data FROM documents_customfield ORDER BY name, id";
+
+fn field_defs_from(rows: &[sqlx::postgres::PgRow]) -> Vec<FieldDef> {
+    rows.iter()
         .filter_map(|r| {
             Some(FieldDef {
                 id: i64::from(r.try_get::<i32, _>(0).ok()?),
@@ -90,7 +99,7 @@ pub async fn load_field_defs(db: &sqlx::PgPool) -> Result<Vec<FieldDef>, ApiErro
                 extra_data: r.try_get::<Option<Value>, _>(3).ok().flatten(),
             })
         })
-        .collect())
+        .collect()
 }
 
 // ------------------------------------------------------------------ Status
@@ -356,7 +365,8 @@ pub fn clean_title(t: &str) -> String {
 
 // ------------------------------------------------------------------ Options
 
-/// GET /api/x-ai/options/ → `{"options": {…}, "custom_fields": [{id, name, data_type, supported}]}`
+/// GET /api/x-ai/options/ → `{"options": {…}, "custom_fields": [{id, name, data_type, supported}],
+/// "vision_mode_effective", "vision_remote": bool|null}` (`vision_remote` = LLM endpoint is not local).
 pub async fn options_get(State(state): State<AppState>, ctx: RequestContext, auth: AuthUser) -> Result<Response, ApiError> {
     require_superuser(&auth)?;
     let o = load_options(state.db()).await;
@@ -365,7 +375,19 @@ pub async fn options_get(State(state): State<AppState>, ctx: RequestContext, aut
         .iter()
         .map(|f| json!({"id": f.id, "name": f.name, "data_type": f.data_type, "supported": custom_fields::supported(&f.data_type)}))
         .collect();
-    Ok(Drf::ok(json!({"options": o, "custom_fields": fields})).indent(ctx.negotiation.indent).into_response())
+    // KI-Abschrift: the settings page warns if page images/crops would leave the house (cloud endpoint).
+    let vision_remote = match super::effective_config(&state).await {
+        Ok(cfg) => crate::llm::LlmClient::from_config(&cfg).ok().map(|c| !crate::vision::endpoint_is_local(&c.endpoint)),
+        Err(_) => None,
+    };
+    Ok(Drf::ok(json!({
+        "options": o,
+        "custom_fields": fields,
+        "vision_mode_effective": o.effective_vision_mode(),
+        "vision_remote": vision_remote,
+    }))
+    .indent(ctx.negotiation.indent)
+    .into_response())
 }
 
 /// PATCH /api/x-ai/options/ `{"<key>": <value>, …}` (values are validated and clamped).

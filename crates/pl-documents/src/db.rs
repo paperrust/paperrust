@@ -15,12 +15,12 @@ pub fn a(name: &str) -> Alias {
 
 pub async fn fetch_all(db: &sqlx::PgPool, q: &SelectStatement) -> ApiResult<Vec<PgRow>> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    Ok(sqlx::query_with(&sql, values).fetch_all(db).await?)
+    Ok(sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?)
 }
 
 pub async fn fetch_optional(db: &sqlx::PgPool, q: &SelectStatement) -> ApiResult<Option<PgRow>> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    Ok(sqlx::query_with(&sql, values).fetch_optional(db).await?)
+    Ok(sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await?)
 }
 
 /// `col = ANY(string_to_array($1, ',')::bigint[])` – a single bind variable instead of one
@@ -60,4 +60,24 @@ where
 /// ids (column `id`) of all rows of a query, in query order.
 pub async fn id_list(db: &sqlx::PgPool, q: &SelectStatement) -> ApiResult<Vec<i64>> {
     fetch_all(db, q).await?.iter().map(|r| i64_col(r, "id")).collect()
+}
+
+/// A plain active user without permissions, for unit tests.
+#[cfg(test)]
+pub(crate) fn test_user(id: i64) -> pl_authz::User {
+    pl_authz::User {
+        id,
+        username: format!("u{id}"),
+        password: String::new(),
+        first_name: String::new(),
+        last_name: String::new(),
+        email: String::new(),
+        is_active: true,
+        is_staff: false,
+        is_superuser: false,
+        last_login: None,
+        date_joined: chrono::Utc::now(),
+        groups: Vec::new(),
+        permissions: std::collections::HashSet::new(),
+    }
 }

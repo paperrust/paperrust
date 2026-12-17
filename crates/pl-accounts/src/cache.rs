@@ -58,6 +58,11 @@ impl Cache {
         self.state.cache().add(k, v, Some(timeout.max(1))).await.map_err(err)
     }
 
+    /// Atomic compare-and-set on the raw value (`expected = None`: the key must not exist).
+    pub async fn compare_and_set(&self, k: &str, expected: Option<&[u8]>, new: &[u8], timeout: u64) -> Result<bool, CacheError> {
+        self.state.cache().compare_and_set(k, expected, new, Some(timeout.max(1))).await.map_err(err)
+    }
+
     /// `cache.delete(key)`.
     pub async fn delete(&self, k: &str) -> Result<(), CacheError> {
         self.state.cache().delete(k).await.map(|_| ()).map_err(err)

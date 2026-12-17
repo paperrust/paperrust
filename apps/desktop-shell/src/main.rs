@@ -949,7 +949,16 @@ fn profile_logout(id: String, app: AppHandle, shared: tauri::State<'_, Arc<Share
     // P5: device token from the keychain (revocation on the server: UI via prapi /local/logout)
     sync::forget(&app, &id);
     if !is_active_running(&shared, &id) {
-        let _ = std::fs::remove_dir_all(dir.join("webview"));
+        // Inactive profile: delete now. If that fails (e.g. a file still locked), keep a logout
+        // marker so the next start retries, and tell the user instead of claiming success.
+        if let Err(e) = remove_webview_data(&dir) {
+            tracing::warn!(profile = %id, error = %e, "Abmelden: WebView-Daten nicht gelöscht, erneuter Versuch beim nächsten Start");
+            paperrust_desktop::perms::create_private_dir(&dir).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join(LOGOUT_MARKER), b"logout").map_err(|e| e.to_string())?;
+            return Err(format!(
+                "Abgemeldet, aber die gespeicherten Anmeldedaten konnten nicht gelöscht werden ({e}). Sie werden beim nächsten Start erneut gelöscht."
+            ));
+        }
         tracing::info!(profile = %id, "abgemeldet (WebView-Daten gelöscht)");
         return Ok(());
     }
@@ -1120,12 +1129,20 @@ fn open_link(target: &str) {
 /// classic UI needs session + scripts, neither would work via prapi). Offline,
 /// the window navigates on and the gateway shows "nur online verfügbar".
 fn classic_link(app: &AppHandle, u: &Url) -> Option<String> {
-    let app_origin = Url::parse(sync::APP_ORIGIN_URL).ok()?.origin();
-    if u.origin() != app_origin {
+    if !on_app_origin(u) {
         return None;
     }
     let gw = app.try_state::<prapi::PrapiState>()?.get()?;
     gw.classic_url(u.path(), u.query())
+}
+
+/// Is `u` a page of the app UI ([`sync::APP_ORIGIN_URL`])? Audit PR-169: the scheme is compared
+/// first, so the origin is only computed for a URL of the app's own scheme and never for
+/// whatever else the webview reports (`blob:`, `data:`, `filesystem:` …; RUSTSEC-2026-0592 is a
+/// stack overflow in `Url::origin` for such nested URLs).
+fn on_app_origin(u: &Url) -> bool {
+    let Ok(app) = Url::parse(sync::APP_ORIGIN_URL) else { return false };
+    u.scheme() == app.scheme() && u.origin() == app.origin()
 }
 
 fn on_navigation(app: &AppHandle, u: &Url) -> bool {
@@ -1281,7 +1298,8 @@ fn create_main(app: &AppHandle, data_dir: Option<PathBuf>) -> tauri::Result<()> 
                 !hard
                     && !r.profile.tls_pin.is_empty()
                     && r.profile.tls_pin == pin
-                    && Url::parse(uri).is_ok_and(|u| u.origin().ascii_serialization() == r.server.origin)
+                    // scheme first: the origin is only computed for http(s) addresses (PR-169)
+                    && Url::parse(uri).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.origin().ascii_serialization() == r.server.origin)
             }),
             Arc::new(move || fail_shared.probe_now.notify_one()),
         );
@@ -1725,9 +1743,35 @@ fn cleanup_profiles(paths: &AppPaths, cfg: &AppConfig) {
             tracing::info!(profile = %name, "verwaisten Profilordner entfernt");
             let _ = std::fs::remove_dir_all(&dir);
         } else if dir.join(LOGOUT_MARKER).exists() {
-            let r = std::fs::remove_dir_all(dir.join("webview"));
-            tracing::info!(profile = %name, ok = r.is_ok() || !dir.join("webview").exists(), "Abmelden: WebView-Daten gelöscht");
-            let _ = std::fs::remove_file(dir.join(LOGOUT_MARKER));
+            apply_logout_marker(&name, &dir);
+        }
+    }
+}
+
+/// Deletes the profile's WebView data; a missing folder counts as deleted.
+fn remove_webview_data(profile_dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(profile_dir.join("webview")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Executes a pending logout: the marker is removed only after the WebView data is really gone,
+/// otherwise it stays and the next start tries again. Returns whether the logout completed.
+fn apply_logout_marker(name: &str, dir: &std::path::Path) -> bool {
+    match remove_webview_data(dir) {
+        Ok(()) => {
+            tracing::info!(profile = %name, "Abmelden: WebView-Daten gelöscht");
+            if let Err(e) = std::fs::remove_file(dir.join(LOGOUT_MARKER))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(profile = %name, error = %e, "Abmelde-Markierung nicht entfernt");
+            }
+            true
+        }
+        Err(e) => {
+            tracing::warn!(profile = %name, error = %e, "Abmelden: WebView-Daten nicht gelöscht, erneuter Versuch beim nächsten Start");
+            false
         }
     }
 }
@@ -1735,8 +1779,17 @@ fn cleanup_profiles(paths: &AppPaths, cfg: &AppConfig) {
 /// Prepare remote mode (before the window): folder, lock, log, profile. Returns the
 /// WebView data directory of the active profile.
 fn prepare_remote(shared: &Arc<Shared>, paths: &AppPaths, cfg: &AppConfig) -> Result<Option<PathBuf>, Failure> {
-    for d in [&paths.home, &paths.logs, &paths.run, &paths.profiles_dir()] {
-        paperrust_desktop::perms::create_private_dir(d).map_err(|e| Failure::other(format!("Verzeichnis {} anlegen: {e}", d.display())))?;
+    let mk = |d: &std::path::Path| {
+        paperrust_desktop::perms::create_private_dir(d).map_err(|e| Failure::other(format!("Verzeichnis {} anlegen: {e}", d.display())))
+    };
+    mk(&paths.home)?;
+    // The remote mode has no supervisor that protects the data directory, and on Windows
+    // `create_private_dir` sets no rights at all: the offline replica and the file cache of the
+    // profiles would inherit the access list of the parent folder (PAPERRUST_DESKTOP_HOME on a
+    // shared path). Checked on every start, before anything is stored below it (audit PR-413).
+    let protected = paperrust_desktop::perms::ensure_private(&paths.home);
+    for d in [&paths.logs, &paths.run, &paths.profiles_dir()] {
+        mk(d)?;
     }
     // Single instance (also against a locally running console shell). After a restart the
     // old process may still hold the lock briefly.
@@ -1759,6 +1812,14 @@ fn prepare_remote(shared: &Arc<Shared>, paths: &AppPaths, cfg: &AppConfig) -> Re
     *lock(&shared.instance_lock) = Some(l);
     if let Ok(log) = paperrust_desktop::logs::init(&paths.logs) {
         tracing::info!(log = %log.display(), "PaperRust Desktop (Tauri) {} – Fern-Modus", env!("CARGO_PKG_VERSION"));
+    }
+    if let Err(e) = &protected {
+        tracing::warn!(home = %paths.home.display(), error = %e, "Rechte für das Datenverzeichnis ließen sich nicht einschränken");
+    }
+    if let Some(w) =
+        paperrust_desktop::perms::location_warning(paperrust_desktop::paths::Os::current(), &paths.home, |k| std::env::var(k).ok())
+    {
+        tracing::warn!("{w}");
     }
     let _ = std::fs::remove_file(paths.stop_request_file());
     cleanup_profiles(paths, cfg);
@@ -2546,6 +2607,18 @@ mod tests {
         assert!(a.starts_with(".h") && a.len() == 12);
     }
 
+    /// Audit PR-169: URLs of another scheme are refused before their origin is computed.
+    #[test]
+    fn app_origin_checks_the_scheme_first() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert!(!on_app_origin(&u("blob:http://prapi.localhost/1f0e")));
+        assert!(!on_app_origin(&u("data:text/plain,x")));
+        assert!(!on_app_origin(&u("https://prapi.localhost/")));
+        assert!(!on_app_origin(&u("http://example.com/documents/12/notes")));
+        #[cfg(windows)]
+        assert!(on_app_origin(&u("http://prapi.localhost/documents/12/notes")));
+    }
+
     #[test]
     fn shutdown_answers_open_form() {
         let s = Shared::default();
@@ -2716,6 +2789,29 @@ mod tests {
         assert!(keep.join("webview").is_dir());
         assert!(out.is_dir() && !out.join("webview").exists() && !out.join(LOGOUT_MARKER).exists());
         assert!(!orphan.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn logout_marker_stays_until_webview_data_is_gone() {
+        // Regression: the marker was removed even when deleting the WebView data failed, so
+        // locked files stayed behind without a retry.
+        let dir = std::env::temp_dir().join(format!("p1-logout-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a *file* named "webview" makes remove_dir_all fail on every platform
+        std::fs::write(dir.join("webview"), "not a directory").unwrap();
+        std::fs::write(dir.join(LOGOUT_MARKER), "x").unwrap();
+        assert!(remove_webview_data(&dir).is_err());
+        assert!(!apply_logout_marker("p", &dir));
+        assert!(dir.join(LOGOUT_MARKER).exists(), "marker kept for the next start");
+        // next start: deletion works now → marker removed
+        std::fs::remove_file(dir.join("webview")).unwrap();
+        std::fs::create_dir_all(dir.join("webview").join("EBWebView")).unwrap();
+        assert!(apply_logout_marker("p", &dir));
+        assert!(!dir.join("webview").exists() && !dir.join(LOGOUT_MARKER).exists());
+        // already gone counts as done
+        assert!(remove_webview_data(&dir).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -6,20 +6,27 @@ use pl_parsers::{DocumentParser, ParseContext};
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
-/// Uncompressed ZIP without CRC (the reader does not check CRCs).
+/// Uncompressed ZIP with correct sizes and CRC-32 (the reader checks both).
 fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut v = Vec::new();
     let mut cd = Vec::new();
     for (name, data) in entries {
         let off = v.len() as u32;
-        v.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        let crc = {
+            let mut c = flate2::Crc::new();
+            c.update(data);
+            c.sum().to_le_bytes()
+        };
+        v.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        v.extend_from_slice(&crc);
         v.extend_from_slice(&(data.len() as u32).to_le_bytes());
         v.extend_from_slice(&(data.len() as u32).to_le_bytes());
         v.extend_from_slice(&(name.len() as u16).to_le_bytes());
         v.extend_from_slice(&0u16.to_le_bytes());
         v.extend_from_slice(name.as_bytes());
         v.extend_from_slice(data);
-        cd.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        cd.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        cd.extend_from_slice(&crc);
         cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(name.len() as u16).to_le_bytes());

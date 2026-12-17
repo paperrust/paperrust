@@ -14,6 +14,7 @@ import { interceptLinks } from '../router.svelte'
 import { applyDensity, applyTheme, densityOf, themeMode } from './lib/theme'
 import { designOf, takeDesignParam } from '../lib/design-switch'
 import { APP_BASE } from '../router.svelte'
+import { claimOpenDocuments } from '../stores/account-storage'
 
 /** Core dictionary of the modern UI (tools/i18n-split.mjs → i18n/core-m/) */
 const coreM = import.meta.glob<Dict>('../../i18n/core-m/[a-z][a-z]*-*.json', { import: 'default' })
@@ -43,6 +44,8 @@ async function boot() {
     throw e
   }
   session.data = ui
+  // open documents of the classic UI stored in this tab by another account are removed here as well
+  claimOpenDocuments(ui.user?.id)
   // Desktop tray/links with ?design=…: store the choice per user (docs/DESIGN2.md §6)
   const wanted = takeDesignParam()
   if (wanted === 'classic') {

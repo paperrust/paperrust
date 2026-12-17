@@ -87,7 +87,7 @@ async fn names(conn: &mut PgConnection, table: &str, col: &str, ids: &HashSet<i6
     }
     let v: Vec<i64> = ids.iter().copied().collect();
     let sql = format!("SELECT id, {col} FROM {table} WHERE id = ANY($1)");
-    let rows = sqlx::query(&sql).bind(ids32(&v)).fetch_all(&mut *conn).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(ids32(&v)).fetch_all(&mut *conn).await?;
     rows.iter().map(|r| Ok((i64::from(r.try_get::<i32, _>(0)?), r.try_get::<String, _>(1)?))).collect()
 }
 
@@ -324,7 +324,7 @@ async fn view_grantees_many(conn: &mut PgConnection, ids: &[i64]) -> Result<Gran
              WHERE o.object_pk = ANY($1) AND p.codename = 'view_document' \
                AND c.app_label = 'documents' AND c.model = 'document' ORDER BY 1, 2"
         );
-        for r in sqlx::query(&sql).bind(&pks).fetch_all(&mut *conn).await? {
+        for r in sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(&pks).fetch_all(&mut *conn).await? {
             let pk: String = r.try_get(0)?;
             let Ok(doc) = pk.parse::<i64>() else { continue };
             let who = i64::from(r.try_get::<i32, _>(1)?);

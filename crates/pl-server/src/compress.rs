@@ -101,6 +101,29 @@ fn weaken_etag(resp: &mut Response) {
     }
 }
 
+/// Audit PR-271: paths whose responses carry a transferable secret next to data a caller can
+/// influence – account pages (CSRF form token, reset and confirmation keys, reflected `next` and
+/// user names), the profile and token endpoints (API token, TOTP secret), device tokens and share
+/// links (capability slugs). Their responses are **never compressed**, so their length does not
+/// depend on how well a guessed value matches the secret (BREACH-style length analysis). Upstream
+/// relies on Django's random gzip padding for `gzip` only; leaving these few small responses
+/// uncompressed removes the signal instead of blurring it, for every encoding.
+pub const UNCOMPRESSED_PATH_PREFIXES: &[&str] = &[
+    "/accounts/",
+    "/api/profile/",
+    "/api/token/",
+    "/api/auth/",
+    "/api/share_links/",
+    "/api/share_link_bundles/",
+    "/share/",
+    "/rs/api/v2/devices",
+];
+
+/// Must the response of `path` stay uncompressed ([`UNCOMPRESSED_PATH_PREFIXES`])?
+pub fn carries_secret(path: &str) -> bool {
+    UNCOMPRESSED_PATH_PREFIXES.iter().any(|p| path.starts_with(p))
+}
+
 /// Apply the compression middleware to a Rust response.
 pub async fn compress(resp: Response, accept_encoding: &str) -> Response {
     if is_event_stream(&resp) || resp.headers().contains_key(header::CONTENT_ENCODING) {
@@ -152,6 +175,29 @@ pub async fn compress(resp: Response, accept_encoding: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR-271: secret-bearing responses stay uncompressed; ordinary ones still negotiate.
+    #[test]
+    fn secret_paths_are_not_compressed() {
+        for p in [
+            "/accounts/login/",
+            "/accounts/password/reset/key/abc/",
+            "/api/profile/",
+            "/api/profile/totp/",
+            "/api/token/",
+            "/api/auth/login/",
+            "/api/share_links/",
+            "/share/abc",
+            "/rs/api/v2/devices",
+            "/rs/api/v2/devices/7",
+        ] {
+            assert!(carries_secret(p), "{p}");
+        }
+        for p in ["/api/documents/", "/api/tags/", "/rs/api/v2/documents", "/rs/app/", "/static/x.js", "/api/"] {
+            assert!(!carries_secret(p), "{p}");
+        }
+        assert_eq!(choose("gzip, br"), Some(Encoding::Br), "negotiation for other paths unchanged");
+    }
 
     #[test]
     fn choose_like_upstream() {

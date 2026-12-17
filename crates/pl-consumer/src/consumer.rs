@@ -60,6 +60,25 @@ pub mod msg {
 /// `Document.ARCHIVE_SERIAL_NUMBER_MIN/MAX`.
 pub const ASN_MIN: i64 = 0;
 pub const ASN_MAX: i64 = 0xFF_FF_FF_FF;
+/// Largest ASN the column `documents_document.archive_serial_number` (PostgreSQL `integer`) holds.
+/// upstream's validator bound [`ASN_MAX`] is twice as large; a value in between cannot be stored.
+pub const ASN_MAX_STORABLE: i64 = i32::MAX as i64;
+
+/// Range check of `AsnCheckPlugin`: `None` = usable, otherwise the upper bound to name in the
+/// failure text. Outside upstream's `[ASN_MIN, ASN_MAX]` the upstream text is kept; a value above
+/// [`ASN_MAX_STORABLE`] is refused too (verification/lean Consumer C-1): it passed the upstream
+/// check, `find_asn` reported it as free ("cannot exist"), and the write narrowed it with a
+/// wrapping cast to a negative number, which the database rejected only after the whole
+/// document had been parsed.
+fn asn_out_of_range(asn: i64) -> Option<i64> {
+    if !(ASN_MIN..=ASN_MAX).contains(&asn) {
+        Some(ASN_MAX)
+    } else if asn > ASN_MAX_STORABLE {
+        Some(ASN_MAX_STORABLE)
+    } else {
+        None
+    }
+}
 /// `Document.MAX_STORED_FILENAME_LENGTH`.
 pub const MAX_STORED_FILENAME_LENGTH: usize = 1024;
 /// `double_sided.TIMEOUT_SECONDS`, `STAGING_FILE_NAME`.
@@ -130,6 +149,40 @@ pub fn is_service_unreachable_text(msg: &str) -> bool {
     const MARKERS: &[&str] = &["error sending request", "operation timed out", "tcp connect error", "dns error", "connection reset"];
     let m = msg.to_ascii_lowercase();
     (m.contains("azure ai vision parsing failed") || m.contains("remote ocr")) && MARKERS.iter().any(|k| m.contains(k))
+}
+
+/// Message for write errors in the working (scratch) folder (PR-227); part of the error text,
+/// recognized by [`is_infrastructure_text`] like [`MSG_STORAGE_FAILED`].
+pub const MSG_WORK_FAILED: &str = "Could not write to the working folder (disk full or no write permission on the scratch folder)";
+
+/// Error text of a full disk from a stage that only reports text (parser, OCR, thumbnail): the
+/// operating system's message for "no space"/"quota" (PR-227). Permission errors do not count
+/// here, they can belong to a single unreadable input file.
+pub fn is_disk_full_text(msg: &str) -> bool {
+    const TEXTS: &[&str] = &["no space left on device", "not enough space on the disk", "disk quota exceeded"];
+    #[cfg(windows)]
+    const CODES: &[&str] = &["(os error 112)", "(os error 39)"];
+    #[cfg(not(windows))]
+    const CODES: &[&str] = &["(os error 28)", "(os error 122)"];
+    let m = msg.to_ascii_lowercase();
+    TEXTS.iter().chain(CODES.iter()).any(|k| m.contains(k))
+}
+
+/// Whether an error text names a failure of the surroundings (database, remote service, media or
+/// working folder) rather than of the input file: the input is kept and the task retried.
+pub fn is_infrastructure_text(msg: &str) -> bool {
+    is_db_unavailable_text(msg)
+        || is_service_unreachable_text(msg)
+        || msg.contains(MSG_STORAGE_FAILED)
+        || msg.contains(MSG_WORK_FAILED)
+        || is_disk_full_text(msg)
+}
+
+/// File system error while preparing the working folder or the working copy (PR-227): disk full
+/// or no write permission is marked with [`MSG_WORK_FAILED`], so the accepted input is kept
+/// and the task retried instead of the upload being deleted.
+fn work_err(e: std::io::Error) -> ConsumeError {
+    if is_storage_error(&e) { ConsumeError::Other(format!("{MSG_WORK_FAILED}: {e}")) } else { ConsumeError::Other(e.to_string()) }
 }
 
 impl From<sqlx::Error> for ConsumeError {
@@ -223,57 +276,128 @@ impl Consumer {
         })
     }
 
-    /// PaperRust: AI text recognition (pl-core `vision`) after the normal recognition. Replaces `text`
-    /// with the AI text if the service is attached, the rules (`plan`) want it and the AI
-    /// returns non-empty text -> `true`. Errors are logged, never passed on (the
-    /// normal text stays). Page images: original for PDF/PNG/JPEG/WebP, otherwise archive PDF.
+    /// PaperRust: AI transcription ("KI-Abschrift", pl-core `vision`, docs/OCR-NEXT.md 2.8) after the
+    /// normal recognition. The service decides mode/sensitivity/limits (`VisionOcr::plan`); pl-ocr
+    /// `uncertain` selects whole pages and/or uncertain line crops from the classic OCR line data
+    /// (`ocr-lines.json` in `parser_dir`, written by the OCR pipeline; without it the old rule "fewer
+    /// than 50 characters per page" applies to the whole document). Accepted texts replace the page
+    /// (whole pages) or the line at its place (crops); loops/token-limit hits keep the classic text.
+    /// Without line data, whole-page texts only replace the content if every page was accepted.
+    ///
+    /// Returns the transcript (for `VisionOcr::record` after storing) if anything was sent; `text` is
+    /// changed only if AI text went into it (`Transcript::accepted() > 0`). Errors are logged, never
+    /// passed on. Page images: original for PDF/PNG/JPEG/WebP, otherwise archive PDF; crops preferably
+    /// from the archive PDF (rotation/deskew as the OCR saw it).
+    #[allow(clippy::too_many_arguments)]
     pub async fn apply_vision(
         &self,
         requested: bool,
         path: &Path,
         mime_type: &str,
         archive: Option<&Path>,
+        parser_dir: Option<&Path>,
         text: &mut Option<String>,
         page_count: Option<i64>,
-    ) -> bool {
-        let Some(vision) = self.vision.clone() else { return false };
+    ) -> Option<pl_core::vision::Transcript> {
+        use pl_core::vision::Transcript;
+        let vision = self.vision.clone()?;
+        let plan = vision.plan(requested).await?;
         let chars = pl_core::vision::text_chars(text.as_deref());
         let pages = page_count.and_then(|p| usize::try_from(p).ok()).filter(|p| *p > 0).unwrap_or(1);
-        let Some(max_pages) = vision.plan(requested, Some(chars), pages).await else { return false };
+        let lines = parser_dir.and_then(pl_ocr::uncertain::read_for_dir);
+        let sel = pl_ocr::uncertain::select(plan.mode, plan.sensitivity, lines.as_ref(), chars, pages, plan.max_pages);
+        if sel.is_empty() {
+            return None;
+        }
+        if sel.skipped_pages > 0 {
+            tracing::info!(target: "paperless.consumer", "AI transcription: {} page(s) over the page limit not sent", sel.skipped_pages);
+        }
         let direct = matches!(mime_type, "application/pdf" | "image/png" | "image/jpeg" | "image/webp");
-        let (src, src_mime) = match archive {
-            Some(a) if !direct && a.is_file() => (a.to_path_buf(), "application/pdf".to_string()),
+        let archive_file = archive.filter(|a| a.is_file()).map(Path::to_path_buf);
+        let (page_src, page_mime) = match &archive_file {
+            Some(a) if !direct => (a.clone(), "application/pdf".to_string()),
             _ => (path.to_path_buf(), mime_type.to_string()),
         };
+        let (crop_src, crop_mime) = match &archive_file {
+            Some(a) => (a.clone(), "application/pdf".to_string()),
+            None => (path.to_path_buf(), mime_type.to_string()),
+        };
         let parsing = self.parsing.clone();
-        let images = match tokio::task::spawn_blocking(move || parsing.page_images(&src, &src_mime, max_pages)).await {
-            Ok(Ok(i)) if !i.is_empty() => i,
+        let (sel_c, lines_c) = (sel.clone(), lines.clone());
+        let built = tokio::task::spawn_blocking(move || {
+            let src = pl_ocr::uncertain::RequestSources { pages: (&page_src, &page_mime), crops: (&crop_src, &crop_mime) };
+            parsing.vision_request(&src, &sel_c, lines_c.as_ref(), plan.max_side)
+        })
+        .await;
+        let request = match built {
+            Ok(Ok(r)) if !(r.pages.is_empty() && r.crops.is_empty()) => r,
             Ok(Ok(_)) => {
-                tracing::info!(target: "paperless.consumer", "AI text recognition skipped: no page images for {mime_type}");
-                return false;
+                tracing::info!(target: "paperless.consumer", "AI transcription skipped: no page images for {mime_type}");
+                return None;
             }
             Ok(Err(e)) => {
-                tracing::warn!(target: "paperless.consumer", "AI text recognition skipped: page images failed: {e}");
-                return false;
+                tracing::warn!(target: "paperless.consumer", "AI transcription skipped: page images failed: {e}");
+                return None;
             }
             Err(e) => {
-                tracing::warn!(target: "paperless.consumer", "AI text recognition skipped: {e}");
-                return false;
+                tracing::warn!(target: "paperless.consumer", "AI transcription skipped: {e}");
+                return None;
             }
         };
-        let sent = images.len();
-        match vision.recognize(images).await {
-            Ok(Some(t)) if !t.trim().is_empty() => {
-                let new_chars = pl_core::vision::text_chars(Some(&t));
-                tracing::info!(target: "paperless.consumer", "AI text recognition replaced the text ({sent} page(s), {chars} -> {new_chars} characters)");
-                *text = Some(t);
-                true
-            }
-            Ok(_) => false,
+        let (n_pages, n_crops) = (request.pages.len(), request.crops.len());
+        let resp = match vision.recognize(request).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
             Err(e) => {
-                tracing::warn!(target: "paperless.consumer", "AI text recognition failed, keeping the OCR text: {e}");
-                false
+                tracing::warn!(target: "paperless.consumer", "AI transcription failed, keeping the OCR text: {e}");
+                return None;
             }
+        };
+        if resp.remote {
+            tracing::info!(target: "paperless.consumer", "AI transcription: page images/crops were sent to a non-local service");
+        }
+        let (entries, merged) = merge_vision_result(lines.as_ref(), &resp.items, pages);
+        if let Some(t) = merged {
+            *text = Some(t);
+        }
+        let transcript = Transcript { model: resp.model, mode: plan.mode, entries };
+        let new_chars = pl_core::vision::text_chars(text.as_deref());
+        tracing::info!(
+            target: "paperless.consumer",
+            "AI transcription: {n_pages} page(s), {n_crops} crop(s) sent, {} accepted ({chars} -> {new_chars} characters)",
+            transcript.accepted()
+        );
+        Some(transcript)
+    }
+
+    /// PaperRust: keeps the AI transcript of a stored document (`VisionOcr::record`), after the
+    /// commit. Only for services that cannot record inside the document transaction
+    /// ([`Consumer::record_vision_tx`] did it otherwise).
+    pub async fn record_vision(&self, document_id: i64, transcript: Option<pl_core::vision::Transcript>) {
+        if let (Some(v), Some(t)) = (self.vision.clone(), transcript)
+            && !v.records_in_tx()
+        {
+            v.record(document_id, t).await;
+        }
+    }
+
+    /// PaperRust (audit PR-325/PR-326/PR-327): stores the transcript of this run and the
+    /// "KI-Abschrift" label on `conn`, the transaction that stores the document text, so both are
+    /// committed together. `None` = this run used no AI text (retires an earlier transcript and
+    /// label). No-op for services without in-transaction recording. An error must abort the
+    /// transaction.
+    pub(crate) async fn record_vision_tx(
+        &self,
+        conn: &mut PgConnection,
+        document_id: i64,
+        transcript: Option<&pl_core::vision::Transcript>,
+    ) -> Result<(), String> {
+        match self.vision.as_ref().filter(|v| v.records_in_tx()) {
+            Some(v) => v
+                .record_tx(conn, document_id, transcript)
+                .await
+                .map_err(|e| format!("The AI transcript could not be stored with the document text: {e}")),
+            None => Ok(()),
         }
     }
 
@@ -335,7 +459,7 @@ impl Consumer {
             ConsumeError::Consumer(m) | ConsumeError::Other(m) | ConsumeError::Transient(m) => m,
             ConsumeError::Duplicate { .. } | ConsumeError::Stopped(_) => return false,
         };
-        if is_db_unavailable_text(msg) || is_service_unreachable_text(msg) || msg.contains(MSG_STORAGE_FAILED) {
+        if is_infrastructure_text(msg) {
             return true;
         }
         let ping = sqlx::query("SELECT 1").execute(&self.pool);
@@ -350,8 +474,8 @@ impl Consumer {
     ) -> Result<ConsumeOutcome, ConsumeError> {
         let overrides = overrides.unwrap_or_default();
         let status_filename = overrides.filename.clone().unwrap_or_else(|| input.file_name());
-        std::fs::create_dir_all(&self.settings.scratch_dir).map_err(|e| ConsumeError::Other(e.to_string()))?;
-        let tmp = TempDir::new(&self.settings.scratch_dir, "tmp").map_err(|e| ConsumeError::Other(e.to_string()))?;
+        std::fs::create_dir_all(&self.settings.scratch_dir).map_err(work_err)?;
+        let tmp = TempDir::new(&self.settings.scratch_dir, "tmp").map_err(work_err)?;
         // BarcodeConfig() per plugin instance: environment + ApplicationConfiguration (DB takes precedence).
         let barcodes = match load_barcode_app_config(&self.pool).await {
             Ok(c) => self.settings.barcodes.with_app_config(&c),
@@ -360,8 +484,12 @@ impl Consumer {
                 self.settings.barcodes.clone()
             }
         };
+        // Audit PR-262: who handed the file in, as the queuing side said it (before workflow
+        // overrides can replace the owner).
+        let uploader = overrides.actor_id.or(overrides.owner_id).filter(|u| *u != 0);
         let mut st = State {
             input,
+            uploader,
             metadata: overrides,
             tmp_dir: tmp.path.clone(),
             task_id,
@@ -378,7 +506,7 @@ impl Consumer {
                 Ok(Some(doc_id)) => {
                     // saved: noted files belong to the document
                     self.drop_pending_files(&task_id);
-                    return Ok(self.finish_redelivered(&st, &task_id, doc_id).await);
+                    return self.finish_redelivered(&st, &task_id, doc_id).await;
                 }
                 Ok(None) => self.resolve_pending_files(&task_id).await,
                 Err(e) => tracing::warn!(target: "paperless.tasks", "Could not check task {task_id} for an already stored document: {e}"),
@@ -480,7 +608,7 @@ impl Consumer {
         let Some(files) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()) else {
             return;
         };
-        let mut kept = 0;
+        let mut entries = Vec::with_capacity(files.len());
         for f in &files {
             let path = PathBuf::from(f);
             let rel = path
@@ -488,48 +616,147 @@ impl Consumer {
                 .or_else(|_| path.strip_prefix(&self.settings.archive_dir))
                 .ok()
                 .map(|r| r.to_string_lossy().replace('\\', "/"));
-            let referenced = match rel {
+            let check = match rel {
                 Some(r) => {
-                    sqlx::query_scalar::<_, i32>("SELECT 1 FROM documents_document WHERE filename = $1 OR archive_filename = $1 LIMIT 1")
-                        .bind(&r)
-                        .fetch_optional(&self.pool)
-                        .await
-                        .map(|x| x.is_some())
-                        .unwrap_or(true)
+                    match sqlx::query_scalar::<_, i32>(
+                        "SELECT 1 FROM documents_document WHERE filename = $1 OR archive_filename = $1 LIMIT 1",
+                    )
+                    .bind(&r)
+                    .fetch_optional(&self.pool)
+                    .await
+                    {
+                        Ok(Some(_)) => PendingCheck::Referenced,
+                        Ok(None) => PendingCheck::Unreferenced,
+                        Err(e) => {
+                            tracing::warn!(target: "paperless.consumer", "Task {task_id}: could not check noted file {f}: {e}");
+                            PendingCheck::Unknown
+                        }
+                    }
                 }
-                None => false,
+                None => PendingCheck::Unreferenced,
             };
-            if referenced {
-                kept += 1;
-            } else {
-                let _ = std::fs::remove_file(&path);
-            }
+            entries.push((f.clone(), check));
         }
+        let (removed, remaining) = blocking_io(|| remove_unreferenced(&entries));
         tracing::info!(
             target: "paperless.consumer",
-            "Task {task_id}: previous attempt was not stored; removed {} of {} noted file(s)",
-            files.len() - kept,
-            files.len()
+            "Task {task_id}: previous attempt was not stored; removed {removed} of {} noted file(s), {} kept for a later retry",
+            files.len(),
+            remaining.len()
         );
-        let _ = std::fs::remove_file(&p);
+        if remaining.is_empty() {
+            let _ = std::fs::remove_file(&p);
+        } else {
+            match serde_json::to_vec(&remaining) {
+                Ok(b) => {
+                    if let Err(e) = std::fs::write(&p, b) {
+                        tracing::warn!(target: "paperless.consumer", "Task {task_id}: could not update the note of pending files: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!(target: "paperless.consumer", "Task {task_id}: could not update the note of pending files: {e}"),
+            }
+        }
     }
 
     /// FINDINGS B7: completion of a redelivered task whose document is already saved:
     /// catch up on what can still be missing after the commit (delete original, search index), report success.
-    /// The post-consumption script does not run again (whether it already ran is unknown).
-    async fn finish_redelivered(&self, st: &State, task_id: &str, doc_id: i64) -> ConsumeOutcome {
+    /// PR-017: the follow-up tasks noted in the ingestion transaction (AI suggestions, deferred
+    /// workflow runs) are queued under their fixed ids (already queued ones are not doubled), and
+    /// the post-consume script runs if it had not been started; if it was started but its end was
+    /// not recorded, the task fails visibly instead of running the script a second time.
+    /// Not repeatable: handlers that registered in memory at the consumption trigger ("remove
+    /// password") and the AI transcript of the interrupted attempt.
+    async fn finish_redelivered(&self, st: &State, task_id: &str, doc_id: i64) -> Result<ConsumeOutcome, ConsumeError> {
         tracing::warn!(
             target: "paperless.tasks",
             "Task {task_id} was delivered again, but document {doc_id} from it is already stored; not consuming {} again",
             st.filename()
         );
-        if st.input.original_file.is_file() {
-            tracing::debug!(target: "paperless.consumer", "Deleting original file {}", st.input.original_file.display());
-            let _ = std::fs::remove_file(&st.input.original_file);
+        // The path may meanwhile hold a NEW file with the same name (consume folder): delete only
+        // when its bytes are those of the stored document, otherwise leave it to the watcher.
+        let path = st.input.original_file.clone();
+        if path.is_file() {
+            let stored = match stored_checksums(&self.pool, doc_id).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(target: "paperless.consumer", "Could not read the checksum of document {doc_id}: {e}");
+                    Vec::new()
+                }
+            };
+            let p = path.clone();
+            match blocking_io(move || redelivered_original_action(&p, &stored)) {
+                RedeliveredOriginal::Delete => {
+                    tracing::debug!(target: "paperless.consumer", "Deleting original file {}", path.display());
+                    if let Err(e) = std::fs::remove_file(&path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(target: "paperless.consumer", "Could not delete original file {}: {e}", path.display());
+                    }
+                }
+                RedeliveredOriginal::Missing => {}
+                RedeliveredOriginal::Keep(why) => tracing::info!(
+                    target: "paperless.consumer",
+                    "Not deleting {}: {why}; it is consumed as a new document",
+                    path.display()
+                ),
+            }
         }
         self.add_to_index(doc_id).await;
+        match task_header(&self.pool, task_id, TASK_POST_HEADER).await {
+            Ok(Some(v)) => match serde_json::from_value::<Vec<workflows::PostCommitTask>>(v) {
+                Ok(tasks) => workflows::enqueue_post_commit_tasks(self.queue.as_deref(), &tasks, Some(task_id)).await,
+                Err(e) => tracing::error!(target: "paperless.tasks", "Task {task_id}: noted follow-up tasks of document {doc_id} are unreadable: {e}"),
+            },
+            Ok(None) => {}
+            Err(e) => tracing::error!(target: "paperless.tasks", "Task {task_id}: could not read the follow-up tasks of document {doc_id}: {e}"),
+        }
+        tracing::warn!(
+            target: "paperless.tasks",
+            "Task {task_id}: completion handlers registered in memory (e.g. remove password) and the AI transcript of the interrupted attempt cannot be repeated for document {doc_id}"
+        );
+        self.run_post_consume_script_once(st, doc_id).await?;
         self.send_progress(st, 100, 100, ProgressStatus::Success, msg::FINISHED, Some(doc_id));
-        ConsumeOutcome::Success { document_id: doc_id }
+        Ok(ConsumeOutcome::Success { document_id: doc_id })
+    }
+
+    /// Post-consume script at most once per task (PR-017): its start and its end are noted on the
+    /// task, so a redelivered task neither skips a script that never started nor repeats one that
+    /// ran. Started without a recorded end (crash while it ran): reported as an error.
+    async fn run_post_consume_script_once(&self, st: &State, doc_id: i64) -> Result<(), ConsumeError> {
+        if self.settings.post_consume_script.is_none() {
+            return Ok(());
+        }
+        let Some(task_id) = st.task_id.as_deref() else {
+            return self.run_post_consume_script(st, doc_id).await;
+        };
+        match task_header(&self.pool, task_id, TASK_SCRIPT_HEADER).await {
+            Ok(Some(Value::String(s))) if s == SCRIPT_DONE => return Ok(()),
+            Ok(Some(Value::String(s))) if s == SCRIPT_STARTED => {
+                return Err(self.fail(
+                    st,
+                    msg::POST_CONSUME_SCRIPT_ERROR,
+                    Some(
+                        "The post-consume script was interrupted by a restart of the worker; whether it finished is unknown, it is not run a second time.",
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(target: "paperless.consumer", "Task {task_id}: could not read the state of the post-consume script: {e}"),
+        }
+        self.note_script_state(task_id, SCRIPT_STARTED).await;
+        self.run_post_consume_script(st, doc_id).await?;
+        self.note_script_state(task_id, SCRIPT_DONE).await;
+        Ok(())
+    }
+
+    async fn note_script_state(&self, task_id: &str, state: &str) {
+        let r = match self.pool.acquire().await {
+            Ok(mut conn) => set_task_header(&mut conn, task_id, TASK_SCRIPT_HEADER, &Value::from(state)).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = r {
+            tracing::warn!(target: "paperless.consumer", "Task {task_id}: could not note the state of the post-consume script: {e}");
+        }
     }
 
     fn able_to_run(&self, p: Plugin, st: &State) -> bool {
@@ -590,6 +817,17 @@ impl Consumer {
                 Some(&format!("Cannot consume {}: File not found.", st.input.original_file.display())),
             ));
         }
+        // PR-014: from the consume folder only a regular file is taken, never a link (the watcher
+        // checks the same before queueing; this covers a path swapped in between).
+        if st.input.source() == crate::data::DocumentSource::ConsumeFolder
+            && !std::fs::symlink_metadata(&st.input.original_file).is_ok_and(|m| m.file_type().is_file())
+        {
+            return Err(self.fail(
+                st,
+                msg::FILE_NOT_FOUND,
+                Some(&format!("Cannot consume {}: not a regular file.", st.input.original_file.display())),
+            ));
+        }
         // pre_check_duplicate
         let original = st.input.original_file.clone();
         let checksum = blocking_io(|| compute_checksum(&original)).map_err(|e| ConsumeError::Other(e.to_string()))?;
@@ -606,7 +844,7 @@ impl Consumer {
             }
         }
         // pre_check_directories
-        self.settings.ensure_directories().map_err(|e| ConsumeError::Other(e.to_string()))?;
+        self.settings.ensure_directories().map_err(work_err)?;
         Ok(())
     }
 
@@ -659,7 +897,7 @@ impl Consumer {
 
     async fn asn_check(&self, st: &mut State) -> Result<(), ConsumeError> {
         let Some(asn) = st.metadata.asn else { return Ok(()) };
-        if !(ASN_MIN..=ASN_MAX).contains(&asn) {
+        if let Some(upper) = asn_out_of_range(asn) {
             return Err(self.fail(
                 st,
                 msg::ASN_RANGE,
@@ -667,7 +905,7 @@ impl Consumer {
                     "Not consuming {}: Given ASN {asn} is out of range [{}, {}]",
                     st.filename(),
                     thousands(ASN_MIN),
-                    thousands(ASN_MAX)
+                    thousands(upper)
                 )),
             ));
         }
@@ -697,61 +935,107 @@ impl Consumer {
 
     async fn collate(&self, st: &mut State) -> Result<Option<String>, ConsumeError> {
         let s = &self.settings;
+        let original = st.input.original_file.clone();
+        // PR-015: the delivered file (also a TIFF that was converted) is removed only after its
+        // pages are safely in the staging file or in the published collated file.
         let pdf_file = if st.input.mime_type == "application/pdf" {
-            st.input.original_file.clone()
+            original.clone()
         } else if st.input.mime_type == "image/tiff" && s.collate_double_sided_tiff_support {
-            let p = self.pages.tiff_to_pdf(&st.input.original_file, &st.tmp_dir).map_err(|e| ConsumeError::Other(e.to_string()))?;
-            let _ = std::fs::remove_file(&st.input.original_file);
-            p
+            self.pages.tiff_to_pdf(&original, &st.tmp_dir).map_err(|e| ConsumeError::Other(e.to_string()))?
         } else {
             return Err(ConsumeError::Consumer("Unsupported file type for collation of double-sided scans".into()));
         };
-        let staging = s.scratch_dir.join(STAGING_FILE_NAME);
-        let mut valid = false;
-        if let Ok(meta) = std::fs::metadata(&staging) {
-            let age = meta.modified().ok().and_then(|m| SystemTime::now().duration_since(m).ok()).unwrap_or_default();
-            if age > Duration::from_secs(COLLATE_TIMEOUT_SECONDS) {
-                tracing::warn!(target: "paperless.double_sided", "Outdated double sided staging file exists, deleting it");
-                let _ = std::fs::remove_file(&staging);
-            } else {
-                valid = true;
+        // PR-016: one staging file per source folder; taking it over (rename into this task's own
+        // folder) and placing it (no-replace link) are atomic, so two tasks never use or overwrite
+        // the same first half.
+        let staging = collate_staging_path(&s.scratch_dir, &original);
+        let claim = st.tmp_dir.join("double-sided-claimed.pdf");
+        for _ in 0..3 {
+            if let Ok(meta) = std::fs::metadata(&staging) {
+                let age = meta.modified().ok().and_then(|m| SystemTime::now().duration_since(m).ok()).unwrap_or_default();
+                if age > Duration::from_secs(COLLATE_TIMEOUT_SECONDS) {
+                    tracing::warn!(target: "paperless.double_sided", "Outdated double sided staging file exists, deleting it");
+                    let _ = std::fs::remove_file(&staging);
+                }
+            }
+            match std::fs::rename(&staging, &claim) {
+                Ok(()) => return self.collate_second_half(st, &claim, &staging, &pdf_file),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(work_err(e)),
+            }
+            match blocking_io(|| place_staging(&pdf_file, &staging)) {
+                Ok(true) => {
+                    let _ = std::fs::remove_file(&pdf_file);
+                    let _ = std::fs::remove_file(&original);
+                    tracing::info!(
+                        target: "paperless.double_sided",
+                        "Got scan with odd numbered pages of double-sided scan, moved it to {}",
+                        staging.display()
+                    );
+                    return Err(ConsumeError::Stopped(format!(
+                        "Received odd numbered pages of double sided scan, waiting up to {} minutes for even numbered pages",
+                        COLLATE_TIMEOUT_SECONDS / 60
+                    )));
+                }
+                // another task placed its first half in between: this scan is the second half
+                Ok(false) => {}
+                Err(e) => return Err(work_err(e)),
             }
         }
-        if valid {
-            let old = &st.input.original_file;
-            let stem = old.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-            let renamed = old.with_file_name(format!("{stem}-collated.pdf"));
-            let new_file: PathBuf =
-                renamed.components().filter(|c| c.as_os_str().to_string_lossy() != s.collate_double_sided_subdir_name).collect();
-            let r = (|| {
+        Err(ConsumeError::Other("Could not hand over the double-sided scan: the staging file is in use by other scans".into()))
+    }
+
+    /// Second half of a double-sided scan: `claim` holds the odd pages (taken over from `staging`).
+    /// The collated file is built in the task's own folder and then published next to the input
+    /// folder; only after that are the two halves removed. On any error (PR-015) the input file
+    /// stays where it is and the odd pages go back to `staging`, so a corrected scan can follow.
+    fn collate_second_half(&self, st: &State, claim: &Path, staging: &Path, pdf_file: &Path) -> Result<Option<String>, ConsumeError> {
+        let s = &self.settings;
+        let old = &st.input.original_file;
+        let stem = old.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+        let renamed = old.with_file_name(format!("{stem}-collated.pdf"));
+        let new_file: PathBuf = renamed.components().filter(|c| c.as_os_str().to_string_lossy() != s.collate_double_sided_subdir_name).collect();
+        let built = st.tmp_dir.join("double-sided-collated.pdf");
+        let r = self.pages.collate(claim, pdf_file, &built).and_then(|()| {
+            let existed = new_file.exists();
+            let publish = (|| {
                 if let Some(parent) = new_file.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| StageError::Other(e.to_string()))?;
+                    std::fs::create_dir_all(parent)?;
                 }
-                self.pages.collate(&staging, &pdf_file, &new_file)
+                move_file(&built, &new_file)
             })();
-            let _ = std::fs::remove_file(&pdf_file);
-            let _ = std::fs::remove_file(&staging);
-            return match r {
-                Ok(()) => {
-                    tracing::info!(target: "paperless.double_sided", "Collated documents into new file {}", new_file.display());
-                    Err(ConsumeError::Stopped("Success. Even numbered pages of double sided scan collated with odd pages".into()))
+            publish.map_err(|e| {
+                if !existed {
+                    let _ = std::fs::remove_file(&new_file);
                 }
-                Err(e) => Err(ConsumeError::Consumer(e.to_string())),
-            };
+                StageError::Other(e.to_string())
+            })
+        });
+        match r {
+            Ok(()) => {
+                let _ = std::fs::remove_file(pdf_file);
+                let _ = std::fs::remove_file(old);
+                let _ = std::fs::remove_file(claim);
+                tracing::info!(target: "paperless.double_sided", "Collated documents into new file {}", new_file.display());
+                Err(ConsumeError::Stopped("Success. Even numbered pages of double sided scan collated with odd pages".into()))
+            }
+            Err(e) => {
+                match restore_staging(claim, staging) {
+                    Ok(kept) => tracing::warn!(
+                        target: "paperless.double_sided",
+                        "Collating failed ({e}); both halves are kept: odd pages at {}, even pages at {}",
+                        kept.display(),
+                        old.display()
+                    ),
+                    Err(io) => tracing::error!(
+                        target: "paperless.double_sided",
+                        "Collating failed ({e}) and the odd pages could not be put back ({io}); they are at {}",
+                        claim.display()
+                    ),
+                }
+                Err(ConsumeError::Consumer(e.to_string()))
+            }
         }
-        move_file(&pdf_file, &staging).map_err(|e| ConsumeError::Other(e.to_string()))?;
-        if let Ok(f) = std::fs::File::options().write(true).open(&staging) {
-            let _ = f.set_modified(SystemTime::now());
-        }
-        tracing::info!(
-            target: "paperless.double_sided",
-            "Got scan with odd numbered pages of double-sided scan, moved it to {}",
-            staging.display()
-        );
-        Err(ConsumeError::Stopped(format!(
-            "Received odd numbered pages of double sided scan, waiting up to {} minutes for even numbered pages",
-            COLLATE_TIMEOUT_SECONDS / 60
-        )))
     }
 
     // ------------------------------------------------------------------------------------------
@@ -761,7 +1045,7 @@ impl Consumer {
     async fn barcode(&self, st: &mut State) -> Result<Option<String>, ConsumeError> {
         let b: BarcodeSettings = st.barcodes.clone();
         // setup(): own working directory (TemporaryDirectory(dir=base_tmp_dir, prefix="barcode"))
-        let work = TempDir::new(&st.tmp_dir, "barcode").map_err(|e| ConsumeError::Other(e.to_string()))?;
+        let work = TempDir::new(&st.tmp_dir, "barcode").map_err(work_err)?;
         // maybe_override_pixel_limit + convert_from_tiff_to_pdf (errors abort as upstream)
         let pdf = if st.input.mime_type == "image/tiff" {
             self.pages.tiff_to_pdf(&st.input.original_file, &work.path).map_err(|e| ConsumeError::Other(e.to_string()))?
@@ -799,6 +1083,13 @@ impl Consumer {
         if b.barcode_enable_tag && (!b.barcode_tag_split || st.input.original_path.is_some() || separators.is_empty()) {
             let mut tags = Vec::new();
             let mut conn = self.pool.acquire().await?;
+            // PR-279: among the tags of the document's owner (as known at this point) and the
+            // unowned ones; never another user's private tag of the same name.
+            let scope = match st.metadata.owner_id.filter(|o| *o != 0) {
+                Some(o) => db::TagScope::Owner(o),
+                None if self.settings.consumer_unowned_public_only => db::TagScope::Unowned,
+                None => db::TagScope::Everyone,
+            };
             for c in &codes {
                 for raw in c.value.split(',') {
                     let mut tag_str: Option<String> = None;
@@ -814,7 +1105,7 @@ impl Consumer {
                         }
                     }
                     if let Some(t) = tag_str.filter(|t| !t.is_empty()) {
-                        match db::get_or_create_tag(&mut conn, &t).await {
+                        match db::get_or_create_tag_for(&mut conn, &t, scope).await {
                             Ok(id) => tags.push(id),
                             Err(e) => tracing::error!(target: "paperless.barcodes", "Failed to find or create TAG '{raw}' because: {e}"),
                         }
@@ -840,18 +1131,41 @@ impl Consumer {
                 .barcodes
                 .split(&pdf, &pages, &work.path, &stem, &st.input.original_file)
                 .map_err(|e| ConsumeError::Other(e.to_string()))?;
-            let split_dir = TempDir::new(&self.settings.scratch_dir, "paperless-barcode-split-")
-                .map_err(|e| ConsumeError::Other(e.to_string()))?
-                .keep();
-            for part in parts {
+            // PR-018: a split that is delivered again (crash, lost database in the middle) must not
+            // queue a part twice. With a task id the spool folder and the ids of the part tasks are
+            // derived from it: a part whose task already exists is skipped, and enqueueing the same
+            // id again changes nothing. Without a task id (direct ingestion) there is no redelivery.
+            let split_dir = match st.task_id.as_deref() {
+                Some(t) => split_spool_dir(&self.settings.scratch_dir, t).map_err(work_err)?,
+                None => TempDir::new(&self.settings.scratch_dir, SPLIT_SPOOL_PREFIX).map_err(work_err)?.keep(),
+            };
+            for (index, part) in parts.iter().enumerate() {
                 let name = part.file_name().map(|n| n.to_owned()).unwrap_or_default();
                 let target = split_dir.join(&name);
-                // copy_file_with_basic_stats
-                copy_with_stats(&part, &target).map_err(|e| ConsumeError::Other(e.to_string()))?;
-                let mut doc = ConsumableDocument::new(st.input.source(), &target).map_err(|e| ConsumeError::Other(e.to_string()))?;
-                doc.mailrule_id = st.input.mailrule_id;
-                doc.original_path = Some(st.input.original_file.clone());
-                crate::task::enqueue_consume(queue.as_ref(), &doc, &st.metadata).await.map_err(ConsumeError::Other)?;
+                let part_id = st.task_id.as_deref().map(|t| crate::task::derived_task_id(t, "barcode-split", index));
+                if let Some(id) = part_id
+                    && task_known(&self.pool, &id.to_string()).await?
+                {
+                    tracing::info!(target: "paperless.barcodes", "Part {} of the split is already queued, not queueing it again", index + 1);
+                    continue;
+                }
+                let queued: Result<(), ConsumeError> = async {
+                    // copy_file_with_basic_stats
+                    copy_with_stats(part, &target).map_err(work_err)?;
+                    let mut doc = ConsumableDocument::new(st.input.source(), &target).map_err(|e| ConsumeError::Other(e.to_string()))?;
+                    doc.mailrule_id = st.input.mailrule_id;
+                    doc.original_path = Some(st.input.original_file.clone());
+                    crate::task::enqueue_consume_with_id(queue.as_ref(), &doc, &st.metadata, part_id).await.map_err(ConsumeError::Other)?;
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = queued {
+                    // the part that was not handed over is not needed in the spool; parts already
+                    // queued keep their files, the folder goes only if it is empty
+                    let _ = std::fs::remove_file(&target);
+                    let _ = std::fs::remove_dir(&split_dir);
+                    return Err(e);
+                }
             }
             let _ = std::fs::remove_file(&st.input.original_file);
             let m = "Barcode splitting complete!";
@@ -914,12 +1228,14 @@ impl Consumer {
     async fn run_consumer(&self, st: &mut State) -> Result<i64, ConsumeError> {
         let filename = st.filename();
         tracing::info!(target: "paperless.consumer", "Consuming {filename}");
-        let work = TempDir::new(&self.settings.scratch_dir, "paperless-ngx").map_err(|e| ConsumeError::Other(e.to_string()))?;
+        let work = TempDir::new(&self.settings.scratch_dir, "paperless-ngx").map_err(work_err)?;
         // F4 (security review 2026-11-19): name of the working copy sanitized for the file system –
         // on Windows `C:start.bat` otherwise left the working folder (drive-relative path).
         let work_name = working_file_name(&filename);
         let working_copy = work.path.join(&work_name);
-        blocking_io(|| copy_with_stats(&st.input.original_file, &working_copy)).map_err(|e| ConsumeError::Other(e.to_string()))?;
+        // PR-208: identity of the file that is taken over now; only this file is deleted at the end.
+        let source_stamp = FileStamp::of(&st.input.original_file);
+        blocking_io(|| copy_with_stats(&st.input.original_file, &working_copy)).map_err(work_err)?;
         let mut mime_type = pl_parsers::mime::detect_file(&working_copy).map_err(|e| ConsumeError::Other(e.to_string()))?;
         tracing::debug!(target: "paperless.consumer", "Detected mime type: {mime_type}");
         // Unchanged original if qpdf repaired the working copy (it is saved and
@@ -982,7 +1298,7 @@ impl Consumer {
         self.send_progress(st, 20, 100, ProgressStatus::Working, msg::PARSING_DOCUMENT, None);
         tracing::debug!(target: "paperless.consumer", "Parsing {filename}...");
         let parser_tmp = work.path.join("parser");
-        std::fs::create_dir_all(&parser_tmp).map_err(|e| ConsumeError::Other(e.to_string()))?;
+        std::fs::create_dir_all(&parser_tmp).map_err(work_err)?;
         let parsed = {
             let parsing = self.parsing.clone();
             let parser = parser.clone();
@@ -1048,9 +1364,18 @@ impl Consumer {
 
         // PaperRust: AI text recognition after the normal recognition (chosen, "always" or little text)
         let archive = parsed.archive_path.clone();
-        if self.apply_vision(st.metadata.ai_ocr, &working_copy, &mime_type, archive.as_deref(), &mut parsed.text, page_count).await
-            && date_from_text
-        {
+        let transcript = self
+            .apply_vision(
+                st.metadata.ai_ocr,
+                &working_copy,
+                &mime_type,
+                archive.as_deref(),
+                Some(&parser_tmp),
+                &mut parsed.text,
+                page_count,
+            )
+            .await;
+        if transcript.as_ref().is_some_and(|t| t.accepted() > 0) && date_from_text {
             parsed.date = self.dates.detect(&filename, parsed.text.as_deref().unwrap_or(""));
         }
 
@@ -1065,8 +1390,19 @@ impl Consumer {
         let mut attempt = 0u32;
         let stored = loop {
             attempt += 1;
-            let r =
-                self.store_all(st, &source_file, &mime_type, &parsed, &thumbnail, page_count, classifier.as_deref(), &mut written).await;
+            let r = self
+                .store_all(
+                    st,
+                    &source_file,
+                    &mime_type,
+                    &parsed,
+                    &thumbnail,
+                    page_count,
+                    classifier.as_deref(),
+                    transcript.as_ref(),
+                    &mut written,
+                )
+                .await;
             match r {
                 Err(StoreFail::Error(e)) if e.starts_with(RETRYABLE_MARK) && attempt < db::MAX_ATTEMPTS => {
                     tracing::warn!(target: "paperless.consumer", "Storing {filename} hit a database conflict ({}), retrying", &e[RETRYABLE_MARK.len()..]);
@@ -1122,10 +1458,29 @@ impl Consumer {
         // document_consumption_finished receivers that registered at the ingestion trigger
         // (W1 "remove password"); the document is committed.
         self.effects.consumption_finished(doc_id, &st.input.original_file);
+        // PaperRust: AI transcript (original OCR lines, "KI-Abschrift" label) for the committed document
+        // - only for a vision service that could not record it inside the transaction (store_all).
+        self.record_vision(doc_id, transcript).await;
 
         // After the commit: delete original (upstream still in the transaction), index, script.
-        tracing::debug!(target: "paperless.consumer", "Deleting original file {}", st.input.original_file.display());
-        let _ = std::fs::remove_file(&st.input.original_file);
+        // PR-208: only the file that was taken over (same size/time and bytes as at the start); a new
+        // file that a scanner put at the same path meanwhile stays and is consumed on its own.
+        {
+            let path = st.input.original_file.clone();
+            let sum = st.checksum.clone();
+            match blocking_io(|| consumed_original_action(&path, source_stamp.as_ref(), sum.as_deref())) {
+                RedeliveredOriginal::Delete => {
+                    tracing::debug!(target: "paperless.consumer", "Deleting original file {}", path.display());
+                    let _ = std::fs::remove_file(&path);
+                }
+                RedeliveredOriginal::Missing => {}
+                RedeliveredOriginal::Keep(why) => tracing::warn!(
+                    target: "paperless.consumer",
+                    "Not deleting {}: {why}; the file at this path is not the one that was consumed",
+                    path.display()
+                ),
+            }
+        }
         let _ = std::fs::remove_file(&working_copy);
         if let Some(uo) = &unmodified_original {
             tracing::debug!(target: "paperless.consumer", "Deleting unmodified original file {}", uo.display());
@@ -1140,10 +1495,12 @@ impl Consumer {
         }
         self.add_to_index(doc_id).await;
         // apply_ai_suggestions.delay_on_commit(...) from the "document added" workflows
-        workflows::enqueue_ai_suggestions(self.queue.as_deref(), &workflow_outcome).await;
+        // PR-017: with a task id under fixed ids, so a redelivered task cannot queue them twice
+        let post = workflows::post_commit_tasks(&workflow_outcome);
+        workflows::enqueue_post_commit_tasks(self.queue.as_deref(), &post, st.task_id.as_deref()).await;
         drop(work);
 
-        self.run_post_consume_script(st, doc_id).await?;
+        self.run_post_consume_script_once(st, doc_id).await?;
         tracing::info!(target: "paperless.consumer", "Document {doc_id} consumption finished");
         self.send_progress(st, 100, 100, ProgressStatus::Success, msg::FINISHED, Some(doc_id));
         Ok(doc_id)
@@ -1194,6 +1551,7 @@ impl Consumer {
         thumbnail: &Path,
         page_count: Option<i64>,
         classifier: Option<&(dyn pl_matching::Classifier + Send + Sync)>,
+        transcript: Option<&pl_core::vision::Transcript>,
         written: &mut Vec<PathBuf>,
     ) -> Result<(i64, workflows::RunOutcome), StoreFail> {
         let audit = AuditLog { enabled: self.settings.audit_log_enabled, actor_id: None };
@@ -1289,6 +1647,24 @@ impl Consumer {
         // redelivery recognizes the document (instead of "File not found" or a duplicate).
         if let Some(task_id) = st.task_id.as_deref() {
             record_task_document(&mut tx, task_id, doc.row.id).await.map_err(store_err)?;
+            // PR-017: the follow-up tasks of this document on the same task row, same transaction:
+            // a redelivery after a crash queues them (see `finish_redelivered`).
+            let post = workflows::post_commit_tasks(&outcome);
+            if !post.is_empty() {
+                let v = serde_json::to_value(&post).map_err(store_err)?;
+                set_task_header(&mut tx, task_id, TASK_POST_HEADER, &v).await.map_err(store_err)?;
+            }
+        }
+        // PaperRust: a parser limit cut the text short → system note (same transaction, indexed with it)
+        if let Some(m) = parsed.truncation.as_deref() {
+            crate::system_note::set_truncation(&mut tx, doc.row.id, m).await.map_err(store_err)?;
+        }
+        // PaperRust (audit PR-325/PR-327): the AI transcript and its label are committed with the
+        // text they belong to. Last statement of the transaction, MEDIA_LOCK already released; the
+        // per-document lock taken there is on a row id no other transaction can know yet. A new
+        // document has no earlier transcript, so a run without AI text has nothing to retire.
+        if let Some(t) = transcript {
+            self.record_vision_tx(&mut tx, doc.row.id, Some(t)).await?;
         }
         tx.commit().await.map_err(store_err)?;
         Ok((doc.row.id, outcome))
@@ -1466,7 +1842,7 @@ impl Consumer {
         }
         // PaperRust folder view (stage 2): upload into a folder (field `folder`, checked by the upload)
         if let Some(fid) = m.folder_id {
-            assign_folder(conn, doc.row.id, fid).await.map_err(|e| e.to_string())?;
+            assign_folder(conn, doc.row.id, fid, st.uploader).await.map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -1536,6 +1912,20 @@ impl Consumer {
             return Err("Document matching query does not exist.".into());
         }
         let root = db::load_document(conn, root_id).await.map_err(|e| e.to_string())?.ok_or("Document matching query does not exist.")?;
+        // Audit PR-222: a version queued by a user (upload of a new version, redact/shrink/convert,
+        // PDF bulk methods) is only attached if that user may still change the root now - the job
+        // may have waited while the account was disabled, the owner changed or a share was
+        // withdrawn. Checked under the row lock of the root, on this transaction's connection.
+        // System jobs carry no actor and stay as they are.
+        if let Some(actor_id) = st.metadata.actor_id
+            && !version_actor_allowed(conn, actor_id, root_id).await.map_err(|e| e.to_string())?
+        {
+            tracing::warn!(
+                target: "paperless.consumer",
+                "Not adding a version to document {root_id}: user {actor_id} is no longer active or may no longer change it"
+            );
+            return Err(MSG_VERSION_ACTOR_DENIED.into());
+        }
         let max_q = Query::select()
             .expr(Expr::col(a("version_index")).max())
             .from(a("documents_document"))
@@ -1586,7 +1976,7 @@ impl Consumer {
             .to_owned();
         crate::lookup::forget_docs();
         let (sql, v) = upd.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, v).execute(&mut *conn).await.map_err(|e| e.to_string())?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await.map_err(|e| e.to_string())?;
         let corr = match root.correspondent_id {
             Some(id) => db::object_name(conn, "documents_correspondent", id).await.map_err(|e| e.to_string())?,
             None => None,
@@ -1610,7 +2000,9 @@ impl Consumer {
             None => None,
         };
         // add_inbox_tags
-        let inbox = db::inbox_tags(conn, owner.as_ref()).await?;
+        // PR-392: for a document without owner optionally only what has no owner either
+        let unowned_only = self.settings.consumer_unowned_public_only;
+        let inbox = db::inbox_tags_scoped(conn, owner.as_ref(), unowned_only).await?;
         docops::add_nested_tags(conn, audit, doc, &inbox).await?;
 
         let content = workflows::effective_content(conn, &doc.row).await?;
@@ -1618,7 +2010,7 @@ impl Consumer {
 
         // set_correspondent
         if doc.row.correspondent_id.is_none() {
-            let cands = db::matchables(conn, &pl_authz::models::CORRESPONDENT, "Correspondent", owner.as_ref()).await?;
+            let cands = db::matchables_scoped(conn, &pl_authz::models::CORRESPONDENT, "Correspondent", owner.as_ref(), unowned_only).await?;
             let found = pl_matching::matching::match_correspondents(&md, &cands, classifier.map(|c| c as &dyn pl_matching::Classifier))
                 .unwrap_or_default();
             if let Some(sel) = found.first() {
@@ -1632,7 +2024,7 @@ impl Consumer {
         }
         // set_document_type
         if doc.row.document_type_id.is_none() {
-            let cands = db::matchables(conn, &pl_authz::models::DOCUMENT_TYPE, "DocumentType", owner.as_ref()).await?;
+            let cands = db::matchables_scoped(conn, &pl_authz::models::DOCUMENT_TYPE, "DocumentType", owner.as_ref(), unowned_only).await?;
             let found = pl_matching::matching::match_document_types(&md, &cands, classifier.map(|c| c as &dyn pl_matching::Classifier))
                 .unwrap_or_default();
             if let Some(sel) = found.first() {
@@ -1647,7 +2039,7 @@ impl Consumer {
         // set_tags
         {
             let current: Vec<i64> = db::document_tags(conn, doc.row.id).await?.into_iter().map(|(i, _)| i).collect();
-            let cands = db::matchables(conn, &pl_authz::models::TAG, "Tag", owner.as_ref()).await?;
+            let cands = db::matchables_scoped(conn, &pl_authz::models::TAG, "Tag", owner.as_ref(), unowned_only).await?;
             let found =
                 pl_matching::matching::match_tags(&md, &cands, classifier.map(|c| c as &dyn pl_matching::Classifier)).unwrap_or_default();
             let add: Vec<i64> = found.iter().map(|m| m.id).filter(|i| !current.contains(i)).collect();
@@ -1659,7 +2051,7 @@ impl Consumer {
         }
         // set_storage_path
         if doc.row.storage_path_id.is_none() {
-            let cands = db::matchables(conn, &pl_authz::models::STORAGE_PATH, "StoragePath", owner.as_ref()).await?;
+            let cands = db::matchables_scoped(conn, &pl_authz::models::STORAGE_PATH, "StoragePath", owner.as_ref(), unowned_only).await?;
             let found = pl_matching::matching::match_storage_paths(&md, &cands, classifier.map(|c| c as &dyn pl_matching::Classifier))
                 .unwrap_or_default();
             if let Some(sel) = found.first() {
@@ -1838,6 +2230,9 @@ impl Plugin {
 
 struct State {
     input: ConsumableDocument,
+    /// Audit PR-262: the user of the request that queued the file (`actor_id`, else `owner_id` of
+    /// the incoming overrides); `None` for jobs without a user.
+    uploader: Option<i64>,
     metadata: DocumentMetadataOverrides,
     #[allow(dead_code)]
     tmp_dir: PathBuf,
@@ -1879,7 +2274,7 @@ pub async fn create_custom_field_instance(
         .returning(Query::returning().exprs([Expr::col(a("id")).into(), Expr::col(a("value_monetary_amount")).cast_as(a("text"))]))
         .to_owned();
     let (sql, v) = q.build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, v).fetch_one(&mut *conn).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).fetch_one(&mut *conn).await?;
     let id = i64::from(sqlx::Row::try_get::<i32, _>(&row, 0)?);
     // GeneratedField: Django reads the value back after the INSERT (auditlog sees it)
     let amount: Option<String> = sqlx::Row::try_get(&row, 1)?;
@@ -1903,25 +2298,106 @@ pub async fn create_custom_field_instance(
 /// Folder view (stage 2, pl-api-v2 `folders.rs`): put the new document into folder `folder_id`
 /// (`paperrust_document_folder`, at most one folder per document). A folder deleted since the upload (or
 /// missing folder tables) leaves the document in "Unsorted" with a warning instead of failing the ingestion.
-async fn assign_folder(conn: &mut PgConnection, doc_id: i64, folder_id: i64) -> Result<(), sqlx::Error> {
+///
+/// Audit PR-262: the upload checked the folder rights when it accepted the file; the task can run
+/// much later. With an `uploader` the rights are read again here, inside the storing transaction:
+/// the user must still be active and hold `documents.view_document` + `documents.change_document`,
+/// and the folder must still be visible to and changeable by them (the rule of
+/// `pl_api_v2::folders::check_upload_target`). Otherwise the document stays unsorted. Both are
+/// plain reads: the user row is read without a lock and the folder condition is part of the one
+/// existing statement, which still locks only the folder row (`FOR KEY SHARE`).
+async fn assign_folder(conn: &mut PgConnection, doc_id: i64, folder_id: i64, uploader: Option<i64>) -> Result<(), sqlx::Error> {
     let tables: Option<String> = sqlx::query_scalar("SELECT to_regclass('paperrust_document_folder')::text").fetch_one(&mut *conn).await?;
-    let done = if tables.is_some() {
-        sqlx::query(
-            "INSERT INTO paperrust_document_folder (document_id, folder_id) SELECT $1::int4, f.id FROM paperrust_folder f WHERE f.id = $2 FOR KEY SHARE ON CONFLICT (document_id) DO UPDATE SET folder_id = EXCLUDED.folder_id, moved = now()",
-        )
-        .bind(doc_id)
-        .bind(folder_id)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected()
-            > 0
-    } else {
-        false
-    };
-    if !done {
+    if tables.is_none() {
         tracing::warn!(target: "paperless.consumer", "Folder {folder_id} no longer exists, document {doc_id} stays unsorted");
+        return Ok(());
+    }
+    let rights = match uploader {
+        // job without a user (nothing queues one today): as before, only the folder must exist
+        None => FolderRights::Unchecked,
+        Some(id) => match pl_authz::user::load_user_by_id(&mut *conn, id).await? {
+            Some(u) => folder_rights(&u),
+            None => FolderRights::Refused,
+        },
+    };
+    if rights == FolderRights::Refused {
+        tracing::warn!(
+            target: "paperless.consumer",
+            "User {} may no longer file into folders, document {doc_id} stays unsorted",
+            uploader.unwrap_or_default()
+        );
+        return Ok(());
+    }
+    // Lock the folder row in a statement of its own before the rights are read. Under READ
+    // COMMITTED the INSERT below re-checks only the locked row after a concurrent change; its
+    // sub-select on `paperrust_folder_grant` would still see the snapshot taken before a share was
+    // withdrawn (model finding F2, `Scope_upload_stale_share`). With the lock already held, a
+    // permission PATCH (`FOR UPDATE` on the folder) either committed before this point and is
+    // visible to the next statement's snapshot, or waits until this transaction ends. Same row
+    // and same lock mode as the INSERT takes, so no new lock and no new lock order.
+    let locked: Option<i64> =
+        sqlx::query_scalar("SELECT f.id FROM paperrust_folder f WHERE f.id = $1 FOR KEY SHARE").bind(folder_id).fetch_optional(&mut *conn).await?;
+    if locked.is_none() {
+        tracing::warn!(target: "paperless.consumer", "Folder {folder_id} no longer exists, document {doc_id} stays unsorted");
+        return Ok(());
+    }
+    let done = sqlx::query(sqlx::AssertSqlSafe(&*assign_folder_sql(&rights))).bind(doc_id).bind(folder_id).execute(&mut *conn).await?.rows_affected() > 0;
+    if !done {
+        tracing::warn!(
+            target: "paperless.consumer",
+            "Folder {folder_id} no longer exists or is no longer open to the uploader, document {doc_id} stays unsorted"
+        );
     }
     Ok(())
+}
+
+/// What [`assign_folder`] has to check on the folder row for the uploader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FolderRights {
+    /// no user known: no check
+    Unchecked,
+    /// inactive or without the document permissions: never file
+    Refused,
+    /// superuser: every existing folder
+    All,
+    /// owner, folder without owner, or a share with the view and the change bit;
+    /// `subjects` = `[user_id, -group_id, …]` as in `paperrust_folder_grant`
+    Shared { user_id: i64, subjects: Vec<i64> },
+}
+
+/// The uploader's rights as `pl_api_v2::folders::Access::of` + `can_organize` see them.
+fn folder_rights(u: &pl_authz::user::User) -> FolderRights {
+    if !(u.is_active && u.has_perm("documents.view_document") && u.has_perm("documents.change_document")) {
+        return FolderRights::Refused;
+    }
+    if u.is_superuser {
+        return FolderRights::All;
+    }
+    let mut subjects = vec![u.id];
+    subjects.extend(u.groups.iter().map(|g| -g));
+    FolderRights::Shared { user_id: u.id, subjects }
+}
+
+/// The one statement of [`assign_folder`] (`$1` document, `$2` folder). The rights condition
+/// mirrors `pl_api_v2::folders::Access::cond` for `BIT_VIEW` (1) and `BIT_CHANGE` (2); user id and
+/// subjects are integers and written into the text, so the parameters stay as they were.
+fn assign_folder_sql(rights: &FolderRights) -> String {
+    let cond = match rights {
+        FolderRights::Unchecked | FolderRights::All => String::new(),
+        FolderRights::Refused => " AND FALSE".to_string(),
+        FolderRights::Shared { user_id, subjects } => {
+            let subjects = subjects.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            let bit = |bit: i16| {
+                format!(
+                    "(f.owner_id = {user_id} OR f.owner_id IS NULL OR EXISTS (SELECT 1 FROM paperrust_folder_grant pfg WHERE pfg.folder_id = f.id AND pfg.subject = ANY(ARRAY[{subjects}]::int8[]) AND pfg.perms & {bit} <> 0))"
+                )
+            };
+            format!(" AND {} AND {}", bit(1), bit(2))
+        }
+    };
+    format!(
+        "INSERT INTO paperrust_document_folder (document_id, folder_id) SELECT $1::int4, f.id FROM paperrust_folder f WHERE f.id = $2{cond} FOR KEY SHARE ON CONFLICT (document_id) DO UPDATE SET folder_id = EXCLUDED.folder_id, moved = now()"
+    )
 }
 
 async fn store_barcodes(conn: &mut PgConnection, doc_id: i64, codes: &[StoredBarcode]) -> Result<(), sqlx::Error> {
@@ -1932,7 +2408,7 @@ async fn store_barcodes(conn: &mut PgConnection, doc_id: i64, codes: &[StoredBar
             .values_panic([(doc_id as i32).into(), (c.page as i32).into(), c.value.clone().into(), c.format.clone().into()])
             .to_owned();
         let (sql, v) = q.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -2087,14 +2563,79 @@ fn write_atomic(src: &Path, target: &Path, written: &mut Vec<PathBuf>) -> std::i
     std::fs::create_dir_all(parent)?;
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = parent.join(format!(".{name}.{}.part", uuid::Uuid::new_v4().simple()));
-    std::fs::copy(src, &tmp)?;
-    copy_times(src, &tmp);
-    if let Err(e) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    write_atomic_via(src, &tmp, target, |s, t| std::fs::copy(s, t).map(|_| ()))?;
     written.push(target.to_path_buf());
     Ok(())
+}
+
+/// Copy `src` to `tmp` with `copy`, then rename to `target`. Whatever fails (PR-228: also the copy
+/// itself, e.g. disk full halfway): the partial `tmp` is removed, an existing `target` stays.
+fn write_atomic_via(src: &Path, tmp: &Path, target: &Path, copy: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    let r = copy(src, tmp).and_then(|()| {
+        copy_times(src, tmp);
+        std::fs::rename(tmp, target)
+    });
+    if r.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    r
+}
+
+/// Staging file for the first half of a double-sided scan (PR-016): one per source folder
+/// (`STAGING_FILE_NAME` with a short hash of the folder path), so scans from two folders or
+/// scanners never meet in one file. upstream uses a single file for everything.
+pub fn collate_staging_path(scratch_dir: &Path, original_file: &Path) -> PathBuf {
+    let dir = original_file.parent().unwrap_or(Path::new(""));
+    let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+    let key: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let (stem, ext) = STAGING_FILE_NAME.rsplit_once('.').unwrap_or((STAGING_FILE_NAME, "pdf"));
+    scratch_dir.join(format!("{stem}-{key}.{ext}"))
+}
+
+/// Puts `src` at `staging` only if no staging file exists (PR-016): copy next to it, then a hard
+/// link, which never replaces an existing file. `Ok(false)` = somebody else was first, nothing
+/// changed. `src` is left in place (the caller removes it after success). The staging file gets
+/// the current time (start of the waiting period).
+fn place_staging(src: &Path, staging: &Path) -> std::io::Result<bool> {
+    if let Some(parent) = staging.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = staging.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = staging.with_file_name(format!(".{name}.{}.part", uuid::Uuid::new_v4().simple()));
+    let r = (|| {
+        std::fs::copy(src, &tmp)?;
+        if let Ok(f) = std::fs::File::options().write(true).open(&tmp) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+        link_no_replace(&tmp, staging)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    r
+}
+
+/// Gives `from` the additional name `to` unless `to` exists (`Ok(false)`). File systems without
+/// hard links: plain rename when `to` is absent (not atomic there).
+fn link_no_replace(from: &Path, to: &Path) -> std::io::Result<bool> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(_) if to.exists() => Ok(false),
+        Err(_) => std::fs::rename(from, to).map(|()| true),
+    }
+}
+
+/// After a failed collation: the claimed odd pages go back to `staging` (keeping their time, so
+/// the waiting period goes on). If a new staging file appeared meanwhile, they are kept beside it
+/// under a name of their own. Returns where they are now.
+fn restore_staging(claim: &Path, staging: &Path) -> std::io::Result<PathBuf> {
+    if link_no_replace(claim, staging)? {
+        let _ = std::fs::remove_file(claim);
+        return Ok(staging.to_path_buf());
+    }
+    let name = staging.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let aside = staging.with_file_name(format!("{name}-failed-{}.pdf", uuid::Uuid::new_v4().simple()));
+    move_file(claim, &aside)?;
+    Ok(aside)
 }
 
 /// `shutil.move`.
@@ -2142,7 +2683,8 @@ pub(crate) struct TempDir {
 /// ([`TempDir`]: `paperless-ngx<32 hex>` for the working copy, `tmp<32 hex>` for parser intermediate files)
 /// and that are older than `older_than` (no running ingestion can still use them: the
 /// task has a hard time limit). Upload spool (`tmp` + 8 characters) and mail spool
-/// (`paperless-mail-…`) belong to enqueued tasks and stay. Returns the number of deleted folders.
+/// (`paperless-mail-…`) belong to enqueued tasks and stay here; [`sweep_stale_spools`] removes
+/// them only once no task names them any more. Returns the number of deleted folders.
 pub fn sweep_stale_scratch(scratch_dir: &Path, older_than: Duration) -> usize {
     let Ok(rd) = std::fs::read_dir(scratch_dir) else { return 0 };
     let now = SystemTime::now();
@@ -2170,12 +2712,119 @@ fn is_consumer_workdir(name: &str) -> bool {
     rest.is_some_and(|r| r.len() == 32 && r.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Background loop for [`sweep_stale_scratch`]: at startup and then hourly.
-pub async fn scratch_sweeper(scratch_dir: PathBuf, older_than: Duration) {
+/// Background loop for [`sweep_stale_scratch`] and (with a database) [`sweep_stale_spools`]:
+/// at startup and then hourly.
+pub async fn scratch_sweeper(scratch_dir: PathBuf, older_than: Duration, pool: Option<PgPool>) {
     loop {
         let dir = scratch_dir.clone();
         let _ = tokio::task::spawn_blocking(move || sweep_stale_scratch(&dir, older_than)).await;
+        if let Some(pool) = &pool {
+            sweep_stale_spools(pool, &scratch_dir, older_than).await;
+        }
         tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+/// Audit 2026-12 E: an upload or mail spool is never removed before this age, whatever the task
+/// time limit: a task whose retries ran out keeps its file there on purpose ("the file was kept
+/// on the server"), and the operator needs time to pick it up.
+pub const SPOOL_MIN_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Spool entries the server creates for enqueued consume tasks: the upload folder
+/// (`tmp` + 8 of `[a-z0-9_]`, pl-server/pl-scan `mkdtemp`), the mail folder
+/// (`paperless-mail-` + 8 hex) and the mail's `.eml` file (`paperless-mail-` + 8 hex + `.eml`).
+fn is_spool_entry(name: &str, is_dir: bool) -> bool {
+    let tmp8 = |r: &str| r.len() == 8 && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let hex8 = |r: &str| r.len() == 8 && r.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_dir {
+        name.strip_prefix("tmp").is_some_and(tmp8) || name.strip_prefix("paperless-mail-").is_some_and(hex8)
+    } else {
+        name.strip_prefix("paperless-mail-").and_then(|r| r.strip_suffix(".eml")).is_some_and(hex8)
+    }
+}
+
+/// Spool entries directly in `scratch_dir` that are older than `older_than` (never a link: the
+/// entry type is taken without following it).
+fn stale_spool_candidates(scratch_dir: &Path, older_than: Duration) -> Vec<(String, PathBuf, bool)> {
+    let Ok(rd) = std::fs::read_dir(scratch_dir) else { return Vec::new() };
+    let now = SystemTime::now();
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_symlink() || !(t.is_dir() || t.is_file()) {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !is_spool_entry(&name, t.is_dir()) {
+            continue;
+        }
+        let old =
+            e.metadata().and_then(|m| m.modified()).ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= older_than);
+        if old {
+            out.push((name, e.path(), t.is_dir()));
+        }
+    }
+    out
+}
+
+/// Is a spool entry still named by a consume task that is queued (also waiting for a retry) or
+/// running? Checked against the PaperRust queue only.
+const LIVE_TASK_REFERENCES_SQL: &str = "SELECT EXISTS (SELECT 1 FROM paperrust_task_queue \
+    WHERE state IN ('queued', 'running') AND strpos(kwargs::text, $1) > 0)";
+
+/// Audit 2026-12 E: remove upload and mail spool entries that no task will ever read again:
+/// older than the task time limit and [`SPOOL_MIN_AGE`], with the server's own naming pattern,
+/// never through a link, and not named by any queued or running task. Without the PaperRust
+/// queue table, or on any database error, nothing is removed. Returns the number removed.
+pub async fn sweep_stale_spools(pool: &PgPool, scratch_dir: &Path, older_than: Duration) -> usize {
+    let age = older_than.max(SPOOL_MIN_AGE);
+    let dir = scratch_dir.to_path_buf();
+    let candidates = tokio::task::spawn_blocking(move || stale_spool_candidates(&dir, age)).await.unwrap_or_default();
+    if candidates.is_empty() {
+        return 0;
+    }
+    match sqlx::query_scalar::<_, bool>("SELECT to_regclass('paperrust_task_queue') IS NOT NULL").fetch_one(pool).await {
+        Ok(true) => {}
+        _ => return 0,
+    }
+    let mut orphaned = Vec::new();
+    for (name, path, is_dir) in candidates {
+        match sqlx::query_scalar::<_, bool>(LIVE_TASK_REFERENCES_SQL).bind(&name).fetch_one(pool).await {
+            Ok(false) => orphaned.push((path, is_dir)),
+            Ok(true) => {}
+            Err(e) => {
+                tracing::debug!(target: "paperless.consumer", "spool sweep skipped: {e}");
+                return 0;
+            }
+        }
+    }
+    let n = tokio::task::spawn_blocking(move || {
+        orphaned
+            .iter()
+            .filter(|(p, is_dir)| if *is_dir { std::fs::remove_dir_all(p).is_ok() } else { std::fs::remove_file(p).is_ok() })
+            .count()
+    })
+    .await
+    .unwrap_or(0);
+    if n > 0 {
+        tracing::info!(target: "paperless.consumer", "Removed {n} orphaned upload/mail spool entr(y/ies) from {}", scratch_dir.display());
+    }
+    n
+}
+
+/// Prefix of the spool folder for the parts of a barcode split (`SCRATCH_DIR/<prefix>…/`).
+pub const SPLIT_SPOOL_PREFIX: &str = "paperless-barcode-split-";
+
+/// Spool folder for the parts of the split done by task `task_id` (PR-018): the same folder on
+/// every delivery of the task.
+fn split_spool_dir(scratch_dir: &Path, task_id: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(scratch_dir)?;
+    let safe: String = task_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let path = absolute(scratch_dir).join(format!("{SPLIT_SPOOL_PREFIX}{safe}"));
+    match create_private_dir(&path) {
+        Ok(()) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(path),
+        Err(e) => Err(e),
     }
 }
 
@@ -2183,7 +2832,8 @@ pub fn cleanup_upload_spool(scratch_dir: &Path, original: &Path) {
     let Some(dir) = original.parent() else { return };
     let is_spool = dir.file_name().is_some_and(|n| {
         let n = n.to_string_lossy();
-        n.starts_with("tmp") || n.starts_with("paperless-mail-")
+        // PR-018: also the parts of a barcode split (their folder was never removed before)
+        n.starts_with("tmp") || n.starts_with("paperless-mail-") || n.starts_with(SPLIT_SPOOL_PREFIX)
     }) && dir.parent().is_some_and(|p| same_dir(p, scratch_dir));
     if !is_spool {
         return;
@@ -2361,6 +3011,47 @@ const RETRYABLE_MARK: &str = "[retryable] ";
 
 /// Failure of `store_all`: an error text (40P01/40001 marked with [`RETRYABLE_MARK`]) or a
 /// uniqueness conflict found by `claim_unique` (reported like the preflight/ASN plugins).
+/// Task result when the user who queued a new version lost the right to add it (audit PR-222).
+pub const MSG_VERSION_ACTOR_DENIED: &str =
+    "The user who requested this version is no longer allowed to change the document; the version was not added.";
+
+/// What decides whether a user-queued version may still be attached (audit PR-222).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VersionActor {
+    /// the account still exists
+    exists: bool,
+    /// `user.has_perm("documents.change_document")` (false for an inactive account)
+    model_perm: bool,
+    /// root is unowned, owned by the user or shared with change rights (always true for a superuser)
+    object_perm: bool,
+}
+
+impl VersionActor {
+    fn allowed(self) -> bool {
+        self.exists && self.model_perm && self.object_perm
+    }
+}
+
+/// Audit PR-222: may `actor_id` change the root document `root_id` right now? Same rule as the
+/// API paths that queue versions (`documents.change_document` + owner-aware object permission,
+/// `has_perms_owner_aware`), evaluated on `conn`.
+async fn version_actor_allowed(conn: &mut PgConnection, actor_id: i64, root_id: i64) -> Result<bool, sqlx::Error> {
+    let Some(user) = pl_authz::user::load_user_by_id(&mut *conn, actor_id).await? else {
+        return Ok(VersionActor { exists: false, model_perm: false, object_perm: false }.allowed());
+    };
+    let model_perm = user.has_perm("documents.change_document");
+    if !model_perm {
+        return Ok(VersionActor { exists: true, model_perm, object_perm: false }.allowed());
+    }
+    let permitted = pl_authz::objects::permitted_document_ids(Some(&user), "change_document", false);
+    let q = Query::select().expr(Expr::val(root_id).in_subquery(permitted)).to_owned();
+    let object_perm: bool = match db::fetch_optional(conn, &q).await? {
+        Some(r) => sqlx::Row::try_get::<Option<bool>, _>(&r, 0)?.unwrap_or(false),
+        None => false,
+    };
+    Ok(VersionActor { exists: true, model_perm, object_perm }.allowed())
+}
+
 #[derive(Debug)]
 enum StoreFail {
     Error(String),
@@ -2448,6 +3139,55 @@ pub async fn record_task_document(conn: &mut PgConnection, task_id: &str, doc_id
     Ok(())
 }
 
+/// Key in `paperrust_task_queue.headers`: follow-up tasks to queue after the commit of the
+/// document (PR-017, list of [`workflows::PostCommitTask`]). Set in the ingestion transaction.
+pub const TASK_POST_HEADER: &str = "paperrust_post_tasks";
+/// Key in `paperrust_task_queue.headers`: state of the post-consume script of this task (PR-017).
+pub const TASK_SCRIPT_HEADER: &str = "paperrust_post_script";
+const SCRIPT_STARTED: &str = "started";
+const SCRIPT_DONE: &str = "done";
+
+/// Sets header `key` of the task `task_id` (without a queue table: nothing).
+async fn set_task_header(conn: &mut PgConnection, task_id: &str, key: &str, value: &Value) -> Result<(), sqlx::Error> {
+    if !task_queue_exists(conn).await? {
+        return Ok(());
+    }
+    sqlx::query("UPDATE paperrust_task_queue SET headers = headers || jsonb_build_object($2::text, $3::jsonb) WHERE task_id = $1")
+        .bind(task_id)
+        .bind(key)
+        .bind(sqlx::types::Json(value))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Header `key` of the task `task_id` (`None`: no queue table, no such task or header).
+async fn task_header(pool: &PgPool, task_id: &str, key: &str) -> Result<Option<Value>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    if !task_queue_exists(&mut conn).await? {
+        return Ok(None);
+    }
+    let v: Option<Option<sqlx::types::Json<Value>>> =
+        sqlx::query_scalar("SELECT headers -> $2 FROM paperrust_task_queue WHERE task_id = $1").bind(task_id).bind(key).fetch_optional(&mut *conn).await?;
+    Ok(v.flatten().map(|j| j.0).filter(|v| !v.is_null()))
+}
+
+/// Whether a task with this id is known (still in the queue table, or with a task record).
+/// Without a queue table: `false`.
+async fn task_known(pool: &PgPool, task_id: &str) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    if !task_queue_exists(&mut conn).await? {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM paperrust_task_queue WHERE task_id = $1) \
+         OR EXISTS (SELECT 1 FROM documents_paperlesstask WHERE task_id = $1)",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *conn)
+    .await
+}
+
 /// Document that an earlier delivery of the task `task_id` has already saved (and that still
 /// exists, also in the trash).
 pub async fn task_document(pool: &PgPool, task_id: &str) -> Result<Option<i64>, sqlx::Error> {
@@ -2463,6 +3203,128 @@ pub async fn task_document(pool: &PgPool, task_id: &str) -> Result<Option<i64>, 
     .fetch_optional(&mut *conn)
     .await?;
     Ok(id.map(i64::from))
+}
+
+/// Checksums under which document `doc_id` counts as "this file": the stored `checksum` and, for a
+/// shrunk original, the delivered file's checksum (`paperrust_source_checksum`).
+async fn stored_checksums(pool: &PgPool, doc_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    crate::source_checksum::ensure_pool(pool).await?;
+    let id = i32::try_from(doc_id).map_err(|e| sqlx::Error::Protocol(format!("document id {doc_id}: {e}")))?;
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT d.checksum, s.checksum FROM documents_document d \
+         LEFT JOIN paperrust_source_checksum s ON s.document_id = d.id WHERE d.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(a, b)| a.into_iter().chain(b).filter(|c| !c.is_empty()).collect()).unwrap_or_default())
+}
+
+/// What to do with the input path of a redelivered task whose document is already stored.
+#[derive(Debug, PartialEq, Eq)]
+enum RedeliveredOriginal {
+    /// Same bytes as the stored document: the leftover original, delete it.
+    Delete,
+    /// No file at the path (any more).
+    Missing,
+    /// Different or unknown content: keep it (reason for the log).
+    Keep(String),
+}
+
+/// Compares the file at `path` (SHA-256, as [`compute_checksum`] / `documents_document.checksum`)
+/// with the stored checksums. Without a known checksum nothing is deleted.
+fn redelivered_original_action(path: &Path, stored: &[String]) -> RedeliveredOriginal {
+    if !path.is_file() {
+        return RedeliveredOriginal::Missing;
+    }
+    if stored.is_empty() {
+        return RedeliveredOriginal::Keep("checksum of the stored document unknown".into());
+    }
+    match compute_checksum(path) {
+        Ok(c) if stored.iter().any(|s| s.eq_ignore_ascii_case(&c)) => RedeliveredOriginal::Delete,
+        Ok(_) => RedeliveredOriginal::Keep("content differs from the stored document".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RedeliveredOriginal::Missing,
+        Err(e) => RedeliveredOriginal::Keep(format!("could not read it ({e})")),
+    }
+}
+
+/// Size and modification time of the input file when its working copy is made (PR-208).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let m = std::fs::symlink_metadata(path).ok()?;
+        Some(Self { len: m.len(), modified: m.modified().ok() })
+    }
+}
+
+/// What to do with the input path after the document is stored (PR-208, PR-014): delete it only
+/// if it still is the regular file that was consumed - same size and modification time as when
+/// the working copy was made and the bytes of the preflight checksum. A link is never followed.
+fn consumed_original_action(path: &Path, stamp: Option<&FileStamp>, checksum: Option<&str>) -> RedeliveredOriginal {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RedeliveredOriginal::Missing,
+        Err(e) => return RedeliveredOriginal::Keep(format!("could not read it ({e})")),
+    };
+    if !meta.file_type().is_file() {
+        return RedeliveredOriginal::Keep("it is not a regular file".into());
+    }
+    if let Some(s) = stamp
+        && (meta.len() != s.len || meta.modified().ok() != s.modified)
+    {
+        return RedeliveredOriginal::Keep("it was replaced or changed during processing".into());
+    }
+    let Some(sum) = checksum else {
+        return if stamp.is_some() {
+            RedeliveredOriginal::Delete
+        } else {
+            RedeliveredOriginal::Keep("identity of the consumed file unknown".into())
+        };
+    };
+    match compute_checksum(path) {
+        Ok(c) if c.eq_ignore_ascii_case(sum) => RedeliveredOriginal::Delete,
+        Ok(_) => RedeliveredOriginal::Keep("its content differs from the consumed file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RedeliveredOriginal::Missing,
+        Err(e) => RedeliveredOriginal::Keep(format!("could not read it ({e})")),
+    }
+}
+
+/// Outcome of one noted file of an unsaved earlier attempt (see [`Consumer::resolve_pending_files`]).
+#[derive(Debug)]
+enum PendingCheck {
+    /// A stored document refers to the file: keep the file, drop it from the note.
+    Referenced,
+    /// No document refers to it: delete it.
+    Unreferenced,
+    /// The reference check failed: keep file and note entry for a later delivery.
+    Unknown,
+}
+
+/// Deletes the unreferenced noted files. Returns (number really deleted, entries that must stay in
+/// the note for a later retry: failed reference checks and failed deletions).
+fn remove_unreferenced(entries: &[(String, PendingCheck)]) -> (usize, Vec<String>) {
+    let mut removed = 0;
+    let mut remaining = Vec::new();
+    for (f, check) in entries {
+        match check {
+            PendingCheck::Referenced => {}
+            PendingCheck::Unknown => remaining.push(f.clone()),
+            PendingCheck::Unreferenced => match std::fs::remove_file(f) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(target: "paperless.consumer", "Could not remove noted file {f}: {e}");
+                    remaining.push(f.clone());
+                }
+            },
+        }
+    }
+    (removed, remaining)
 }
 
 /// Options of the deferred index task (`index_document` with countdown).
@@ -2502,8 +3364,241 @@ pub(crate) async fn retry_schedule_index(q: Arc<dyn pl_queue::TaskQueue>, target
     false
 }
 
+/// PaperRust: merges checked AI results into the content (see [`Consumer::apply_vision`]). Returns the
+/// transcript entries (statuses adjusted: line texts not found in the page text and whole-page texts
+/// that could not be placed become `Skipped`) and the new content if any AI text went into it.
+fn merge_vision_result(
+    lines: Option<&pl_ocr::uncertain::LinesFile>,
+    items: &[pl_core::vision::ItemResult],
+    pages: usize,
+) -> (Vec<pl_core::vision::TranscriptEntry>, Option<String>) {
+    use pl_core::vision::{ItemStatus, TranscriptEntry};
+    use std::collections::BTreeMap;
+    let mut new_text: Option<String> = None;
+    let page_lines = |p: usize| lines.and_then(|f| f.pages.get(p.wrapping_sub(1))).and_then(Option::as_ref);
+    let mut entries: Vec<TranscriptEntry> = items
+        .iter()
+        .map(|it| {
+            let pl = page_lines(it.page);
+            let line = it.line.and_then(|j| pl.and_then(|p| p.lines.get(j)));
+            TranscriptEntry {
+                page: it.page,
+                line: it.line,
+                bbox: line.map(|l| l.bbox),
+                ocr_text: match (it.line, line) {
+                    (Some(_), Some(l)) => l.text.clone(),
+                    (Some(_), None) => String::new(),
+                    (None, _) => pl.map(|p| p.text.clone()).unwrap_or_default(),
+                },
+                ai_text: it.text.clone(),
+                status: it.status,
+            }
+        })
+        .collect();
+    let mut page_ai: BTreeMap<usize, String> = BTreeMap::new();
+    let mut line_ai: BTreeMap<usize, Vec<(String, String)>> = BTreeMap::new();
+    let mut line_idx: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut order: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].status == ItemStatus::Accepted).collect();
+    order.sort_by_key(|&i| (entries[i].page, entries[i].line));
+    for i in order {
+        let e = &entries[i];
+        match e.line {
+            None => {
+                page_ai.insert(e.page, e.ai_text.clone());
+            }
+            Some(_) => {
+                line_ai.entry(e.page).or_default().push((e.ocr_text.clone(), e.ai_text.clone()));
+                line_idx.entry(e.page).or_default().push(i);
+            }
+        }
+    }
+    let merged = lines.and_then(|f| pl_ocr::uncertain::merge_content(f, &page_ai, &line_ai));
+    match merged {
+        Some((content, applied)) => {
+            // line replacements whose OCR text was not found in the page text did not go in
+            let applied: std::collections::BTreeSet<usize> =
+                applied.into_iter().filter_map(|(p, j)| line_idx.get(&p).and_then(|v| v.get(j)).copied()).collect();
+            for v in line_idx.values() {
+                for &i in v {
+                    if !applied.contains(&i) {
+                        entries[i].status = ItemStatus::Skipped;
+                    }
+                }
+            }
+            if entries.iter().any(|e| e.status == ItemStatus::Accepted) {
+                new_text = Some(content);
+            }
+        }
+        None => {
+            // no per-page classic text: whole-page texts only if every page was read
+            let complete = (1..=pages).all(|p| page_ai.contains_key(&p)) && line_ai.is_empty();
+            if complete {
+                new_text = Some(page_ai.values().cloned().collect::<Vec<_>>().join("\n\n"));
+            } else {
+                for e in entries.iter_mut().filter(|e| e.status == ItemStatus::Accepted) {
+                    e.status = ItemStatus::Skipped;
+                }
+            }
+        }
+    }
+    if !entries.iter().any(|e| e.status == ItemStatus::Accepted) {
+        new_text = None;
+    }
+    (entries, new_text)
+}
+
 #[cfg(test)]
 mod tests {
+    /// Audit PR-262: the folder rights of the uploader are part of the one filing statement; the
+    /// statement keeps its only row lock (`FOR KEY SHARE` on the folder).
+    #[test]
+    fn folder_filing_rechecks_the_uploader() {
+        use super::{FolderRights, assign_folder_sql, folder_rights};
+        let user = |active: bool, superuser: bool, perms: &[&str]| pl_authz::user::User {
+            id: 7,
+            username: "u".into(),
+            password: String::new(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: String::new(),
+            is_active: active,
+            is_staff: false,
+            is_superuser: superuser,
+            last_login: None,
+            date_joined: chrono::Utc::now(),
+            groups: vec![3, 5],
+            permissions: perms.iter().map(|p| (*p).to_string()).collect(),
+        };
+        let both = ["documents.view_document", "documents.change_document"];
+        assert_eq!(folder_rights(&user(false, false, &both)), FolderRights::Refused, "inactive");
+        assert_eq!(folder_rights(&user(false, true, &both)), FolderRights::Refused, "inactive superuser");
+        assert_eq!(folder_rights(&user(true, false, &["documents.view_document"])), FolderRights::Refused, "may not organize");
+        assert_eq!(folder_rights(&user(true, false, &["documents.change_document"])), FolderRights::Refused);
+        assert_eq!(folder_rights(&user(true, true, &[])), FolderRights::All);
+        let shared = folder_rights(&user(true, false, &both));
+        assert_eq!(shared, FolderRights::Shared { user_id: 7, subjects: vec![7, -3, -5] });
+
+        let plain = assign_folder_sql(&FolderRights::Unchecked);
+        assert!(plain.contains("WHERE f.id = $2 FOR KEY SHARE ON CONFLICT"), "unchanged without a user");
+        assert_eq!(plain, assign_folder_sql(&FolderRights::All));
+        let sql = assign_folder_sql(&shared);
+        assert!(sql.contains("f.owner_id = 7 OR f.owner_id IS NULL"));
+        assert!(sql.contains("ANY(ARRAY[7,-3,-5]::int8[]) AND pfg.perms & 1 <> 0"));
+        assert!(sql.contains("pfg.perms & 2 <> 0"));
+        for q in [&plain, &sql] {
+            assert_eq!(q.matches("FOR KEY SHARE").count(), 1);
+            assert!(!q.contains("FOR UPDATE") && !q.contains("FOR SHARE") && !q.contains("advisory"));
+        }
+        assert!(assign_folder_sql(&FolderRights::Refused).contains("AND FALSE"));
+    }
+
+    /// Audit PR-222: a user-queued version is attached only while the account exists, has
+    /// `documents.change_document` (never for an inactive account) and may change the root.
+    #[test]
+    fn version_actor_needs_account_model_and_object_permission() {
+        use super::{MSG_VERSION_ACTOR_DENIED, VersionActor};
+        let ok = VersionActor { exists: true, model_perm: true, object_perm: true };
+        assert!(ok.allowed());
+        assert!(!VersionActor { exists: false, ..ok }.allowed(), "deleted account");
+        assert!(!VersionActor { model_perm: false, ..ok }.allowed(), "inactive or permission withdrawn");
+        assert!(!VersionActor { object_perm: false, ..ok }.allowed(), "owner changed or share withdrawn");
+        assert!(MSG_VERSION_ACTOR_DENIED.contains("not added"));
+    }
+
+    // --- PaperRust: KI-Abschrift merge (merge_vision_result) ---------------------------------------
+    fn vision_lines() -> pl_ocr::uncertain::LinesFile {
+        use pl_ocr::uncertain::{LinesFile, OcrLine, PageLines};
+        let line = |t: &str, conf: f32, y: f32| OcrLine { text: t.into(), bbox: [10.0, y, 300.0, y + 30.0], conf, chars: t.len() };
+        let p1 = PageLines {
+            width: 1000,
+            height: 1400,
+            text: "Sehr geehrte Damen und Herren
+Bifte anrufen!
+"
+            .into(),
+            lines: vec![line("Sehr geehrte Damen und Herren", 95.0, 100.0), line("Bifte anrufen!", 20.0, 200.0)],
+            has_confidence: true,
+        };
+        let p2 = PageLines {
+            width: 1000,
+            height: 1400,
+            text: "Eirkaufe
+"
+            .into(),
+            lines: vec![line("Eirkaufe", 15.0, 100.0)],
+            has_confidence: true,
+        };
+        LinesFile { version: 1, engine: "tesseract".into(), pages: vec![Some(p1), Some(p2)] }
+    }
+
+    fn item(page: usize, line: Option<usize>, status: pl_core::vision::ItemStatus, text: &str) -> pl_core::vision::ItemResult {
+        pl_core::vision::ItemResult { page, line, status, text: text.into() }
+    }
+
+    #[test]
+    fn vision_merge_lines_and_pages() {
+        use pl_core::vision::ItemStatus::*;
+        let f = vision_lines();
+        let items = [item(1, Some(1), Accepted, "Bitte anrufen!"), item(2, None, Accepted, "Einkaufen")];
+        let (entries, text) = merge_vision_result(Some(&f), &items, 2);
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "Sehr geehrte Damen und Herren
+Bitte anrufen!
+
+Einkaufen"
+            )
+        );
+        // the original OCR line is kept in the transcript
+        assert_eq!(entries[0].ocr_text, "Bifte anrufen!");
+        assert_eq!(entries[0].bbox, Some([10.0, 200.0, 300.0, 230.0]));
+        assert_eq!(
+            entries[1].ocr_text,
+            "Eirkaufe
+"
+        );
+    }
+
+    #[test]
+    fn vision_merge_keeps_ocr_on_loop() {
+        use pl_core::vision::ItemStatus::*;
+        let f = vision_lines();
+        // page 2 looped → classic text of page 2 stays; nothing accepted → content unchanged
+        let (entries, text) = merge_vision_result(Some(&f), &[item(2, None, Loop, "Eink")], 2);
+        assert_eq!(text, None);
+        assert_eq!(entries[0].status, Loop);
+        // a line whose OCR text is not in the page text is not applied (status skipped)
+        let mut g = vision_lines();
+        if let Some(Some(p)) = g.pages.get_mut(0) {
+            p.text = "anderer Text".into();
+        }
+        let (entries, text) = merge_vision_result(Some(&g), &[item(1, Some(1), Accepted, "Bitte anrufen!")], 2);
+        assert_eq!(text, None);
+        assert_eq!(entries[0].status, Skipped);
+    }
+
+    #[test]
+    fn vision_merge_without_line_data() {
+        use pl_core::vision::ItemStatus::*;
+        // all pages read → AI text replaces the content (previous behavior)
+        let items = [item(1, None, Accepted, "Seite eins"), item(2, None, Accepted, "Seite zwei")];
+        let (_, text) = merge_vision_result(None, &items, 2);
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "Seite eins
+
+Seite zwei"
+            )
+        );
+        // one page missing (limit/loop) → classic text stays for the whole document
+        let items = [item(1, None, Accepted, "Seite eins"), item(2, None, Skipped, "")];
+        let (entries, text) = merge_vision_result(None, &items, 2);
+        assert_eq!(text, None);
+        assert_eq!(entries[0].status, Skipped);
+    }
+
     use super::*;
 
     /// Queue that rejects the first `fail` calls like a dropped DB.
@@ -2615,6 +3710,39 @@ mod tests {
         assert!(!is_consumer_workdir("tmp3fou57zi"));
     }
 
+    /// Audit 2026-12 E: only the server's own spool names, only old ones, never a link.
+    #[test]
+    fn stale_spool_candidates_follow_the_rules() {
+        assert!(is_spool_entry("tmpab12cd_4", true));
+        assert!(is_spool_entry("paperless-mail-0a1b2c3d", true));
+        assert!(is_spool_entry("paperless-mail-0a1b2c3d.eml", false));
+        assert!(!is_spool_entry("paperless-mail-0a1b2c3d.eml", true));
+        assert!(!is_spool_entry("tmpab12cd34", false));
+        assert!(!is_spool_entry("tmpAB12CD34", true));
+        assert!(!is_spool_entry(&format!("tmp{}", "a".repeat(32)), true));
+        assert!(!is_spool_entry("paperrust-bundle-0123456789abcdef", true));
+        assert!(!is_spool_entry("paperless-mail-xyz", true));
+        let d = tempfile::tempdir().unwrap();
+        let s = d.path();
+        std::fs::create_dir_all(s.join("tmpab12cd34")).unwrap();
+        std::fs::create_dir_all(s.join("paperless-mail-0a1b2c3d")).unwrap();
+        std::fs::write(s.join("paperless-mail-0a1b2c3d.eml"), b"x").unwrap();
+        std::fs::create_dir_all(s.join("other")).unwrap();
+        // fresh: nothing
+        assert!(stale_spool_candidates(s, Duration::from_secs(3600)).is_empty());
+        let mut names: Vec<String> = stale_spool_candidates(s, Duration::ZERO).into_iter().map(|c| c.0).collect();
+        names.sort();
+        assert_eq!(names, ["paperless-mail-0a1b2c3d", "paperless-mail-0a1b2c3d.eml", "tmpab12cd34"]);
+        #[cfg(unix)]
+        {
+            let target = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(target.path(), s.join("tmpzz99yy88")).unwrap();
+            assert!(!stale_spool_candidates(s, Duration::ZERO).iter().any(|c| c.0 == "tmpzz99yy88"));
+        }
+        assert!(SPOOL_MIN_AGE >= Duration::from_secs(7 * 24 * 3600));
+        assert!(LIVE_TASK_REFERENCES_SQL.contains("state IN ('queued', 'running')"));
+    }
+
     /// tests/chaos C1/C4: which errors count as transient (keep file, retry).
     #[test]
     fn transient_failure_texts() {
@@ -2637,6 +3765,23 @@ mod tests {
         let m = store_err(std::io::Error::from(std::io::ErrorKind::StorageFull));
         assert!(m.starts_with(STORAGE_MARK));
         assert!(store_err(std::io::Error::from(std::io::ErrorKind::NotFound)).find(STORAGE_MARK).is_none());
+    }
+
+    /// verification/lean Consumer C-1: an ASN the `integer` column cannot hold is refused by the
+    /// range check, so the later narrowing to `i32` is always exact.
+    #[test]
+    fn asn_range_ends_at_the_storable_maximum() {
+        assert_eq!(asn_out_of_range(0), None);
+        assert_eq!(asn_out_of_range(ASN_MAX_STORABLE), None);
+        assert_eq!(asn_out_of_range(ASN_MAX_STORABLE + 1), Some(ASN_MAX_STORABLE));
+        assert_eq!(asn_out_of_range(ASN_MAX), Some(ASN_MAX_STORABLE));
+        // outside upstream's own bounds: upstream's text
+        assert_eq!(asn_out_of_range(ASN_MAX + 1), Some(ASN_MAX));
+        assert_eq!(asn_out_of_range(-1), Some(ASN_MAX));
+        for asn in [0, 1, 987_654, ASN_MAX_STORABLE] {
+            assert_eq!(asn_out_of_range(asn), None);
+            assert_eq!(i64::from(asn as i32), asn);
+        }
     }
 
     #[test]
@@ -2688,6 +3833,152 @@ mod tests {
         assert_eq!(rename_paths(o, "..\\x.pdf", "y.pdf").is_none(), cfg!(windows));
     }
 
+    /// PR-208: after storing, the input path is deleted only if it still holds the consumed file.
+    #[test]
+    fn consumed_original_deleted_only_if_unchanged() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("scan.pdf");
+        std::fs::write(&f, b"first document").unwrap();
+        let stamp = FileStamp::of(&f);
+        let sum = compute_checksum(&f).unwrap();
+        assert_eq!(consumed_original_action(&f, stamp.as_ref(), Some(&sum)), RedeliveredOriginal::Delete);
+        assert_eq!(consumed_original_action(&f, stamp.as_ref(), None), RedeliveredOriginal::Delete);
+        assert!(matches!(consumed_original_action(&f, None, None), RedeliveredOriginal::Keep(_)), "identity unknown: keep");
+        // the scanner reuses the name for the next document (other size)
+        std::fs::write(&f, b"second document, longer").unwrap();
+        assert!(matches!(consumed_original_action(&f, stamp.as_ref(), Some(&sum)), RedeliveredOriginal::Keep(_)));
+        // same size and time, other bytes: the checksum decides
+        let stamp2 = FileStamp::of(&f);
+        assert!(matches!(consumed_original_action(&f, stamp2.as_ref(), Some(&sum)), RedeliveredOriginal::Keep(_)));
+        assert!(f.is_file(), "the decision itself never deletes");
+        assert_eq!(consumed_original_action(&t.path().join("gone.pdf"), stamp.as_ref(), Some(&sum)), RedeliveredOriginal::Missing);
+        // a folder (stands for anything that is not a regular file) is never deleted
+        assert!(matches!(consumed_original_action(t.path(), None, None), RedeliveredOriginal::Keep(_)));
+    }
+
+    /// PR-014: a link at the input path is not followed when deciding about deletion.
+    #[cfg(unix)]
+    #[test]
+    fn consumed_original_never_follows_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside.pdf");
+        std::fs::write(&outside, b"external").unwrap();
+        let link = t.path().join("scan.pdf");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let sum = compute_checksum(&outside).unwrap();
+        assert!(matches!(consumed_original_action(&link, None, Some(&sum)), RedeliveredOriginal::Keep(_)));
+        assert!(outside.is_file());
+    }
+
+    /// PR-227: write errors of the working folder count as failure of the surroundings (input
+    /// kept, task retried); an error of the single input file does not.
+    #[test]
+    fn work_folder_errors_keep_the_input() {
+        let full = work_err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert!(is_infrastructure_text(&full.to_string()), "{full}");
+        let denied = work_err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(is_infrastructure_text(&denied.to_string()));
+        let missing = work_err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(!is_infrastructure_text(&missing.to_string()));
+        // text-only stages (parser/OCR/thumbnail)
+        assert!(is_infrastructure_text("doc.pdf: Error occurred while consuming document doc.pdf: No space left on device (os error 28)"));
+        assert!(is_infrastructure_text("There is not enough space on the disk."));
+        assert!(!is_infrastructure_text("doc.pdf: Unsupported mime type application/x-foo"));
+        assert!(!is_infrastructure_text("doc.pdf: PDF is encrypted"));
+        assert!(is_infrastructure_text(&format!("x: {MSG_STORAGE_FAILED}: denied")));
+    }
+
+    /// PR-228: a copy that fails halfway leaves no `.part` file and does not touch the target.
+    #[test]
+    fn failed_atomic_write_leaves_no_part_file() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src.pdf");
+        std::fs::write(&src, b"new").unwrap();
+        let dir = t.path().join("media");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("doc.pdf");
+        std::fs::write(&target, b"existing").unwrap();
+        let tmp = dir.join(".doc.pdf.1.part");
+        let r = write_atomic_via(&src, &tmp, &target, |_, t| {
+            std::fs::write(t, b"ne")?;
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        });
+        assert!(r.is_err());
+        assert!(!tmp.exists(), "partial copy removed");
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // and the normal way still replaces the target
+        let mut w = Vec::new();
+        write_atomic(&src, &target, &mut w).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// PR-016: one staging file per source folder; it is taken or placed by exactly one task.
+    #[test]
+    fn collate_staging_is_per_folder_and_never_overwritten() {
+        let t = tempfile::tempdir().unwrap();
+        let scratch = t.path().join("scratch");
+        let a = collate_staging_path(&scratch, &t.path().join("consume/a/double-sided/scan.pdf"));
+        let a2 = collate_staging_path(&scratch, &t.path().join("consume/a/double-sided/other.pdf"));
+        let b = collate_staging_path(&scratch, &t.path().join("consume/b/double-sided/scan.pdf"));
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert_eq!(a.parent().unwrap(), scratch);
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("double-sided-staging-"));
+        let first = t.path().join("first.pdf");
+        let second = t.path().join("second.pdf");
+        std::fs::write(&first, b"odd pages of scan 1").unwrap();
+        std::fs::write(&second, b"odd pages of scan 2").unwrap();
+        assert!(place_staging(&first, &a).unwrap());
+        assert!(!place_staging(&second, &a).unwrap(), "an existing staging file is not replaced");
+        assert_eq!(std::fs::read(&a).unwrap(), b"odd pages of scan 1");
+        assert!(first.is_file() && second.is_file(), "the inputs are left to the caller");
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1, "no temporary file left");
+        // taking it over is a rename: the second taker finds nothing
+        let claim1 = t.path().join("claim1.pdf");
+        assert!(std::fs::rename(&a, &claim1).is_ok());
+        assert_eq!(std::fs::rename(&a, t.path().join("claim2.pdf")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// PR-015: after a failed collation the odd pages are back in the staging file; if another
+    /// scan took its place meanwhile, they are kept beside it.
+    #[test]
+    fn failed_collation_keeps_the_first_half() {
+        let t = tempfile::tempdir().unwrap();
+        let staging = t.path().join("double-sided-staging-00.pdf");
+        let claim = t.path().join("claim.pdf");
+        std::fs::write(&claim, b"odd pages").unwrap();
+        assert_eq!(restore_staging(&claim, &staging).unwrap(), staging);
+        assert_eq!(std::fs::read(&staging).unwrap(), b"odd pages");
+        assert!(!claim.exists());
+        // staging taken by a newer scan
+        std::fs::write(&claim, b"older odd pages").unwrap();
+        let aside = restore_staging(&claim, &staging).unwrap();
+        assert_ne!(aside, staging);
+        assert_eq!(std::fs::read(&aside).unwrap(), b"older odd pages");
+        assert_eq!(std::fs::read(&staging).unwrap(), b"odd pages");
+    }
+
+    /// PR-018: the spool folder of a split is the same on every delivery of the task and is
+    /// cleaned up like the other spool folders once its part is processed.
+    #[test]
+    fn split_spool_is_stable_per_task_and_cleaned() {
+        let t = tempfile::tempdir().unwrap();
+        let scratch = t.path().join("scratch");
+        let d1 = split_spool_dir(&scratch, "7d0c9c1e-aaaa-4000-8000-000000000001").unwrap();
+        let d2 = split_spool_dir(&scratch, "7d0c9c1e-aaaa-4000-8000-000000000001").unwrap();
+        assert_eq!(d1, d2);
+        assert!(d1.is_dir());
+        assert_ne!(d1, split_spool_dir(&scratch, "7d0c9c1e-aaaa-4000-8000-000000000002").unwrap());
+        let evil = split_spool_dir(&scratch, "../../x").unwrap();
+        assert_eq!(evil.parent().unwrap(), d1.parent().unwrap(), "task id cannot leave the scratch folder");
+        let part = d1.join("scan_document_0.pdf");
+        std::fs::write(&part, b"x").unwrap();
+        cleanup_upload_spool(&scratch, &part);
+        assert!(!d1.exists());
+    }
+
     #[test]
     fn checksum_and_atomic_write() {
         let t = tempfile::tempdir().unwrap();
@@ -2701,6 +3992,53 @@ mod tests {
         assert_eq!(w, vec![target.clone()]);
         let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap()).unwrap().collect();
         assert_eq!(leftovers.len(), 1);
+    }
+
+    /// Regression: a redelivered task must not delete a NEW file that meanwhile sits at the same
+    /// inbox path; only the stored document's own bytes may be removed.
+    #[test]
+    fn redelivered_original_deleted_only_on_matching_checksum() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("scan.pdf");
+        std::fs::write(&f, b"abc").unwrap();
+        let same = compute_checksum(&f).unwrap();
+        let other = "0".repeat(64);
+        assert_eq!(redelivered_original_action(&f, std::slice::from_ref(&same)), RedeliveredOriginal::Delete);
+        assert_eq!(redelivered_original_action(&f, &[other.clone(), same.to_uppercase()]), RedeliveredOriginal::Delete);
+        assert!(matches!(redelivered_original_action(&f, std::slice::from_ref(&other)), RedeliveredOriginal::Keep(_)));
+        assert!(matches!(redelivered_original_action(&f, &[]), RedeliveredOriginal::Keep(_)), "unknown checksum: keep");
+        assert_eq!(redelivered_original_action(&t.path().join("gone.pdf"), &[same]), RedeliveredOriginal::Missing);
+        assert!(f.is_file(), "the decision itself never deletes");
+    }
+
+    /// Regression: failed deletions and failed reference checks stay in the note; only real
+    /// deletions are counted.
+    #[test]
+    fn pending_files_only_real_deletions_counted() {
+        let t = tempfile::tempdir().unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let del = t.path().join("del.pdf");
+        std::fs::write(&del, b"x").unwrap();
+        let referenced = t.path().join("ref.pdf");
+        std::fs::write(&referenced, b"x").unwrap();
+        let unknown = t.path().join("unknown.pdf");
+        std::fs::write(&unknown, b"x").unwrap();
+        let missing = t.path().join("missing.pdf");
+        // a non-empty directory cannot be removed with remove_file: stands for a failed delete
+        let undeletable = t.path().join("dir");
+        std::fs::create_dir_all(undeletable.join("inner")).unwrap();
+        let entries = vec![
+            (s(&del), PendingCheck::Unreferenced),
+            (s(&referenced), PendingCheck::Referenced),
+            (s(&unknown), PendingCheck::Unknown),
+            (s(&missing), PendingCheck::Unreferenced),
+            (s(&undeletable), PendingCheck::Unreferenced),
+        ];
+        let (removed, remaining) = remove_unreferenced(&entries);
+        assert_eq!(removed, 1);
+        assert_eq!(remaining, vec![s(&unknown), s(&undeletable)]);
+        assert!(!del.exists());
+        assert!(referenced.exists() && unknown.exists() && undeletable.exists());
     }
 
     #[test]

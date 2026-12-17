@@ -15,6 +15,7 @@ pub mod collate;
 pub mod consumer;
 pub mod data;
 pub mod db;
+pub mod diskspace;
 pub mod docops;
 pub mod files;
 pub mod lookup;
@@ -31,6 +32,8 @@ pub mod signals;
 /// PaperRust: checksum of the delivered file when a shrunk copy is stored (duplicate check).
 pub mod source_checksum;
 pub mod stages;
+/// PaperRust: system notes of ingestion (incomplete search text after a parser limit).
+pub mod system_note;
 pub mod task;
 pub mod templating;
 pub mod watcher;

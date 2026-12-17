@@ -130,14 +130,20 @@ fn huge_xml_and_deep_nesting_are_rejected() {
     assert!(matches!(p.parse(&xp, xm, &ctx0), Err(pl_parsers::ParseError::Timeout(_))));
 }
 
-/// Uncompressed ZIP without CRC (the reader does not check CRCs).
+/// Uncompressed ZIP with correct sizes and CRC-32 (the reader checks both).
 fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut v = Vec::new();
     let mut cd = Vec::new();
     for (name, data) in entries {
         let off = v.len() as u32;
         let mut h = Vec::new();
-        h.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        let crc = {
+            let mut c = flate2::Crc::new();
+            c.update(data);
+            c.sum().to_le_bytes()
+        };
+        h.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        h.extend_from_slice(&crc);
         h.extend_from_slice(&(data.len() as u32).to_le_bytes());
         h.extend_from_slice(&(data.len() as u32).to_le_bytes());
         h.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -145,7 +151,8 @@ fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         h.extend_from_slice(name.as_bytes());
         v.extend(h);
         v.extend_from_slice(data);
-        cd.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        cd.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        cd.extend_from_slice(&crc);
         cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(name.len() as u16).to_le_bytes());

@@ -189,12 +189,16 @@ Temp-Datei `*-compressed-archive` in `SCRATCH_DIR` an und löscht sie.
    (keine absoluten Pfade, kein `..` über das Basisverzeichnis). Upstream öffnet jeden Pfad.
    Betroffene Dokumente → 404 statt Auslieferung. (Sicherheitshärtung, upstream-Daten sind
    normal nie so.)
+   Seit 2026-12-11 (Lean-Befund Files F-1) gilt das auch für `ShareLinkBundle.file_path`: ein Name
+   mit `..`-, Wurzel- oder Laufwerksteil → 503, auch wenn er (wie `sub/../a.zip`) im Verzeichnis
+   bliebe; upstream löst solche Namen auf. Vorher ließ die Prüfung `..` durch, wenn das Ziel sich
+   nicht auflösen ließ (Datei fehlt). Der Paket-Aufbau schreibt nie solche Namen.
 2. **Nicht-numerische `{id}`:** 404 `{"detail":"Not found."}`; upstream 500 (`ValueError`).
 3. **ZIP-Bytes:** Eintragsnamen, Inhalte, Reihenfolge und Kompressionsart wie upstream; Byte-Layout
-   (Zeitstempel-Kodierung, Extra-Felder, Versionen) kann abweichen. `compression=bzip2|lzma`
-   (Codecs nicht enthalten, keine der beiden Weboberflächen bietet sie an) → seit 2026-11-20 400
-   `{"compression": ["\"bzip2\" is not supported by PaperRust. Use \"none\" or \"deflated\"."]}`
-   (upstream liefert das ZIP; vorher 404 „nicht unterstützt“). `all=true` läuft über den von pl-server
+   (Zeitstempel-Kodierung, Extra-Felder, Versionen) kann abweichen. `compression=bzip2|lzma` wird seit
+   2026-11-29 wie upstream erzeugt (Audit PR-126; Methode 12 mit Stufe 9 bzw. Methode 14 mit
+   4-Byte-Kopf, Preset 6 und Endemarke wie CPython `zipfile`; vorher 400 „not supported“).
+   `all=true` läuft über den von pl-server
    installierten `SelectionResolver`; fehlt er (Fehlkonfiguration), 500.
 4. **Thumbnail-Last-Modified:** Rust liest die mtime direkt; upstream cached sie 50 min im
    Django-Cache (kann veraltet sein).
@@ -204,9 +208,20 @@ Temp-Datei `*-compressed-archive` in `SCRATCH_DIR` an und löscht sie.
    (`share_i18n.rs`, generiert aus `src/locale/*/LC_MESSAGES/django.po`, nicht-fuzzy) für die aktive Sprache
    (`Accept-Language`/`django_language`-Cookie); ohne Übersetzung Englisch wie Djangos gettext. Vorher bei
    anderer Sprache als Englisch 404 „nicht unterstützt“.
-7. **Conditional vor Objektrecht** (preview/thumb): wie upstream übernommen – ein Nutzer mit
-   globalem `view_document`, aber ohne Objektrecht, erhält bei passendem `If-None-Match` 304
-   (ohne Body). Upstream-Verhalten, bewusst nicht geändert.
+7. **Objektrecht vor Conditional** (preview/thumb, seit 2026-11-27, bewusste Sicherheitsverbesserung
+   gegenüber upstream): upstream (`@method_decorator(condition(etag_func=…, last_modified_func=…))`
+   auf `DocumentViewSet.preview`/`thumb`) berechnet ETag/Last-Modified über
+   `resolve_effective_document_by_pk` **vor** der Objektrechtsprüfung; ein Nutzer mit globalem
+   `view_document`, aber ohne Objektrecht, erhielt so bei passendem `If-None-Match` 304 bzw. bei
+   `If-Match` 412 und an der 403-Antwort die Prüfsumme als `ETag` und `Last-Modified`
+   (Orakel für Existenz/Inhalt). PaperRust prüft zuerst Dokument + Objektrecht
+   (`_resolve_request_and_root_doc`, 404/403), erst danach ETag/Last-Modified und die
+   Vorbedingungen (304/412), dann die Auslieferung (`files.rs::guarded_conditional_view`).
+   Außerdem hängt `conditional::finish` `ETag`/`Last-Modified` nur an 2xx- und 304-Antworten (Django:
+   an jede GET/HEAD-Antwort, auch 403/404/412); `Cache-Control: no-cache` bleibt an zurückgegebenen
+   Antworten wie upstream. Folgen: nicht existierendes Dokument mit `If-Match` → 404 statt 412;
+   403/404/412 ohne Validatoren. Regressionstests `files::tests::refused_request_never_sees_validators_or_304`,
+   `conditional::tests::finish_skips_validators_on_errors`.
 8. **libmagic** (Logo): eigener Sniffer für PNG/JPEG/GIF/WebP/SVG/ICO/BMP, sonst
    `application/octet-stream`; libmagic kann für exotische Dateien andere Typen liefern.
 9. **bulk_download unter Windows (nur Referenz):** upstream öffnet die temporäre ZIP-Datei und
@@ -218,6 +233,59 @@ Temp-Datei `*-compressed-archive` in `SCRATCH_DIR` an und löscht sie.
    Reines Referenz-/Windows-Artefakt; Akzeptanzregel `bulk-download-windows-unlink` vorgeschlagen.
 10. **Kompression/ETag-Schwächung durch GZipMiddleware** (`W/"…"`, kein `Content-Length` bei gzip)
    ist Sache von `pl-server`.
+11. **Aktive Originalformate isoliert** (download/preview/share, seit 2026-11-29, Audit PR-119):
+   upstream liefert das Original mit dem gespeicherten MIME-Typ `inline` unter der Herkunft der
+   Anwendung aus; ein importiertes HTML/XHTML/SVG/XML könnte so Skript mit der Sitzung des
+   Betrachters ausführen. PaperRust hängt an **jede** Dokumentantwort aus `serve_file`, deren Typ
+   nicht `application/pdf` ist, `Content-Security-Policy: sandbox` (ohne `allow-scripts`, ohne
+   `allow-same-origin`): der Browser zeigt die Datei weiter an, aber mit eigener, leerer Herkunft
+   und ohne Skripte/Formulare. PDF bleibt ohne Sandbox (die eingebauten PDF-Betrachter laufen in
+   einer Sandbox nicht); `X-Content-Type-Options: nosniff` setzt pl-server ohnehin an jede Antwort.
+   Gilt auch für öffentliche Freigabelinks. Helfer für andere Crates:
+   `pl_files::docfile::harden_document_response`.
+12. **Validatoren aus der ausgelieferten Version** (preview/thumb, seit 2026-11-29, Audit PR-351/PR-352):
+   upstream bestimmt ETag/Last-Modified über eine eigene Abfrage (`resolve_effective_document_by_pk`)
+   und wählt die Version beim Ausliefern noch einmal; kommt dazwischen eine Version hinzu, passen
+   Kennung und Bytes nicht zusammen. PaperRust wählt das effektive Dokument **einmal** (nach der
+   Rechteprüfung) und nimmt Validatoren und Datei aus genau dieser Zeile; das Thumbnail wird einmal
+   geöffnet, Last-Modified und Bytes stammen vom selben Handle. Folgen: (a) Papierkorb-Dokumente
+   erhalten ebenfalls ETag/Last-Modified (upstream: keine); (b) ungültiges `?version=` → 404 auch
+   mit `If-Match` (upstream 412); (c) **Thumbnail-ETag** = `"<checksum>-<mtime ns hex>-<Größe hex>"`
+   statt nur der Prüfsumme des Originals: ein neu gerendertes Thumbnail (`document_thumbnails`,
+   Reparatur) behielte sonst den alten ETag und Clients bekämen für immer 304; fehlt die
+   Thumbnail-Datei, gibt es keine Validatoren (404).
+13. **Budget für bulk_download** (seit 2026-11-29, Audit PR-120/121/122): upstream begrenzt weder
+   Größe noch Gleichzeitigkeit. PaperRust: höchstens `PAPERRUST_BULK_DOWNLOAD_MAX_PARALLEL`
+   (Standard 2, 1–64, beim ersten Download gelesen) ZIP-Dateien gleichzeitig in `SCRATCH_DIR` (im
+   Aufbau oder im Versand); weitere Anfragen warten bis zu 30 s und erhalten dann **503**
+   `{"detail":"Too many bulk downloads are in progress. Try again later."}` mit `Retry-After: 30`.
+   Summe der Quelldateien je Archiv höchstens `PAPERRUST_BULK_DOWNLOAD_MAX_BYTES` (Standard
+   8 GiB = 8589934592, `0` = unbegrenzt), sonst **400** `{"non_field_errors": ["The selected
+   documents exceed the bulk download limit of <n> bytes (PAPERRUST_BULK_DOWNLOAD_MAX_BYTES). Select
+   fewer documents."]}` – geprüft, bevor etwas geschrieben wird. Die ZIP-Datei wird unter Unix mit
+   Modus `0600` angelegt; bricht die Anfrage ab (auch während des Aufbaus), wird sie auf allen
+   Plattformen gelöscht.
+14. **Logo ohne Konfigurationszeile** (seit 2026-11-29, Audit PR-238): upstream
+   `ApplicationConfiguration.objects.first().app_logo` → `AttributeError` → 500, wenn die (zulässig
+   löschbare) letzte Zeile fehlt. PaperRust behandelt das wie „kein hochgeladenes Logo“ und fährt mit
+   `PAPERLESS_APP_LOGO` fort (fehlt auch das → 404).
+15. **Links im Medienbestand** (seit 2026-11-29, Audit PR-123, ergänzt Punkt 1): zusätzlich zur
+   lexikalischen Prüfung wird beim Öffnen (download/preview/thumb/share, hochgeladenes Logo) und beim
+   bulk_download geprüft, dass die Datei nach Auflösen aller Symlinks/Junctions wirklich unter dem
+   konfigurierten Verzeichnis liegt (`ORIGINALS_DIR`, `ARCHIVE_DIR`, `THUMBNAIL_DIR`, `MEDIA_ROOT`).
+   Ein Link **unterhalb** des Verzeichnisses, der hinausführt → 404 (bulk: 500 wie fehlende Datei);
+   ein als Ganzes verlinktes Verzeichnis funktioniert weiter. Upstream folgt jedem Link.
+16. **Große Auswahl in bulk_download** (seit 2026-11-29, Audit PR-124/PR-125): die IDs werden als ein
+   Array-Parameter gebunden (vorher je ID ein Parameter → ab 65 535 IDs Fehler); die Suche nach dem
+   freien Dateinamen setzt je Name beim zuletzt vergebenen Zähler fort (gleiche Namen wie upstream,
+   lineare statt quadratischer Arbeit).
+
+17. **Freigabelinks hängen am Ersteller** (`share.get`, seit 2026-11-29, Audit PR-140): bei jedem Abruf
+   wird geprüft, ob der Ersteller (`owner_id` des Links bzw. Bündels) noch existiert, aktiv ist,
+   `documents.view_document` hat und das Dokument (Link; auch im Papierkorb) bzw. alle verknüpften, nicht
+   gelöschten Dokumente (Bündel) noch sehen darf. Sonst **302** `?sharelink_notfound=1` – auch für Links
+   **ohne Ersteller** (`owner_id` NULL). Upstream liefert jeden Link weiter aus, solange er nicht abgelaufen
+   ist. Kosten: eine Abfrage für den Ersteller und, außer bei Superusern, eine für die Dokumente.
 
 ## Umsetzung (Rust)
 

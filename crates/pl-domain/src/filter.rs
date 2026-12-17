@@ -118,6 +118,22 @@ pub enum FolderCond {
     Tree(Vec<i64>),
     /// document lies in any folder (`folder__isnull=false`; negated = "Unsorted")
     Any,
+    /// `cond`, counting only folders the caller may see (audit PR-342): owner, folder without owner,
+    /// or a view share for one of `subjects` (`[user_id, -group_id, …]`, as in
+    /// `paperrust_folder_grant`). A document in a folder the caller cannot see behaves like an
+    /// unsorted one; `Tree` neither starts at nor walks through such a folder.
+    Scoped { cond: Box<FolderCond>, user_id: i64, subjects: Vec<i64> },
+}
+
+impl FolderCond {
+    /// Restrict the condition to the folders visible to the caller (see [`FolderCond::Scoped`]).
+    /// Already scoped conditions are returned unchanged.
+    pub fn scoped(self, user_id: i64, subjects: Vec<i64>) -> FolderCond {
+        match self {
+            s @ FolderCond::Scoped { .. } => s,
+            cond => FolderCond::Scoped { cond: Box::new(cond), user_id, subjects },
+        }
+    }
 }
 
 /// Condition over any custom field instance of the document (incl. soft-deleted, like the

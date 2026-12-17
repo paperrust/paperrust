@@ -40,7 +40,7 @@ fn env_num(k: &str, d: u64) -> u64 {
 
 async fn run_ids(db: &PgPool, q: &SelectStatement) -> Result<Vec<i64>, ViewError> {
     let sql = q.to_string(PostgresQueryBuilder);
-    let rows = sqlx::query(&sql).fetch_all(db).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).fetch_all(db).await?;
     Ok(rows.iter().map(|r| r.get::<i32, _>(0) as i64).collect())
 }
 

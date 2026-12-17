@@ -575,9 +575,101 @@ Autovacuum (Insert-Schwelle).
     Rehash beim zweiten Mal entfällt weiter. Test `authn::tests::same_hash_runs_for_known_and_unknown_names`.
 16. **Geräte-Token-Widerruf nach Passwortwechsel** (Sicherheitsprüfung 2026-11-19 F13):
     `device::revoke_all_for_user(db, user_id)` setzt `revoked_at` für alle aktiven Geräte des
-    Nutzers (fehlende Tabelle → 0). Aufgerufen von pl-accounts (Passwort-Reset) und pl-auth-api
-    (`PATCH /api/profile/`, `PUT|PATCH /api/users/{id}/` mit neuem Passwort). DB-Test
+    Nutzers (fehlende Tabelle → 0). `device::revoke_all_for_user_tx(conn, user_id)` (2026-11-28) macht
+    dasselbe auf der Verbindung bzw. in der Transaktion des Aufrufers, in einem Savepoint (fehlende
+    Tabelle → 0, ohne die äußere Transaktion abzubrechen); `revoke_all_for_user` nutzt es intern. Aufgerufen
+    (jeweils in derselben Transaktion wie das Passwort-`UPDATE`) von pl-auth-api (`PATCH /api/profile/`,
+    `PUT|PATCH /api/users/{id}/` mit neuem Passwort, `db::set_password_and_revoke` für den Passwort-Reset in
+    pl-accounts) und pl-cli (`changepassword`). DB-Test
     `tests/device_revoke.rs` (`#[ignore]`, Wegwerf-DB auf der Referenz-PostgreSQL).
+17. **Hash-Upgrade nur auf dem geprüften Hash** (Audit 2026-11-29, PR-019): Der Setter nach
+    `check_password` schreibt über `user::update_password_if_unchanged(db, id, geprüfter_hash, neuer_hash)`
+    (`UPDATE … WHERE id = … AND password = geprüfter_hash`). Wurde das Passwort inzwischen geändert,
+    wird nichts geschrieben; das `User`-Objekt behält dann den geprüften (alten) Hash. Django schreibt
+    ohne Vergleich. `user::update_password` bleibt unverändert bestehen (für echte Passwortwechsel).
+18. **Geräte-Token nur zum geprüften Passwort** (PR-020): neu `device::create_for_password(db,
+    user_id, name, geprüfter_hash) -> Option<…>`: fügt nur ein, solange `auth_user.password` noch der
+    geprüfte Hash ist, und sperrt die Benutzerzeile dabei (`FOR SHARE`). Ein laufender Passwortwechsel
+    lässt die Ausstellung warten und dann scheitern (`None`); ein späterer widerruft das neue Token mit.
+    Voraussetzung: Passwortwechsel = `UPDATE auth_user` und danach Widerruf in derselben Transaktion
+    (Known difference 16). `device::create` bleibt für Ausstellungen ohne Passwortprüfung.
+19. **Basic-Drossel reserviert vor der Prüfung** (PR-021): `basic_throttle::begin(ip, name)` prüft
+    die Zähler und reserviert den Versuch unter **einer** Sperre; laufende Prüfungen zählen mit. Bei
+    `n` gezählten Fehlversuchen laufen höchstens `MAX − n` Prüfungen je Schlüssel gleichzeitig, weitere
+    Anfragen warten, bis eine entschieden ist (richtiges Passwort gibt den Platz frei, falsches wird
+    gezählt). Damit gelten 5 je Name/300 s und 10 je IP/60 s auch bei überlappenden Anfragen.
+    `is_blocked`/`record_failure` bleiben bestehen. Ohne gemeinsamen Speicher **je Prozess** und nicht
+    über Neustarts hinweg; mit `Authz::with_cache` gemeinsam (Known differences 22).
+20. **Obergrenzen für gespeicherte Hash-Parameter** (PR-296): PBKDF2 ≤ 10 000 000 Iterationen,
+    Argon2 `m`(KiB)×`t` ≤ 2²² und `p` ≤ 64, bcrypt-Kosten ≤ 16, scrypt `n×r×p` ≤ 2²⁴ (jeweils weit über
+    Djangos Vorgaben). Darüber gilt der Hash als falsch (Anmeldung abgelehnt, nichts gerechnet,
+    Warnung im Log ohne Hash-Inhalt); Ausweg: Verwalter setzt ein neues Passwort. Zusätzlich rechnen
+    höchstens `hashers::max_parallel_hashes()` (= CPU-Threads, mindestens 2) Hashes gleichzeitig,
+    weitere warten. Django kennt keine dieser Grenzen.
+21. **`Debug` von `AuthContext` ohne Token** (PR-061): `token_key` erscheint als `Some("***")`.
+22. **Basic-Drossel mit gemeinsamem Zähler** (PR-239): `Authz::new(db, cfg).with_cache(state)` (neu;
+    allgemein `with_throttle_store(Arc<dyn basic_throttle::SharedStore>)`) lässt die Drossel jeden
+    gezählten Fehlversuch zusätzlich in den gemeinsamen Cache schreiben (geschützte Schlüssel
+    `throttle_basic_ip_<ip>` und `throttle_basic_user_<sha256(name klein)>`, Tabelle
+    `paperrust_cache`, Ablauf = Fenster; atomar per Vergleichen-und-Setzen) und vor jeder
+    Passwortprüfung dort nachsehen. Damit gelten 5 je Name/300 s und 10 je IP/60 s über alle
+    Serverprozesse und über Neustarts. Geteilt werden nur **Fehlversuche**, nicht laufende Prüfungen:
+    Prüfungen, die in *anderen* Prozessen schon laufen, wenn die Grenze erreicht wird, zählen erst
+    danach – bei `p` Prozessen kann ein einzelner Schub einmalig bis zu `p × MAX` falsche Passwörter
+    prüfen, danach sperren alle. Bewusst so: das richtige Passwort kostet nur einen Lesezugriff auf
+    den Cache und keinen Schreibzugriff. Ist der Cache nicht erreichbar, zählt nur der Prozess
+    (Warnung im Log). Ohne `with_cache` unverändert je Prozess. `basic_throttle::begin_with`,
+    `Attempt::failed_recorded`; Tests `basic_throttle::tests::shared_*` (Speicher im Test im
+    Arbeitsspeicher; der PostgreSQL-Weg ist nur übersetzt, nicht ausgeführt). pl-server ruft
+    `with_cache` an beiden Stellen auf, an denen es `Authz` baut (`build_app`, `api_v2::legacy_router`).
+23. **Sitzungs-Helfer für Mail-OAuth** (PR-453, neu `session`): `add_oauth_state` /
+    `remove_oauth_state` (Liste `oauth_states` in der Sitzung: höchstens 5 Einträge, 600 s gültig,
+    upstreams Einzelwert `oauth_state` wird entfernt), `update_existing` (ändert eine vorhandene
+    Sitzung unter Zeilensperre, legt nie eine an, löscht die `cached_db`-Kopie) und
+    `consume_oauth_state` (entwertet einen benutzten Zustand; für den Callback in pl-mail). upstream
+    kennt nur einen Zustand je Sitzung. Tests `session::tests` (Regeln; DB-Weg nur übersetzt).
+    Zusatz (Lean-Beweis `verification/lean/PaperRustProof/Authz.lean`, Befunde A1/A2): das Alter
+    eines gespeicherten Zustands wird mit `checked_sub` gerechnet – ein Zeitwert, bei dem
+    `jetzt − erstellt` den i64-Bereich verlässt, gilt als abgelaufen (vorher Überlauf: Panik bzw.
+    „frisch“). `signing::b62_encode` rechnet mit `unsigned_abs` (vorher für `i64::MIN` Panik bzw.
+    Ausgabe `-`). Beides ist über normale Anfragen nicht erreichbar (Zeitwerte stammen aus der
+    signierten Sitzung bzw. der Uhr). Tests `session::tests::far_past_state_is_dropped`,
+    `signing::tests::b62_encode_of_smallest_i64`.
+24. **Rechteprüfung auf einer Verbindung** (PR-189, PR-190; neu, zusätzlich): `perms::guardian_has_perm_on`
+    und `owned::get_permission_grantees_on` nehmen einen beliebigen Executor (Pool, Verbindung,
+    Transaktion), `AuthContext::check_object_perms_on` eine `&mut PgConnection`. Gleiche Abfragen und
+    Ergebnisse wie die Pool-Fassungen; damit kann ein Schreiber die Freigaben in seiner Transaktion
+    lesen. `check_object_perms` (Pool) holt für seine bis zu zwei Abfragen jetzt eine Verbindung statt zwei.
+
+25. **DoS audit 2026-12: bounded password hashing, one hash per attempt** (`hashers::HASH_SLOTS`,
+    `verify_password_gated` / `make_password_gated` / `dummy_hash_gated`). Every password hash of a
+    request (login, Basic auth, `/api/token/`, device API, form login, password set/reset/signup)
+    runs on the blocking pool under one process-wide limit of `max(1, CPU threads / 2)` concurrent
+    runs; a request that finds no slot within `hashers::HASH_WAIT` (2 s) is answered **503**
+    `{"detail": "The server is busy. Please try again in a moment."}` with `Retry-After: 2`
+    (`AuthError::Busy`, `ApiError::busy`), never 401, so a correct password is never reported as
+    wrong. `authenticate_credentials_from` computes exactly **one** hash per attempt when at most one
+    account matches (unknown name: one dummy hash; known name: one real check; the allauth step does
+    not re-check the same row and adds no dummy). upstream (ModelBackend + allauth) computes two for
+    an unknown name and for a wrong password of a known name; the response time still does not reveal
+    whether a name exists. Two accounts whose names differ only in case are both checked (as upstream).
+    The blocking `HashGate` (all CPU threads) stays as a second bound for callers outside requests.
+    Tests `authn::tests::one_hash_run_for_known_and_unknown_names`, `pl_core::overload::tests::*`.
+26. **DoS audit 2026-12: Basic auth throttle no longer locks a name for everybody**
+    (`basic_throttle`). Only failed attempts count (unchanged). The per-IP limit (10 / 60 s) stays a
+    hard block. When only the per-username limit (5 / 300 s) is reached, an address with fewer than
+    `LOCKED_PAIR_MAX` (2) failures of its own for that name in 300 s still gets its password checked
+    (under the hashing limit of item 25): a correct password logs in and clears the username counter
+    (process-local and shared store, `Attempt::succeeded`), a wrong one is answered as before (401
+    `Too many failed login attempts.`). An address that produced the failures itself gets no extra
+    check, so no address gets more checks for a name than before (at most 5 per 300 s); without a
+    client address the name stays locked as before. Trade-off: while a name is locked, many addresses
+    together get up to 2 checks each per 300 s (before: none), bounded per address by the IP limit.
+    The per-address-and-name counter (`pair:` keys) is process-local; with several server processes a
+    fresh address can get 2 checks per process. Tests `basic_throttle::tests::*`.
+27. **DoS audit 2026-12: overload is not an outage.** `From<sqlx::Error> for AuthError`: a pool timeout
+    or a cancelled statement (`57014`, opt-in `PAPERRUST_DB_STATEMENT_TIMEOUT`) gives `AuthError::Busy`
+    (503 for this request); a pool timeout no longer marks the database down (pl-core item 24).
 
 ## CORE-REQUEST
 

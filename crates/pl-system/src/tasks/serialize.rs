@@ -87,6 +87,29 @@ impl TaskRow {
         Vec::new()
     }
 
+    /// Every document this task points at (audit PR-201): `result_data.document_id`,
+    /// `result_data.duplicate_of` and `input_data.document_id` (`apply_ai_suggestions`).
+    /// Values that are not integers are skipped.
+    pub fn referenced_document_ids(&self) -> Vec<i64> {
+        let input = self.input_data.as_object().and_then(|m| m.get("document_id"));
+        let mut out: Vec<i64> = [self.result_get("document_id"), self.result_get("duplicate_of"), input]
+            .into_iter()
+            .flatten()
+            .filter(|v| !v.is_null() && !v.is_boolean())
+            .filter_map(|v| py_int(v).ok())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The row as shown to somebody who may not view its document (audit PR-201): no input
+    /// data, no result data – so no document id, file name, source path or metadata in either
+    /// serializer. Type, status, times and owner stay.
+    pub fn without_document_data(&self) -> TaskRow {
+        TaskRow { input_data: Value::Object(Map::new()), result_data: None, ..self.clone() }
+    }
+
     /// `result_data.get("duplicate_of")` if not `None` (v9 `duplicate_documents`).
     pub fn duplicate_of(&self) -> Option<&Value> {
         self.result_get("duplicate_of").filter(|v| !v.is_null())
@@ -248,6 +271,32 @@ mod tests {
             acknowledged: false,
             owner_id: None,
         }
+    }
+
+    /// Audit PR-201: all three places a task names a document are found, and the hidden form
+    /// carries none of them (nor file name / result) in v10 and v9.
+    #[test]
+    fn hidden_row_carries_no_document_data() {
+        let mut t = row();
+        assert_eq!(t.referenced_document_ids(), vec![7]);
+        t.result_data = Some(json!({"duplicate_of": "9"}));
+        t.input_data = json!({"document_id": 4});
+        assert_eq!(t.referenced_document_ids(), vec![4, 9]);
+        t.result_data = None;
+        t.input_data = json!({"filename": "report.pdf"});
+        assert!(t.referenced_document_ids().is_empty());
+
+        let h = row().without_document_data();
+        let v = v10(&h, "en-us", &chrono_tz::UTC).unwrap();
+        assert_eq!(v["input_data"], json!({}));
+        assert_eq!(v["result_data"], Value::Null);
+        assert_eq!(v["related_document_ids"], json!([]));
+        assert_eq!(v["status"], "success");
+        let v = v9(&h, &chrono_tz::UTC, Vec::new());
+        assert_eq!(v["task_file_name"], Value::Null);
+        assert_eq!(v["result"], Value::Null);
+        assert_eq!(v["related_document"], Value::Null);
+        assert!(!v.to_string().contains("report.pdf"));
     }
 
     #[test]

@@ -232,6 +232,82 @@ class Units(unittest.TestCase):
             self.assertEqual(len(rs.rules), 0)
             self.assertEqual(len(rs.errors), 1)
 
+    def _real_rules(self):
+        parity = Path(__file__).resolve().parents[1]
+        rs = rules.RuleSet()
+        rs.load_file(parity / "accepted.json")
+        rs.load_file(parity / "pl-search" / "accepted.json")
+        self.assertEqual(rs.errors, [])
+        return rs
+
+    def _open(self, rs, case_id, diffs):
+        return [(d.kind, d.path) for d in rs.classify(case_id, diffs)[0]]
+
+    def test_status_condition_parsing(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "accepted.json"
+            base = {"name": "x", "reason": "r", "ref": "f"}
+            p.write_text(json.dumps({"rules": [dict(base, status="other"), dict(base, name="y", status={"a": "500"}),
+                                               dict(base, name="z", status={"a": [500, 502], "b": 200})]}), encoding="utf-8")
+            rs = rules.RuleSet()
+            rs.load_file(p)
+            self.assertEqual([r.name for r in rs.rules], ["z"])
+            self.assertEqual(len(rs.errors), 2)
+
+    def test_token_throttle_rule_needs_429(self):
+        """PR-278: the shared-throttle rule accepts only the known 429 answer of B."""
+        from plharness.diff import Diff
+        rs = self._real_rules()
+        case = "token.get@anon/9"
+        # known artefact: B throttled (429) with the DRF throttle body
+        self.assertEqual(self._open(rs, case, [Diff("status", "$status", 200, 429), Diff("missing", "$.token", "x", None),
+                                               Diff("extra", "$.detail", None, "throttled")]), [])
+        # negative controls: other status, same status with a changed body, nested structure
+        self.assertEqual(self._open(rs, case, [Diff("status", "$status", 200, 500), Diff("missing", "$.token", "x", None)]),
+                         [("status", "$status"), ("missing", "$.token")])
+        self.assertEqual(self._open(rs, case, [Diff("status", "$status", 200, 403)]), [("status", "$status")])
+        self.assertEqual(self._open(rs, case, [Diff("value", "$.token", "x", "y")]), [("value", "$.token")])
+        self.assertEqual(self._open(rs, case, [Diff("status", "$status", 429, 200)]), [("status", "$status")])
+
+    def test_bulk_download_rule_needs_500_vs_200(self):
+        """PR-278: the Windows unlink rule accepts only reference 500 against PaperRust 200."""
+        from plharness.diff import Diff
+        rs = self._real_rules()
+        case = "files.bulk_download.archive@admin/9"
+        self.assertEqual(self._open(rs, case, [Diff("status", "$status", 500, 200), Diff("header", "header:content-type", "a", "b")]), [])
+        self.assertEqual(self._open(rs, case, [Diff("status", "$status", 200, 500)]), [("status", "$status")])
+        self.assertEqual(self._open(rs, case, [Diff("status", "$status", 500, 403), Diff("value", "$.detail", "a", "b")]),
+                         [("status", "$status"), ("value", "$.detail")])
+        self.assertEqual(self._open(rs, case, [Diff("header", "header:content-type", "a", "b")]),
+                         [("header", "header:content-type")])
+
+    def test_more_like_rule_limited_to_hit_scatter(self):
+        """PR-278: more_like accepts scatter in the hit list only, with equal statuses."""
+        from plharness.diff import Diff
+        rs = self._real_rules()
+        case = "search.documents.more_like@admin/9"
+        self.assertEqual(self._open(rs, case, [Diff("value", "$.results[3].id", 4, 9), Diff("type", "$.results[2].title", None, "x"),
+                                               Diff("length", "$.results", 5, 4), Diff("value", "$.count", 5, 4)]), [])
+        # negative controls: access error (status), foreign structure, error body
+        self.assertEqual(self._open(rs, case, [Diff("status", "$status", 200, 403), Diff("missing", "$.results", [], None)]),
+                         [("status", "$status"), ("missing", "$.results")])
+        self.assertEqual(self._open(rs, case, [Diff("extra", "$.detail", None, "x")]), [("extra", "$.detail")])
+        self.assertEqual(self._open(rs, case, [Diff("type", "$", {}, [])]), [("type", "$")])
+
+    def test_tag_tree_audit_rule_pins_expected_values(self):
+        """PR-335: only the documented PaperRust tree values are accepted; a wrong one is reported."""
+        from plharness.diff import Diff
+        rs = self._real_rules()
+        case = "w2.obj.create.state@admin/10"
+        self.assertEqual(self._open(rs, case, [Diff("value", "step5:$[0].changes.tn_level[1]", "None", 2),
+                                               Diff("value", "step5:$[0].changes.tn_order[1]", "None", 15)]), [])
+        self.assertEqual(self._open(rs, case, [Diff("value", "step5:$[0].changes.tn_level[1]", "None", 3)]),
+                         [("value", "step5:$[0].changes.tn_level[1]")])
+        self.assertEqual(self._open(rs, case, [Diff("value", "step5:$[0].changes.tn_order[1]", "None", 14)]),
+                         [("value", "step5:$[0].changes.tn_order[1]")])
+        self.assertEqual(self._open(rs, case, [Diff("value", "step5:$[0].changes.tn_ancestors_count[1]", "None", 1)]),
+                         [("value", "step5:$[0].changes.tn_ancestors_count[1]")])
+
     def test_sql_step_needs_private_db(self):
         import os
         from plharness import runner as runner_mod

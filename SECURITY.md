@@ -2,13 +2,16 @@
 
 ## Supported versions
 
-PaperRust has not been released yet. Until the first release, fixes are made on the `main` branch
-only.
+Security fixes are made on the `main` branch and published with the next 0.1.x release. Only the
+newest 0.1.x release is supported; at the time of writing that is **0.1.3** (the version in
+`Cargo.toml` and the newest file `docs/RELEASE-NOTES-*.md`). Older 0.1.x releases get no separate
+fixes – please update to the newest one. There are no separate release branches yet.
 
 | Version | Supported |
 |---|---|
-| 0.1.x (once released) | yes |
-| unreleased development versions | best effort, on `main` only |
+| newest 0.1.x release (currently 0.1.3) | yes |
+| older 0.1.x releases (0.1.0–0.1.2) | no – update to the newest 0.1.x |
+| unreleased state of `main` | best effort |
 
 ## Reporting a vulnerability
 

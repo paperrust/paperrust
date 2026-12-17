@@ -21,7 +21,8 @@ Was ein Dokument an Angaben haben kann:
 | --- | --- |
 | **Dokument** | eine eingelesene Datei samt allem, was PaperRust darüber weiß |
 | **Korrespondent** | wer das Dokument geschickt hat oder wer es bekommt – Person, Firma, Amt |
-| **Tag** | ein Etikett. Ein Dokument kann beliebig viele Tags tragen. Deshalb gibt es keine Ordner: Ein Dokument steckt nie nur in einer Schublade. |
+| **Tag** | ein Etikett. Ein Dokument kann beliebig viele Tags tragen – anders als in einem Ordner steckt es damit nie nur in einer Schublade. |
+| **Ordner** (optional) | eine Ablage als Baum: Ein Dokument liegt in höchstens einem Ordner, sonst unter „Unsortiert“. Ordner sind zunächst ausgeschaltet und erscheinen erst, wenn Sie unter *Einstellungen → Darstellung → Ordneransicht* „Ordneransicht anzeigen“ einschalten (nur im PaperRust-Design). Tags bleiben daneben bestehen. Siehe [Ordner](folders.md). |
 | **Dokumenttyp** | welche Art Dokument es ist, z. B. Rechnung, Vertrag, Kontoauszug |
 | **Speicherpfad** | wo und unter welchem Namen die Datei auf der Platte liegt, siehe [Speicherpfade](storage-paths.md#storage-paths) |
 | **Hinzugefügt** | wann PaperRust das Dokument eingelesen hat. Dieses Datum bleibt fest. |
@@ -38,7 +39,7 @@ Sie öffnen PaperRust im Browser unter `/rs/app/` (die Startadresse `/` leitet d
 Ohne eigene Wahl öffnet sich das **PaperRust-Design** (Adresse `/rs/app/m/`):
 
 - **Links die Navigation:** **Startseite**, **Posteingang** (neue, noch nicht bearbeitete Dokumente),
-  **Alle Dokumente**, Ihre gespeicherten Ansichten, **Automatik** (Workflows, E-Mail-Abruf,
+  **Alle Dokumente**, **Ordner** (nur bei eingeschalteter [Ordneransicht](folders.md)), Ihre gespeicherten Ansichten, **Automatik** (Workflows, E-Mail-Abruf,
   KI-Vorschläge – siehe [Automatik](automatik.md)), **Verwalten** (Tags, Korrespondenten,
   Dokumenttypen, Speicherpfade, benutzerdefinierte Felder, Benutzer und Gruppen, Konfiguration,
   Aufgaben, Protokolle, Papierkorb, Scannen, Schutz, Freigabelinks usw.) und **Einstellungen**.
@@ -53,9 +54,11 @@ Neu bei PaperRust? Der **Rundgang** zeigt in zwölf Schritten die wichtigsten St
 ihn im Benutzermenü (**Rundgang starten**) oder unter *Einstellungen*.
 
 Die **klassische Oberfläche** sieht aus wie paperless-ngx. Sie wählen sie unter *Einstellungen →
-Darstellung → Design der Oberfläche* (gilt für Ihr Konto) oder einmalig über „Zur klassischen
-Oberfläche wechseln“ im Benutzermenü. Beide arbeiten mit denselben Daten. Wo sich die Bedienung
-unterscheidet, nennt diese Seite beide Wege.
+Darstellung → Design der Oberfläche* oder über „Zur klassischen Oberfläche wechseln“ im
+Benutzermenü. **Beide Wege speichern die Wahl für Ihr Konto:** Auch nach der nächsten Anmeldung und
+auf anderen Geräten öffnet sich dann die klassische Oberfläche, bis Sie wieder zurückwechseln. (Nur
+wer seine Einstellungen nicht speichern darf, wechselt damit bloß für den Moment.) Beide Oberflächen
+arbeiten mit denselben Daten. Wo sich die Bedienung unterscheidet, nennt diese Seite beide Wege.
 
 <a id="sprache"></a><a id="language"></a>
 
@@ -65,8 +68,9 @@ Die Oberfläche spricht **10 Sprachen**: Deutsch, Englisch, Französisch, Italie
 Niederländisch, Portugiesisch (Brasilien), Polnisch, Tschechisch und Schwedisch. Alle Texte hat
 PaperRust selbst geschrieben.
 
-Gewählt wird unter *Einstellungen → Allgemein → Sprache*. Ohne Wahl nimmt PaperRust die Sprache des
-Browsers. Ist das keine der zehn (etwa Japanisch oder Dänisch), erscheinen die Texte auf Englisch,
+Gewählt wird im PaperRust-Design unter *Einstellungen → Darstellung → Sprache*, in der klassischen
+Oberfläche unter *Einstellungen → Allgemein → Sprache*. Nach dem Wechsel lädt die Seite neu. Ohne
+Wahl nimmt PaperRust die Sprache des Browsers. Ist das keine der zehn (etwa Japanisch oder Dänisch), erscheinen die Texte auf Englisch,
 Datum und Zahlen aber im Format Ihrer Sprache. Schweizerdeutsch (`de-CH`) bekommt die deutschen Texte.
 
 Für Umsteiger: paperless-ngx hatte über 30 Sprachen. Wer dort eine andere als die zehn eingestellt
@@ -76,10 +80,21 @@ hatte, sieht nach dem Umstieg Englisch, bis er neu wählt.
 
 ### Startseite
 
-Die **Startseite** (in der englischen Oberfläche „Dashboard“) erscheint nach der Anmeldung. Anfangs
-ist sie fast leer. Sie füllen sie mit [gespeicherten Ansichten](#saved-views), die Sie als Kachel
-auf der Startseite einblenden – etwa „Im Posteingang“ oder „Noch zu erledigen“. Dateien können Sie
-hier hochladen oder einfach irgendwo in der Oberfläche fallen lassen.
+Die **Startseite** (in der englischen Oberfläche „Dashboard“) erscheint nach der Anmeldung.
+
+Im **PaperRust-Design** besteht sie aus Bausteinen. Bei einem neuen Konto sind vier davon schon
+eingeschaltet: **Posteingang** (neueste Dokumente im Posteingang), **Fristen und Termine**, **Zuletzt
+hinzugefügt** und **Gespeicherte Ansichten**. Diese Inhalte liefert PaperRust selbst – Sie haben dafür
+keine Ansicht gespeichert. Der Baustein „Gespeicherte Ansichten“ zeigt nur
+[gespeicherte Ansichten](#saved-views), die Sie für die Startseite markiert haben, und bleibt bis
+dahin leer. Ist die KI eingeschaltet, kommen „Frage ans Archiv“ und die KI-Vorschläge dazu. Weitere
+Bausteine (Jahresleiste, Statistik, Hochladen), die Reihenfolge und das Ausblenden stellen Sie unter
+*Einstellungen → Darstellung → Startseite anpassen* ein.
+
+In der **klassischen Oberfläche** füllen Sie die Startseite mit gespeicherten Ansichten, die Sie als
+Kachel einblenden – etwa „Im Posteingang“ oder „Noch zu erledigen“.
+
+Dateien können Sie in beiden Oberflächen einfach irgendwo fallen lassen.
 
 <a id="document-list"></a>
 
@@ -87,8 +102,11 @@ hier hochladen oder einfach irgendwo in der Oberfläche fallen lassen.
 
 Unter **Dokumente** sehen Sie alle Dokumente, auf die Sie Zugriff haben – als Tabelle oder als
 Karten. Über der Liste filtern Sie nach Tags, Korrespondenten, Dokumenttypen, Speicherpfaden,
-Datum, benutzerdefinierten Feldern und mehr. Das Textfeld der Filterleiste sucht in Titel und
-Inhalt, nach ASN oder mit der [erweiterten Suche](#document-searches).
+Datum, benutzerdefinierten Feldern und mehr. Das Textfeld der Filterleiste sucht im
+**PaperRust-Design** in Titel und Inhalt; einen Umschalter für andere Sucharten hat es dort nicht.
+In der **klassischen Oberfläche** wählen Sie am Textfeld, worin gesucht wird: Titel, Titel und
+Inhalt, ASN oder [erweiterte Suche](#document-searches). Wer gezielt nach einer ASN oder mit der
+erweiterten Suchsyntax suchen will, nimmt dafür also die klassische Oberfläche.
 
 Haken Sie Dokumente an, um viele auf einmal zu ändern: Tags, Korrespondent, Dokumenttyp,
 Speicherpfad, benutzerdefinierte Felder oder „Sichtbar für“ (Rechte) setzen, löschen, Workflows
@@ -101,9 +119,17 @@ Archivdateien.
 
 ### Dokumentdetails
 
-Ein Klick auf ein Dokument öffnet die Detailansicht mit Vorschau und Angaben. In Reitern finden Sie
-den erkannten Inhalt, Metadaten der Datei, Notizen, Rechte und den Verlauf. Änderungen speichert das
-PaperRust-Design von selbst.
+Ein Klick auf ein Dokument öffnet die Detailansicht mit Vorschau und Angaben.
+
+Im **PaperRust-Design** gibt es die Reiter **Details**, **Notizen**, **Verlauf** und **Inhalt** (der
+erkannte Text); auf schmalen Bildschirmen kommt **Vorschau** als Reiter dazu. Notizen und Verlauf
+erscheinen nur, wenn sie eingeschaltet sind und Sie sie sehen dürfen. Eigene Reiter für Metadaten und
+Rechte gibt es hier nicht: Die Angaben zur Datei (hinzugefügt, geändert, ursprünglicher Dateiname,
+Seitenzahl, Dateityp) stehen unten im Reiter **Details**, und die Rechte stellen Sie ebenfalls dort
+im Feld **Sichtbar für** ein. Änderungen speichert das PaperRust-Design von selbst.
+
+In der **klassischen Oberfläche** sind Inhalt, Metadaten, Notizen, Berechtigungen und Verlauf je ein
+eigener Reiter.
 
 **Neu anlegen direkt im Feld:** Fehlt ein Tag, Korrespondent, Dokumenttyp oder Speicherpfad, tippen
 Sie den Namen ins Auswahlfeld und wählen **„… neu anlegen“**. PaperRust legt den Eintrag an und weist

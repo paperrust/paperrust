@@ -204,7 +204,7 @@ fn dirs(root: &Path) -> Vec<String> {
 
 async fn rows_json(pool: &PgPool, sql: &str) -> Vec<Value> {
     let wrapped = format!("SELECT to_jsonb(x)::text FROM ({sql}) x");
-    sqlx::query(&wrapped).fetch_all(pool).await.unwrap().iter().map(|r| serde_json::from_str(&r.get::<String, _>(0)).unwrap()).collect()
+    sqlx::query(sqlx::AssertSqlSafe(&*wrapped)).fetch_all(pool).await.unwrap().iter().map(|r| serde_json::from_str(&r.get::<String, _>(0)).unwrap()).collect()
 }
 
 const COMPARE: &[(&str, &str)] = &[
@@ -230,8 +230,8 @@ const COMPARE: &[(&str, &str)] = &[
 
 async fn reset_db(server: &str, name: &str) -> PgPool {
     let admin = PgPool::connect(&format!("{server}/postgres")).await.unwrap();
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).execute(&admin).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name} TEMPLATE paperless_snapshot")).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {name} TEMPLATE paperless_snapshot"))).execute(&admin).await.unwrap();
     admin.close().await;
     let pool = PgPool::connect(&format!("{server}/{name}")).await.unwrap();
     // v3.4.2 snapshot → PaperRust tag migration (adjacency list) as at startup

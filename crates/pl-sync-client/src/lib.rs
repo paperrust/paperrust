@@ -15,6 +15,7 @@ pub mod error;
 pub mod files;
 pub mod filter_rules;
 pub mod gateway;
+mod md5;
 pub mod query;
 pub mod remote;
 pub mod secret;

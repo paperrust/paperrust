@@ -1017,7 +1017,12 @@ pub fn parsedate_tz(data: &str) -> Option<(i64, i64, i64, i64, i64, i64, Option<
         && o != 0
     {
         let (sign, a) = if o < 0 { (-1, -o) } else { (1, o) };
-        tzoffset = Some(sign * ((a / 100) * 3600 + (a % 100) * 60));
+        // Saturating (proof finding P-1, verification/lean/PaperRustProof/Parsers.lean): a huge
+        // zone such as "+8710962479251732800" overflowed here (panic in debug builds, in release
+        // a wrapped offset of 3328 s that passed the 24 h check). Python keeps the exact value,
+        // which `parsedate_to_datetime` then refuses; a saturated value is refused the same way,
+        // and every offset below 24 h is computed exactly.
+        tzoffset = Some(sign * (a / 100).saturating_mul(3600).saturating_add((a % 100) * 60));
     }
     Some((yy, mon, dd, thh, tmm, tss, tzoffset))
 }
@@ -1161,5 +1166,22 @@ mod tests {
         assert_eq!(parse_email_date(""), MailDate::Naive(NaiveDate::from_ymd_opt(1900, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap()));
         assert_eq!(fixed_tzname(3600), "UTC+01:00");
         assert_eq!(fixed_tzname(-16200), "UTC-04:30");
+    }
+
+    /// Proof finding P-1: a numeric zone far beyond 24 h neither panics nor wraps into a small
+    /// offset; the date falls back like upstream (Python raises, imap_tools uses its regex).
+    #[test]
+    fn huge_numeric_zone_does_not_wrap() {
+        let t = parsedate_tz("Mon, 1 Jan 2024 10:00:00 +8710962479251732800").unwrap();
+        assert_eq!(t.6, Some(i64::MAX));
+        let t = parsedate_tz("Mon, 1 Jan 2024 10:00:00 -9223372036854775807").unwrap();
+        assert_eq!(t.6, Some(-i64::MAX));
+        assert_eq!(parsedate_to_datetime("Mon, 1 Jan 2024 10:00:00 +8710962479251732800"), None);
+        assert!(!matches!(
+            parse_email_date("Mon, 1 Jan 2024 10:00:00 +8710962479251732800"),
+            MailDate::Fixed(d) if d.offset().local_minus_utc() == 3328
+        ));
+        // ordinary offsets are unchanged
+        assert_eq!(parsedate_tz("Mon, 1 Jan 2024 10:00:00 -0430").unwrap().6, Some(-16200));
     }
 }

@@ -87,11 +87,34 @@ pub struct Node {
     /// FromImport.names (name, alias)
     pub names: Vec<(String, Option<String>)>,
     pub f: Vec<F>,
+    /// Height of the subtree (leaf = 1), fixed at construction; the parser uses it to refuse
+    /// trees that the recursive passes (compiler, drop) could not walk safely (PR-179).
+    pub depth: u32,
 }
 
 impl Node {
     pub fn new(k: K, lineno: usize, f: Vec<F>) -> Self {
-        Node { k, lineno, s: String::new(), s2: String::new(), ctx: "load", flag1: false, flag2: false, names: Vec::new(), f }
+        let below = f
+            .iter()
+            .map(|x| match x {
+                F::N(n) => n.depth,
+                F::L(l) => l.iter().map(|n| n.depth).max().unwrap_or(0),
+                F::Nil => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        Node {
+            k,
+            lineno,
+            s: String::new(),
+            s2: String::new(),
+            ctx: "load",
+            flag1: false,
+            flag2: false,
+            names: Vec::new(),
+            f,
+            depth: below.saturating_add(1),
+        }
     }
 
     pub fn with_s(mut self, s: impl Into<String>) -> Self {

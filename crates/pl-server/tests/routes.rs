@@ -265,3 +265,33 @@ fn shipped_routes_toml_matches_registered_routes() {
     let cfg = routing::load_routes_file(std::path::Path::new(path), true).unwrap();
     routing::plan(pl_server::all_routes(), &cfg).unwrap();
 }
+
+/// Audit PR-135: the shipped routes.toml also starts a server built without the optional AI
+/// module (its `ai.*` entries are skipped), while typos stay start-up errors.
+#[test]
+fn shipped_routes_toml_starts_without_the_ai_module() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../routes.toml");
+    let cfg = routing::load_routes_file(std::path::Path::new(path), true).unwrap();
+    assert!(cfg.keys().any(|k| k.starts_with("ai.")), "the shipped file lists AI routes");
+    // the route set of a build without the feature `ai`
+    let without_ai = || pl_server::all_routes().into_iter().filter(|r| !r.id.starts_with("ai.")).collect::<Vec<_>>();
+    assert!(matches!(routing::plan_with(without_ai(), &cfg, &[]), Err(RoutesError::UnknownIds(_))), "strict without the exception");
+    let plan = routing::plan_with(without_ai(), &cfg, &["ai."]).unwrap();
+    assert!(plan.active.iter().all(|r| !r.id.starts_with("ai.")));
+
+    // a typo outside the absent module is still found, with and without the exception
+    let mut typo = cfg.clone();
+    typo.insert("documents.lisst".to_owned(), Backend::Off);
+    match routing::plan_with(without_ai(), &typo, &["ai."]) {
+        Err(RoutesError::UnknownIds(ids)) => assert_eq!(ids, ["documents.lisst"]),
+        _ => panic!("a typo must fail the start"),
+    }
+    // a build that contains the module does not excuse unknown `ai.*` ids
+    #[cfg(feature = "ai")]
+    {
+        assert!(routing::ABSENT_MODULE_PREFIXES.is_empty());
+        let mut typo = cfg.clone();
+        typo.insert("ai.rnu".to_owned(), Backend::Off);
+        assert!(matches!(routing::plan(pl_server::all_routes(), &typo), Err(RoutesError::UnknownIds(_))));
+    }
+}

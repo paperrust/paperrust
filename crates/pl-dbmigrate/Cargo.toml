@@ -12,7 +12,10 @@ path = "src/main.rs"
 [dependencies]
 tokio.workspace = true
 # In addition to the workspace features (only in this tool): source drivers SQLite (bundled) and MySQL/MariaDB.
-sqlx = { workspace = true, features = ["sqlite", "mysql"] }
+# sqlx 0.9 bundles SQLite 3.54 (RUSTSEC-2026-0459: a crafted database + `-wal` file could return
+# uninitialised memory; this tool opens a foreign SQLite file). `mysql-rsa` keeps the password exchange
+# of MySQL 8 without TLS working (client-side encryption only).
+sqlx = { workspace = true, features = ["sqlite", "mysql", "mysql-rsa"] }
 serde_json.workspace = true
 anyhow.workspace = true
 futures.workspace = true
@@ -23,7 +26,7 @@ url.workspace = true
 # sample via API v1, temporary API token
 serde.workspace = true
 flate2.workspace = true
-md-5 = "0.10"
+md-5.workspace = true
 reqwest.workspace = true
 rand.workspace = true
 percent-encoding.workspace = true

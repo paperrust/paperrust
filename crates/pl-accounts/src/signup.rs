@@ -87,7 +87,7 @@ async fn signup_view(ctx: &mut Ctx) -> R<Response> {
         // `account_already_exists` (assess_unique_email → None, only with `mandatory`)
         let mut already_exists = false;
         if !raw_email.is_empty() {
-            if !pl_auth_api::http::is_valid_email(&raw_email) || raw_email.chars().count() > 320 {
+            if !crate::emailaddr::is_valid_email(&raw_email) || raw_email.chars().count() > 320 {
                 add("email", tr!(l, "auth.error.email_invalid").to_string());
             } else {
                 let e = raw_email.to_lowercase();
@@ -126,11 +126,18 @@ async fn signup_view(ctx: &mut Ctx) -> R<Response> {
             return flow::prevent_enumeration(ctx, &email).await;
         }
         if errors.is_empty() {
-            let pw = p1.clone();
-            let enc = tokio::task::spawn_blocking(move || pl_authz::hashers::make_password(&pw)).await?;
+            // DoS audit 2026-12: bounded hashing slots (503 when overloaded)
+            let enc = pl_authz::hashers::make_password_gated(&p1).await?;
             // save_user: @transaction.atomic + row lock (upstream fix 22746aa20, after v3.4.2)
             let mut tx = ctx.st.db().begin().await?;
             let first = page::first_install_locked(&mut tx).await?;
+            // PR-405: `is_open` was answered before validation and hashing. Under the row lock the
+            // first installation may be over (a concurrent first signup committed); then this
+            // request is an ordinary signup and only allowed if signups are open.
+            if !first && !ctx.s.account_allow_signups {
+                tx.rollback().await?;
+                return crate::socialaccount::signup_closed(ctx).await;
+            }
             let (id,): (i64,) = sqlx::query_as(
                 "INSERT INTO auth_user (password, last_login, is_superuser, username, first_name, last_name, email, is_staff, is_active, date_joined) \
                  VALUES ($1, NULL, $2, $3, '', '', $4, $2, true, now()) RETURNING id::int8",

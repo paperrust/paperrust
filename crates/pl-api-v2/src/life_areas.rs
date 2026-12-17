@@ -144,11 +144,15 @@ pub async fn patch(
     if w.uuid.is_some_and(|u| u != a.uuid) {
         return Err(V2Error(DomainError::field("uuid", "Cannot be changed.")));
     }
+    // Validation against the copy read above; rules sent with the request do not depend on the
+    // stored row, so their visibility can be checked before the row is locked.
     let v = w.patch(&a).map_err(tl)?;
     if w.rules.is_some() {
         store::check_rules_visible(state.db(), &v.rules, &d2::visibility(&p)?).await.map_err(tl)?;
     }
-    let a = store::update_area(state.db(), a.id, &v).await.map_err(tl)?;
+    // PR-359: the values that are written are built from the row as it is under the lock, so a
+    // parallel change of another property (e.g. the rules) is not written back from a stale copy.
+    let a = store::patch_area(state.db(), a.id, |cur| w.patch(cur)).await.map_err(tl)?;
     Ok(json(&a))
 }
 

@@ -55,6 +55,10 @@ checks=(
   "ParallelIngest Broken_no_lock_no_index     UniqueAsn"
   "ParallelIngest Scope_external_api_writer   NoRawUniqueError"
   "TagGetOrCreate Tag_code                    pass"
+  "TagGetOrCreate Tag_code_scopes             pass"
+  "TagGetOrCreate Tag_code_unowned            pass"
+  "TagGetOrCreate Tag_broken_no_scope         ResultInScope"
+  "TagGetOrCreate Tag_scope_private_names     OneTagPerNameStrict"
   "TagGetOrCreate Tag_broken_no_lock_case     OneTagPerName"
   "TagGetOrCreate Tag_broken_no_lock_same     NoRawUniqueError"
   "TagGetOrCreate Tag_broken_no_lock_ids      SameTagForSameName"
@@ -68,8 +72,16 @@ tlc() { # spec cfg
 if [[ "${1:-}" == "--trace" ]]; then
   cfg="${2:?config name, e.g. Broken_no_asn_lock}"
   spec="ParallelIngest"; [[ "$cfg" == Tag_* ]] && spec="TagGetOrCreate"
-  tlc "$spec" "$cfg" || true
-  exit 0
+  [[ "$cfg" =~ ^[A-Za-z0-9_]+$ && -f "$cfg.cfg" ]] || { echo "unknown config $cfg (no $cfg.cfg in $here)" >&2; exit 2; }
+  # Exit code: 0 = TLC reached a result (no error, or the counterexample asked for is printed),
+  # 2 = unknown config, 3 = technical error (Java missing, parse error, crash) - no usable trace.
+  rc=0; out="$(tlc "$spec" "$cfg")" || rc=$?
+  printf '%s\n' "$out"
+  if grep -qE "Model checking completed\. No error has been found\.|Invariant [A-Za-z0-9_]+ is violated|Temporal properties were violated|Deadlock reached" <<<"$out"; then
+    exit 0
+  fi
+  echo "TLC produced no result for $cfg (exit $rc): technical error, the output above is not a trace." >&2
+  exit 3
 fi
 if [[ "${1:-}" == "--deep" ]]; then
   checks+=("ParallelIngest Deep_ingest_code            pass")

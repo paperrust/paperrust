@@ -189,8 +189,19 @@ pub enum TemplateError {
     Internal(String),
 }
 
+/// Longest accepted template in bytes (PR-179; upstream: unlimited `TextField`). Title templates
+/// are a line or two; the limit bounds lexer, parser and tree size.
+pub const MAX_TEMPLATE_BYTES: usize = 16 * 1024;
+
 /// `validate_workflow_template(text)`
+///
+/// PaperRust: templates beyond [`MAX_TEMPLATE_BYTES`], [`parser::MAX_NESTING`] or
+/// [`parser::MAX_AST_DEPTH`] are refused as invalid instead of being parsed recursively without
+/// bound.
 pub fn validate_template(text: &str) -> Result<(), TemplateError> {
+    if text.len() > MAX_TEMPLATE_BYTES {
+        return Err(TemplateError::Invalid(format!("Template is too long (at most {MAX_TEMPLATE_BYTES} bytes).")));
+    }
     let fmt = |e: JErr| -> TemplateError {
         match e.kind {
             JKind::Syntax => TemplateError::Invalid(format!("Template syntax error: {}", e.msg)),

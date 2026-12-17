@@ -70,6 +70,12 @@ this. It accepts mail only from your devices and **never forwards anything**.
 | `PAPERRUST_SMTP_INTAKE_LISTEN` | `0.0.0.0:2525` | address and port |
 | `PAPERRUST_SMTP_INTAKE_ALLOWED_IPS` | e.g. `192.168.1.20` | only these senders (empty = all) |
 | `PAPERRUST_SMTP_INTAKE_MAX_MB` | `50` | largest message |
+| `PAPERRUST_SMTP_INTAKE_TLS_CERT` / `_TLS_KEY` | paths to certificate and key (PEM) | encryption; needed on a network address (see [Security](#security)) |
+| `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT` | `on` | only for devices without TLS: allow receiving without a certificate |
+
+When the receiver listens on a network address (as with the default `0.0.0.0:2525`), it only starts
+**with a certificate** or with `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT=on`. With neither, the receiver
+stays off; the rest of PaperRust runs normally.
 
 On Linux, port 25 needs administrator rights, so 2525 is the default. Almost every printer lets
 you set the port.
@@ -121,7 +127,7 @@ The device can identify itself in two ways:
    | Display name | e.g. `HP office` |
    | SMTP server | IP or name of the PaperRust machine, e.g. `192.168.1.10` |
    | SMTP port | `2525` (or your `PAPERRUST_SMTP_INTAKE_LISTEN` port) |
-   | Use SSL/TLS | **off** – unless you set up a certificate (see below) |
+   | Use SSL/TLS | **on** if you set up a certificate (the default, see below); **off** only with `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT=on` |
    | Server requires authentication | **on** |
    | User name | anything, e.g. `hp` |
    | Password | the token `scan-…` |
@@ -159,17 +165,25 @@ Once scan to email works:
   (`PAPERRUST_SMTP_INTAKE_RATE_PER_MINUTE`, default 30), after 5 failed logins PaperRust blocks
   the IP for 10 minutes, at most 16 connections at once.
 - **Sender IPs:** can be restricted globally (`PAPERRUST_SMTP_INTAKE_ALLOWED_IPS`) and per device.
-- **Encryption:** without a certificate the token travels **unencrypted**. Then run it only in your
-  own trusted LAN and **never** forward the port to the internet. With a certificate:
+- **Encryption:** on a network address the receiver needs a certificate and then accepts token and
+  documents **only encrypted**. **Never** forward the port to the internet.
   - Set `PAPERRUST_SMTP_INTAKE_TLS_CERT` and `PAPERRUST_SMTP_INTAKE_TLS_KEY` (PEM files) → the
-    receiver offers **STARTTLS**. With `PAPERRUST_SMTP_INTAKE_REQUIRE_TLS=on`, login is only
-    possible encrypted.
+    receiver offers **STARTTLS** and requires it before login.
+  - Device without TLS: `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT=on`. Token and documents then cross
+    the network **unencrypted** – only in your own trusted LAN. With this switch and a certificate,
+    encryption is possible but not required; `PAPERRUST_SMTP_INTAKE_REQUIRE_TLS=on` makes it
+    required again.
+  - If the receiver only listens on this machine (`127.0.0.1`), the requirement does not apply.
   - Some printers (often with "SSL" and port 465) want **direct TLS** instead of STARTTLS:
     `PAPERRUST_SMTP_INTAKE_IMPLICIT_TLS=on` and a port such as `0.0.0.0:465` or another free port.
     Whether the HP OfficeJet Pro 9010 uses STARTTLS or direct TLS has not been checked yet.
   - A self-signed certificate is usually enough; many printers do not check it.
 - **Scan button:** PaperRust only connects to scanners a superuser added (users cannot enter
-  addresses). With `https` (`_uscans`) the printer's certificate is not checked, because printers
-  almost always use self-signed certificates.
+  addresses). With `https` (`_uscans`) PaperRust remembers the certificate the printer shows when
+  it is added and from then on only talks to exactly that certificate (printers almost always use
+  self-signed ones). If the device later shows a different one, the scan stops with a notice. A
+  superuser confirms the new certificate under **Administration → Scanners → "Confirm
+  certificate"** – only when they know why it is new. This also applies to `https` scanners added
+  before this check existed: they can be used again only after confirming once.
 
 Technical details: [docs/contract/pl-scan.md](../../contract/pl-scan.md).

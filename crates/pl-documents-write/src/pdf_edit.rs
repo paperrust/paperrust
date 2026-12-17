@@ -242,9 +242,21 @@ pub fn validate_operations(v: &Value) -> Result<Vec<PageOperation>, Value> {
     if errors.is_empty() { Ok(out) } else { Err(Value::Object(errors)) }
 }
 
+/// Most documents one `split` may produce (each becomes its own ingestion task).
+pub const MAX_SPLIT_GROUPS: usize = 5_000;
+/// Most pages all groups of one `split` may name together (ranges may overlap or repeat, so the
+/// sum is not bounded by the page count).
+pub const MAX_SPLIT_PAGES_TOTAL: i64 = 50_000;
+
 /// `parameters["pages"]` of `split`: `"1-2,3"` → `[[1, 2], [3]]` (bounds 1..=page_count).
+///
+/// Audit PR-223 (contract "Known differences"): the groups are checked and counted BEFORE any
+/// page list is built. `"1-5000,1-5000,…"` used to expand to one vector per group without a
+/// total limit (and was copied once more as JSON); more than [`MAX_SPLIT_GROUPS`] groups or
+/// [`MAX_SPLIT_PAGES_TOTAL`] pages in total is now "invalid pages specified".
 pub fn parse_split_pages(s: &str, page_count: i64) -> Option<Vec<Vec<i64>>> {
-    let mut out = Vec::new();
+    let mut ranges: Vec<(i64, i64)> = Vec::new();
+    let mut total: i64 = 0;
     for group in s.split(',') {
         let (start, is_range, end) = match group.split_once('-') {
             Some((a, b)) => (a, true, b),
@@ -255,9 +267,13 @@ pub fn parse_split_pages(s: &str, page_count: i64) -> Option<Vec<Vec<i64>>> {
         if !(1 <= first && first <= last && last <= page_count) {
             return None;
         }
-        out.push((first..=last).collect());
+        total = total.checked_add(last - first + 1)?;
+        if ranges.len() >= MAX_SPLIT_GROUPS || total > MAX_SPLIT_PAGES_TOTAL {
+            return None;
+        }
+        ranges.push((first, last));
     }
-    Some(out)
+    Some(ranges.into_iter().map(|(first, last)| (first..=last).collect()).collect())
 }
 
 /// `isinstance(i, int)` list (JSON bool counts as int).
@@ -497,6 +513,14 @@ pub async fn bulk_edit_pdf(
         return Err(ApiError::Validation(drf::non_field("This method does not support all=true.")));
     }
     let documents = sel.documents.clone().unwrap_or_default();
+    // Audit PR-223 (contract "Known differences"): the method-specific validation reads the
+    // document (page count) and builds page lists. Do that only for documents the user may
+    // change; the full check with the method's own needs (ownership, add/delete) follows below.
+    // upstream validates first, so a request that is both invalid and not permitted now answers
+    // 403 instead of 400.
+    if !documents.is_empty() && !has_document_permissions(&mut conn, user, &documents, OperationNeeds::default()).await? {
+        return Err(ApiError::ForbiddenText("Insufficient permissions"));
+    }
     let params = match validate_parameters(&mut conn, method, &documents, &mut parameters).await? {
         Checked::Ok(p) => p,
         Checked::Invalid(v) => return Err(ApiError::Validation(v)),
@@ -689,16 +713,32 @@ pub async fn release_archive_serial_numbers(pool: &PgPool, doc_ids: &[i64]) -> R
 /// `restore_archive_serial_numbers(backup)`.
 pub async fn restore_archive_serial_numbers(pool: &PgPool, backup: &[(i64, Option<i64>)]) -> Result<(), String> {
     for (id, asn) in backup {
+        // A wrapping cast would address another document or write another number (verification/lean
+        // DocumentsWrite DW-1). Values outside `integer` cannot name a row or be stored: skip them.
+        let Some((id32, asn32)) = restore_pair_as_int4(*id, *asn) else {
+            tracing::warn!(target: LOG, "Skipped archive serial number restore for out-of-range entry {id}");
+            continue;
+        };
         // Document.objects.filter(pk=…).update(…) – default manager (without deleted)
         sqlx::query("UPDATE documents_document SET archive_serial_number = $2 WHERE id = $1 AND deleted_at IS NULL")
-            .bind(*id as i32)
-            .bind(asn.map(|a| a as i32))
+            .bind(id32)
+            .bind(asn32)
             .execute(pool)
             .await
             .map_err(db)?;
     }
     tracing::info!(target: LOG, "Restored archive serial numbers for documents {}", py_list(&backup.iter().map(|b| b.0).collect::<Vec<_>>()));
     Ok(())
+}
+
+/// Narrows one backup entry to the `integer` columns without wrapping; `None` if id or ASN does not fit.
+fn restore_pair_as_int4(id: i64, asn: Option<i64>) -> Option<(i32, Option<i32>)> {
+    let id32 = i32::try_from(id).ok()?;
+    let asn32 = match asn {
+        Some(a) => Some(i32::try_from(a).ok()?),
+        None => None,
+    };
+    Some((id32, asn32))
 }
 
 fn backup_json(backup: &[(i64, i64)]) -> Value {
@@ -716,6 +756,14 @@ fn backup_restore_list(backup: &[(i64, i64)]) -> Vec<(i64, Option<i64>)> {
 /// `delete.si(doc_ids)`.
 fn delete_sig(ids: &[i64]) -> Signature {
     Signature { args: vec![json!(ids)], ..Signature::immutable(BULK_DELETE, Map::new()) }
+}
+
+/// Result of a method that works document by document: `Ok` only if none failed (audit PR-225).
+fn partial_failure(method: &str, failed: &[i64]) -> ExecResult {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{method} failed for {} document(s) {}; the other selected documents were processed", failed.len(), py_list(failed)))
 }
 
 /// `restore_archive_serial_numbers_task.s(backup)`.
@@ -799,6 +847,7 @@ impl Exec {
             }
         }
         drop(conn);
+        let mut failed: Vec<i64> = Vec::new();
         for pair in pairs {
             let root = pair.root.id;
             if pair.source.mime_type != "application/pdf" {
@@ -818,9 +867,13 @@ impl Exec {
             .await;
             if let Err(e) = r {
                 tracing::error!(target: LOG, "Error rotating document {root}: {e}");
+                failed.push(root);
             }
         }
-        Ok(())
+        // Audit PR-225 (contract "Known differences"): upstream only logs and answers "OK". Here
+        // every document is still tried, but a failure (broken PDF, full disk, queue error) makes
+        // the call fail and names the documents without a new version.
+        partial_failure("rotate", &failed)
     }
 
     /// `bulk_edit.merge`
@@ -953,10 +1006,11 @@ impl Exec {
             }
         }
         .await;
-        if let Err(e) = r {
+        // Audit PR-225 (contract "Known differences"): upstream only logs and answers "OK"
+        if let Err(e) = &r {
             tracing::error!(target: LOG, "Error splitting document {}: {e}", doc.id);
         }
-        Ok(())
+        r.map_err(|e| format!("split of document {} failed: {e}", doc.id))
     }
 
     /// `bulk_edit.delete_pages`
@@ -1129,7 +1183,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restore_pair_never_wraps() {
+        assert_eq!(restore_pair_as_int4(5, Some(7)), Some((5, Some(7))));
+        assert_eq!(restore_pair_as_int4(5, None), Some((5, None)));
+        // 2^32 + 5 would wrap to document 5.
+        assert_eq!(restore_pair_as_int4(4_294_967_301, Some(7)), None);
+        assert_eq!(restore_pair_as_int4(5, Some(4_294_967_303)), None);
+        assert_eq!(restore_pair_as_int4(i64::from(i32::MAX), Some(i64::from(i32::MAX))), Some((i32::MAX, Some(i32::MAX))));
+    }
+
+    #[test]
     fn split_pages() {
+        // Audit PR-225: a failed document is reported, complete success needs all of them
+        assert_eq!(partial_failure("rotate", &[]), Ok(()));
+        let e = partial_failure("rotate", &[4, 9]).unwrap_err();
+        assert!(e.contains("rotate failed for 2 document(s)") && e.contains('4') && e.contains('9'), "{e}");
         assert_eq!(parse_split_pages("1-2,3", 3), Some(vec![vec![1, 2], vec![3]]));
         assert_eq!(parse_split_pages(" 2 ", 3), Some(vec![vec![2]]));
         assert_eq!(parse_split_pages("1-4", 3), None);
@@ -1138,6 +1206,16 @@ mod tests {
         assert_eq!(parse_split_pages("", 3), None);
         assert_eq!(parse_split_pages("1-", 3), None);
         assert_eq!(parse_split_pages("1-2-3", 3), None);
+        // Audit PR-223: bounded before anything is allocated
+        let n = 1_000_000;
+        let overlapping = vec![format!("1-{n}"); 60].join(",");
+        assert_eq!(parse_split_pages(&overlapping, n), None, "60 × 1,000,000 pages");
+        let many_groups = vec!["1"; MAX_SPLIT_GROUPS + 1].join(",");
+        assert_eq!(parse_split_pages(&many_groups, 3), None);
+        let at_limit = vec!["1"; MAX_SPLIT_GROUPS].join(",");
+        assert_eq!(parse_split_pages(&at_limit, 3).map(|g| g.len()), Some(MAX_SPLIT_GROUPS));
+        assert_eq!(parse_split_pages(&format!("1-{MAX_SPLIT_PAGES_TOTAL}"), n).map(|g| g[0].len() as i64), Some(MAX_SPLIT_PAGES_TOTAL));
+        assert_eq!(parse_split_pages(&format!("1-{MAX_SPLIT_PAGES_TOTAL},1"), n), None);
         assert_eq!(parse_split_pages("a", 3), None);
     }
 

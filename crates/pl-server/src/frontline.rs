@@ -155,12 +155,26 @@ impl Drop for AccessGuard {
     }
 }
 
-/// Path for the access log: share links are capability URLs and are redacted.
+/// Path prefixes whose next segment is a secret (capability URL): share links, the password-reset
+/// key and the e-mail confirmation key of pl-accounts (audit PR-258). `(prefix, kept literals)`:
+/// a segment listed in the second part is a fixed sub-page, not a key.
+const SECRET_PATH_PREFIXES: &[(&str, &[&str])] =
+    &[("/share/", &[]), ("/accounts/password/reset/key/", &["done"]), ("/accounts/confirm-email/", &[])];
+
+/// Path for logs: the secret segment of capability URLs is replaced by `<redacted>` (share links,
+/// password-reset keys, e-mail confirmation keys). Everything after the secret segment is dropped
+/// too, so a malformed longer path cannot carry the key into the log either.
 pub fn log_path(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("/share/")
-        && !rest.is_empty()
-    {
-        return "/share/<redacted>".to_owned();
+    for (prefix, literals) in SECRET_PATH_PREFIXES {
+        if let Some(rest) = path.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            let segment = rest.split('/').next().unwrap_or("");
+            if literals.contains(&segment) {
+                break;
+            }
+            return format!("{prefix}<redacted>");
+        }
     }
     path.to_owned()
 }
@@ -169,8 +183,40 @@ pub fn log_path(path: &str) -> String {
 /// same host every client appears as `127.0.0.1`; a forwarding header marks such requests as
 /// not local.
 pub fn health_is_local(peer: Option<std::net::SocketAddr>, headers: &axum::http::HeaderMap) -> bool {
-    peer.is_some_and(|p| p.ip().to_canonical().is_loopback())
-        && !["x-forwarded-for", "forwarded", "x-real-ip"].iter().any(|h| headers.contains_key(*h))
+    peer.is_some_and(|p| p.ip().to_canonical().is_loopback()) && !PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+/// Headers only a proxy adds.
+const PROXY_HEADERS: &[&str] =
+    &["x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "via"];
+
+/// Audit PR-280: [`health_is_local`] plus two signs of a same-host proxy that adds no forwarding
+/// header: the `Host` header names something other than this machine's loopback (proxies that keep
+/// the public host name: HAProxy, Caddy, Traefik, Apache with `ProxyPreserveHost`), or the request
+/// is HTTP/1.0 (nginx's default towards its upstream). The local supervisors (desktop app,
+/// container health check, smoke scripts) use HTTP/1.1 with a loopback `Host`.
+///
+/// Not covered (see contract, Known differences): a same-host proxy that speaks HTTP/1.1, adds no
+/// forwarding header **and** rewrites `Host` to the loopback address.
+pub fn health_is_direct_local(peer: Option<std::net::SocketAddr>, headers: &axum::http::HeaderMap, version: axum::http::Version) -> bool {
+    if !health_is_local(peer, headers) || version == axum::http::Version::HTTP_10 {
+        return false;
+    }
+    match headers.get(header::HOST) {
+        None => true,
+        Some(h) => h.to_str().is_ok_and(host_is_loopback),
+    }
+}
+
+/// `localhost`, `127.x.y.z` or `[::1]`, with or without a port.
+fn host_is_loopback(host: &str) -> bool {
+    let host = host.trim();
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(h, port)| if port.bytes().all(|b| b.is_ascii_digit()) { h } else { host }),
+    };
+    let name = name.trim_end_matches('.');
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 pub async fn frontline(State(f): State<Arc<Frontline>>, req: Request, next: Next) -> Response {
@@ -200,7 +246,10 @@ pub async fn frontline(State(f): State<Arc<Frontline>>, req: Request, next: Next
     }
 
     let (resp, via) =
-        if path == HEALTH_PATH && (method == Method::GET || method == Method::HEAD) && health_is_local(peer_addr, req.headers()) {
+        if path == HEALTH_PATH
+            && (method == Method::GET || method == Method::HEAD)
+            && health_is_direct_local(peer_addr, req.headers(), req.version())
+        {
             (health(&f), "internal")
         } else if let Some(asset) = f.branding.enabled.then(|| crate::branding::asset_response(&method, &path)).flatten() {
             (asset, "internal")
@@ -234,7 +283,8 @@ pub async fn frontline(State(f): State<Arc<Frontline>>, req: Request, next: Next
             if brand {
                 resp = f.branding.inject_response(resp).await;
             }
-            if compression_enabled(&f.settings) {
+            // PR-271: responses that carry a secret are never compressed (no length side channel).
+            if compression_enabled(&f.settings) && !compress::carries_secret(&path) {
                 resp = compress::compress(resp, &info.accept_encoding).await;
             }
             (resp, "rust")
@@ -291,5 +341,50 @@ mod health_tests {
         let mut h = HeaderMap::new();
         h.insert("forwarded", HeaderValue::from_static("for=203.0.113.9"));
         assert!(!health_is_local(Some(lo), &h));
+    }
+
+    /// PR-280: a same-host proxy without forwarding headers is recognised by the public `Host`
+    /// it keeps or by HTTP/1.0; the local supervisors (loopback `Host`, HTTP/1.1) still get through.
+    #[test]
+    fn health_not_local_through_headerless_proxy() {
+        use super::health_is_direct_local as direct;
+        use axum::http::Version;
+        let lo: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let host = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(axum::http::header::HOST, HeaderValue::from_static(v));
+            h
+        };
+        for ok in ["localhost", "localhost:8000", "127.0.0.1:8000", "127.0.0.1", "[::1]:8000", "LOCALHOST."] {
+            assert!(direct(Some(lo), &host(ok), Version::HTTP_11), "{ok}");
+        }
+        assert!(direct(Some(lo), &HeaderMap::new(), Version::HTTP_11), "no Host");
+        for public in ["docs.example.org", "docs.example.org:443", "192.0.2.7:8000", "localhost.example.org", "[2001:db8::1]"] {
+            assert!(!direct(Some(lo), &host(public), Version::HTTP_11), "{public}");
+        }
+        assert!(!direct(Some(lo), &host("127.0.0.1:8000"), Version::HTTP_10), "nginx default upstream protocol");
+        let mut h = host("localhost");
+        h.insert("via", HeaderValue::from_static("1.1 proxy"));
+        assert!(!direct(Some(lo), &h, Version::HTTP_11));
+        assert!(!direct(Some("192.0.2.1:5000".parse().unwrap()), &host("localhost"), Version::HTTP_11));
+    }
+
+    /// PR-258: no log line carries a password-reset key, an e-mail confirmation key or a share slug.
+    #[test]
+    fn log_path_redacts_capability_urls() {
+        use super::log_path;
+        assert_eq!(log_path("/share/AbC123/"), "/share/<redacted>");
+        assert_eq!(log_path("/share/"), "/share/");
+        assert_eq!(log_path("/accounts/password/reset/key/3f-c9x7ab-0123456789abcdef/"), "/accounts/password/reset/key/<redacted>");
+        assert_eq!(log_path("/accounts/password/reset/key/3f-set-password/"), "/accounts/password/reset/key/<redacted>");
+        assert_eq!(log_path("/accounts/password/reset/key/SECRET/extra/SECRET"), "/accounts/password/reset/key/<redacted>");
+        assert_eq!(log_path("/accounts/password/reset/key/done/"), "/accounts/password/reset/key/done/");
+        assert_eq!(log_path("/accounts/password/reset/"), "/accounts/password/reset/");
+        assert_eq!(log_path("/accounts/confirm-email/MQ:1abc:signature/"), "/accounts/confirm-email/<redacted>");
+        assert_eq!(log_path("/accounts/confirm-email/"), "/accounts/confirm-email/");
+        assert_eq!(log_path("/api/documents/7/"), "/api/documents/7/");
+        for p in ["/share/s3cr3t", "/accounts/password/reset/key/s3cr3t/", "/accounts/confirm-email/s3cr3t/"] {
+            assert!(!log_path(p).contains("s3cr3t"), "{p}");
+        }
     }
 }

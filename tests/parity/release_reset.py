@@ -20,6 +20,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -38,11 +39,40 @@ _spec.loader.exec_module(w2)
 B_DB = os.environ.get("RELRUN_B_DB", "pl_relrun_bw")
 B_TPL = os.environ.get("RELRUN_B_TPL", "pl_relrun_bw_tpl")
 B_PORT = int(os.environ.get("RELRUN_B_PORT", "58441"))
-B_DIR = Path(os.environ["RELRUN_B_DIR"])
+if not os.environ.get("RELRUN_B_DIR"):
+    raise SystemExit("[release-reset] RELRUN_B_DIR is not set (tests/parity/release-run.sh sets it); nothing was changed")
+B_DIR = Path(os.environ["RELRUN_B_DIR"]).resolve()
 B_MANIFEST = Path(str(B_DIR) + ".manifest.json")
-PROTECTED = {"paperless", "paperless_snapshot", "pl_scale_1m"}
-assert B_DB not in PROTECTED and B_TPL not in PROTECTED and B_DB != B_TPL
+# Ownership markers written by tests/parity/release-run.sh: a file in its work dir (parent of B_DIR)
+# and a comment on every database it creates. Without them nothing is dropped or deleted.
+WORK_MARKER = ".paperrust-relrun"
+DB_MARKER = "paperrust-relrun"
+_DB_RE = re.compile(r"pl_relrun_[a-z0-9_]{1,40}")
 ADMIN_TOKEN = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a001"  # local test value (reference/users.json)
+
+
+def _db_comment(name: str) -> str | None:
+    """Comment of database `name` on the reference instance; None if the database does not exist."""
+    out = w2.psql("SELECT 'x' || coalesce(shobj_description(oid, 'pg_database'), '') "
+                  f"FROM pg_database WHERE datname = '{name}'").strip()
+    return out[1:] if out else None
+
+
+def preflight() -> None:
+    """Refuses foreign targets before the first change (explicit checks, no asserts)."""
+    def refuse(msg: str):
+        raise SystemExit(f"[release-reset] refusing: {msg}; nothing was changed")
+
+    if not (_DB_RE.fullmatch(B_DB) and _DB_RE.fullmatch(B_TPL)) or B_DB == B_TPL:
+        refuse(f"RELRUN_B_DB={B_DB!r} / RELRUN_B_TPL={B_TPL!r} are not release-run names (pl_relrun_*)")
+    if not (B_DIR.parent / WORK_MARKER).is_file():
+        refuse(f"{B_DIR.parent} is not a release-run work dir ({WORK_MARKER} missing)")
+    if B_DIR.is_symlink() or (B_DIR.exists() and not B_DIR.is_dir()):
+        refuse(f"{B_DIR} is not a plain directory")
+    if _db_comment(B_TPL) != DB_MARKER:
+        refuse(f"template {B_TPL} is missing or not marked '{DB_MARKER}' (created by release-run.sh)")
+    if _db_comment(B_DB) not in (None, DB_MARKER):
+        refuse(f"database {B_DB} exists but is not marked '{DB_MARKER}'")
 
 
 def _tree() -> list:
@@ -77,7 +107,8 @@ def reset_b_db() -> None:
     for attempt in range(5):
         try:
             w2.psql(f"DROP DATABASE IF EXISTS {B_DB} WITH (FORCE)",
-                    f"CREATE DATABASE {B_DB} OWNER paperless TEMPLATE {B_TPL} STRATEGY WAL_LOG")
+                    f"CREATE DATABASE {B_DB} OWNER paperless TEMPLATE {B_TPL} STRATEGY WAL_LOG",
+                    f"COMMENT ON DATABASE {B_DB} IS '{DB_MARKER}'")
             return
         except RuntimeError as e:
             if attempt == 4 or "being accessed" not in str(e):
@@ -110,6 +141,7 @@ def wait_b(timeout_s: float = 60.0) -> int:
 
 def main() -> int:
     t0 = time.perf_counter()
+    preflight()
     w2.reset_db()
     fa = w2.reset_files()
     w2.reset_redis()

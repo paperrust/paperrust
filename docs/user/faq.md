@@ -70,13 +70,22 @@ Duplikate.
 
 ## Wie viel Speicher braucht PaperRust? Läuft es auf einem Raspberry Pi?
 
-Gemessen auf einem ARM-Kleinrechner (6 Kerne, 8 GB RAM, Docker): frisch
-gestartet rund 100 MiB für PaperRust plus rund 70 MiB für PostgreSQL. Nach dem Einlesen mit
-Texterkennung hielt PaperRust in dieser Messung rund 900 MiB fest; das wurde inzwischen verbessert
-(Sprachmodelle werden nach Leerlauf freigegeben), eine neue Messung folgt. Die Datenbank braucht
-bei PaperRust mehr Speicher und Platz als bei paperless-ngx. Ein Raspberry Pi 4/5 mit 64-Bit-System
-sollte gehen (gleiche Architektur), ist aber nicht eigens gemessen. Zahlen und Bedingungen:
-[Release-Notizen → Leistung](../RELEASE-NOTES-0.1.0.md#leistung).
+Zwei Messungen liegen vor, beide in Docker mit PostgreSQL 17 und je einem Lauf, bei dem 230
+erfundene Dokumente (200 PDFs mit Text, 30 Scans) eingelesen wurden. Angegeben ist der Speicher im
+Leerlauf, PaperRust + Datenbank:
+
+| Gerät | Datum, Stand | frisch gestartet | nach 230 Dokumenten |
+|---|---|---:|---:|
+| ARM-Kleinrechner, 6 Kerne (4 für die Container), 8 GB RAM, NVMe | 20.11.2026, Commit `e546b8f` | 74 + 64 = 138 MiB | 420 + 74 = 494 MiB |
+| Raspberry Pi 5, 8 GB RAM, microSD (3 Kerne für die Container) | 22.11.2026, Version 0.1.1 | 51 + 72 = 123 MiB | 306 + 81 = 387 MiB |
+
+Während des Einlesens liegt der Bedarf höher als im Leerlauf. Die Datenbank braucht bei PaperRust
+mehr Speicher und Platz als bei paperless-ngx. Ein **Raspberry Pi 5** ist damit gemessen (auf der
+microSD-Karte antwortete die Oberfläche während eines Stapel-Imports zeitweise langsamer). Ein
+**Raspberry Pi 4** ist **nicht gemessen**; mit 64-Bit-System sollte er gehen (gleiche Architektur),
+belegt ist das nicht. Die Berichte liegen im Repository unter
+`results/benchmark/2026-11-20-arm64/bericht.md` und `results/benchmark/2026-11-22-pi5/bericht.md`;
+ältere Zahlen und Bedingungen: [Release-Notizen → Leistung](../RELEASE-NOTES-0.1.0.md#leistung).
 
 <a id="ai"></a>
 
@@ -97,8 +106,9 @@ Prozesse (getrennter Worker) gibt es einen gemeinsamen Cache in PostgreSQL: `PAP
 
 ## Gibt es ein Docker-Image?
 
-Das Image lässt sich aus dem Repository bauen (`docker/Dockerfile`, amd64 und arm64); veröffentlicht
-ist es noch nicht ([Installation → Docker](installation.md#docker)).
+Ja: `ghcr.io/paperrust/paperrust` für amd64 und arm64, der Tag ist die Version (z. B. `0.1.3`).
+Es lässt sich auch selbst aus dem Repository bauen (`docker/Dockerfile`). Siehe
+[Installation → Docker](installation.md#docker).
 
 <a id="why-rust"></a>
 

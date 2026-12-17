@@ -97,9 +97,19 @@ pub fn generate_totp_secret() -> String {
     b32encode(&bytes)
 }
 
-/// `hotp_value(secret, counter)`; `None` if the secret is not valid base32 (python raises).
+/// Shortest TOTP key accepted anywhere (PR-058): 80 bit = 16 base32 characters, the shortest key
+/// authenticator apps issue. allauth itself generates 160 bit. A missing, empty or shorter key is
+/// not a second factor (the code would be computable without knowing anything about the account).
+pub const MIN_TOTP_SECRET_BYTES: usize = 10;
+
+/// `hotp_value(secret, counter)`; `None` if the secret is not valid base32 (python raises) or
+/// decodes to fewer than [`MIN_TOTP_SECRET_BYTES`] bytes (PaperRust: never accept such a key;
+/// upstream computes a code even from an empty key).
 pub fn hotp_value(secret: &str, counter: u64) -> Option<u32> {
     let key = b32decode_casefold(secret)?;
+    if key.len() < MIN_TOTP_SECRET_BYTES {
+        return None;
+    }
     let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(&key).ok()?;
     mac.update(&counter.to_be_bytes());
     let digest = mac.finalize().into_bytes();
@@ -215,8 +225,23 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Shortest recovery seed accepted (PR-362): 40 hex characters = 160 bit. allauth writes
+/// `secrets.token_hex(40)` (80 characters); same rule as `pl_accounts::views::recovery_state`.
+pub const MIN_RECOVERY_SEED_HEX: usize = 40;
+
+/// A usable recovery seed: at least [`MIN_RECOVERY_SEED_HEX`] characters, hex digits only.
+pub fn is_valid_recovery_seed(seed: &str) -> bool {
+    seed.len() >= MIN_RECOVERY_SEED_HEX && seed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// `RecoveryCodes.generate_codes` for a (decrypted) seed.
+///
+/// PaperRust (PR-362): a missing, short or non-hex seed yields **no** codes. Upstream computes
+/// codes from any string, also the empty one, which makes them predictable for a broken record.
 pub fn generate_recovery_codes(seed: &str) -> Vec<String> {
+    if !is_valid_recovery_seed(seed) {
+        return Vec::new();
+    }
     let Ok(mut h) = <Hmac<Sha1> as Mac>::new_from_slice(seed.as_bytes()) else {
         return Vec::new();
     };
@@ -233,12 +258,23 @@ pub fn generate_recovery_codes(seed: &str) -> Vec<String> {
 }
 
 /// `RecoveryCodes.get_unused_codes` for an authenticator `data` JSON.
+///
+/// PaperRust (PR-362): fails closed. No codes when the seed is missing or invalid, or when
+/// `used_mask` is missing, not a non-negative integer or has bits beyond the code count
+/// (upstream falls back to an empty seed and mask 0). A migrated list is returned as stored.
 pub fn unused_recovery_codes(data: &serde_json::Value) -> Vec<String> {
     if let Some(migrated) = data.get("migrated_codes").and_then(|v| v.as_array()) {
         return migrated.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
     }
-    let seed = data.get("seed").and_then(|v| v.as_str()).unwrap_or("");
-    let used = data.get("used_mask").and_then(|v| v.as_u64()).unwrap_or(0);
+    let Some(seed) = data.get("seed").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let Some(used) = data.get("used_mask").and_then(|v| v.as_u64()) else {
+        return Vec::new();
+    };
+    if used >> RECOVERY_CODE_COUNT != 0 {
+        return Vec::new();
+    }
     generate_recovery_codes(seed).into_iter().enumerate().filter(|(i, _)| used & (1u64 << i) == 0).map(|(_, c)| c).collect()
 }
 
@@ -282,6 +318,26 @@ mod tests {
         assert!(validate_totp_code_at("not base32!", "123456", 59).is_err());
     }
 
+    /// PR-058: an empty, missing or too short key is never a second factor – activation and every
+    /// login path go through `validate_totp_code`, which reports `BadSecret` instead of a result.
+    #[test]
+    fn empty_and_short_secrets_are_rejected() {
+        // What upstream would accept for an empty key: HMAC-SHA1 with key b"" over the counter.
+        let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(b"").unwrap();
+        mac.update(&1u64.to_be_bytes());
+        let d = mac.finalize().into_bytes();
+        let o = (d[19] & 0x0f) as usize;
+        let code = format_hotp_value(u32::from_be_bytes([d[o] & 0x7f, d[o + 1], d[o + 2], d[o + 3]]) % 1_000_000);
+        assert_eq!(validate_totp_code_at("", &code, 30), Err(BadSecret), "empty key");
+        assert_eq!(hotp_value("", 1), None);
+        // 5 bytes (8 base32 characters) and 9 bytes: below the minimum
+        assert_eq!(validate_totp_code_at("MZXW6YTB", "123456", 30), Err(BadSecret));
+        assert_eq!(hotp_value(&b32encode(b"123456789"), 1), None);
+        // 10 bytes (16 characters, the usual app format) and allauth's 20 bytes work
+        assert!(hotp_value("JBSWY3DPEHPK3PXP", 1).is_some());
+        assert!(hotp_value(&generate_totp_secret(), 1).is_some());
+    }
+
     #[test]
     fn url_like_allauth() {
         assert_eq!(
@@ -305,6 +361,37 @@ mod tests {
         assert_eq!(unused[0], codes[1]);
         let expected = include_str!("../tests/recovery_vector.txt").trim().split(',').map(str::to_string).collect::<Vec<_>>();
         assert_eq!(codes, expected);
+    }
+
+    /// PR-362: broken recovery records give no codes instead of codes derived from `""` / mask 0.
+    #[test]
+    fn broken_recovery_records_give_no_codes() {
+        use serde_json::json;
+        let seed = generate_recovery_seed();
+        assert_eq!(generate_recovery_codes(&seed).len(), RECOVERY_CODE_COUNT);
+        assert_eq!(unused_recovery_codes(&json!({"seed": seed, "used_mask": 0})).len(), RECOVERY_CODE_COUNT);
+        let long_non_hex = "z".repeat(80);
+        let too_short = "a".repeat(39);
+        for bad_seed in ["", "seed", "abc", long_non_hex.as_str(), too_short.as_str()] {
+            assert!(generate_recovery_codes(bad_seed).is_empty(), "{bad_seed}");
+        }
+        for bad in [
+            json!({}),
+            json!({"used_mask": 0}),
+            json!({"seed": "", "used_mask": 0}),
+            json!({"seed": null, "used_mask": 0}),
+            json!({"seed": 12, "used_mask": 0}),
+            json!({"seed": seed}),
+            json!({"seed": seed, "used_mask": null}),
+            json!({"seed": seed, "used_mask": -1}),
+            json!({"seed": seed, "used_mask": "0"}),
+            json!({"seed": seed, "used_mask": 1.5}),
+            json!({"seed": seed, "used_mask": 1u64 << RECOVERY_CODE_COUNT}),
+        ] {
+            assert!(unused_recovery_codes(&bad).is_empty(), "{bad}");
+        }
+        // migrated lists keep working as stored
+        assert_eq!(unused_recovery_codes(&json!({"migrated_codes": ["11112222", "33334444"]})), vec!["11112222", "33334444"]);
     }
 
     #[test]

@@ -8,8 +8,10 @@ time as upstream. The locks stay active in every case. Two tasks can then race o
 advisory locks. This folder holds small TLA+ models of that code. The TLC model checker tries
 **every interleaving** of the tasks within the bounds below and checks that nothing bad can happen.
 
-Last checked against commit `fd5dd31b` (2026-11-23, includes the duplicate check of shrunk files `paperrust_source_checksum`) (see the skill `.claude/skills/verify-parallel-ingest/SKILL.md`
-for the exact files and functions covered).
+Last checked against commit `564fa5ce` plus the uncommitted working tree of 2026-11-29 (audit fixes:
+tag lookup with an owner scope PR-279, more statements at the end of `store_all`; `claim_unique`, the
+ASN/checksum locks and `store` unchanged since `fd5dd31b`) (see the skill
+`.claude/skills/verify-parallel-ingest/SKILL.md` for the exact files and functions covered).
 
 ## What is promised, and the harm if it breaks
 
@@ -18,7 +20,8 @@ for the exact files and functions covered).
 | P1 | Two uploads with the same ASN at the same time: one is stored, the other gets the normal "ASN already exists" message, never a raw database error. | The user sees a cryptic `IntegrityError`; the failure is not classified (no `asn_already_exists` status). | `NoRawUniqueError` |
 | P2 | With `CONSUMER_DELETE_DUPLICATES` on, the same file uploaded several times at once is stored **at most once** - also when PaperRust stores a shrunk copy of it (`PAPERRUST_SHRINK_ON_INGEST_MB`). | Duplicate documents, although the admin asked for duplicates to be deleted (the database has no unique constraint on the checksum, so nothing else stops it). | `NoDuplicateStored` |
 | P3 | A rejection is never wrong: "ASN already exists" or "duplicate" only when a stored document really has that ASN / content. With P2 and no deadlock this also means "never all of them rejected". | A document is lost (original deleted as a "duplicate" of nothing). | `RejectionJustified` |
-| P4 | Tags from barcodes / sub-folders: several tasks asking for "Invoice" and "INVOICE" at once get one tag, the same id, and no error. | Two tags differing only in case, or a failed tag assignment. | `OneTagPerName`, `NoRawUniqueError`, `SameTagForSameName` (in `TagGetOrCreate.tla`) |
+| P4 | Tags from barcodes / sub-folders: several tasks asking for "Invoice" and "INVOICE" at once get one tag, the same id, and no error. Since PR-279 "one tag" means one tag **without owner** per name (a user's private tag of the same name may exist next to it), and "the same id" is promised between tasks with the same scope (see "Tag scopes" below). | Two tags differing only in case, or a failed tag assignment. | `OneTagPerName`, `NoRawUniqueError`, `SameTagForSameName` (in `TagGetOrCreate.tla`) |
+| P5 | A tag looked up for a document of user A (or, with `consumer_unowned_public_only`, for a document without owner) is never another user's private tag (PR-279). | A private tag name leaks onto someone else's document. | `ResultInScope` |
 
 `UniqueAsn` (no two documents share an ASN) is also checked; the database's unique index already
 guarantees it, it is there as a sanity check of the model.
@@ -27,7 +30,7 @@ TLC's built-in deadlock check is on: every run must reach the state "all tasks f
 ## Result
 
 All properties **hold** for the code as it is (configs `Ingest_code`, `Ingest_code_keepdups`,
-`Tag_code`, and with `--deep` also `Deep_ingest_code`).
+`Tag_code`, `Tag_code_scopes`, `Tag_code_unowned`, and with `--deep` also `Deep_ingest_code`).
 
 Each property has been seen **failing** on a deliberately broken variant, so the check is able to
 catch a regression:
@@ -42,15 +45,31 @@ catch a regression:
 | re-check moved after `insert_document` (it then sees its own row) (`Broken_recheck_after_insert`) | `RejectionJustified` |
 | no ASN lock and no unique index (`Broken_no_lock_no_index`) | `UniqueAsn` |
 | tag lock removed (`Tag_broken_no_lock_case/_same/_ids`) | `OneTagPerName` / `NoRawUniqueError` / `SameTagForSameName` |
+| tag lookup without the owner filter - the code before PR-279 (`Tag_broken_no_scope`) | `ResultInScope` |
 
 Scope boundary, not a regression: `Scope_external_api_writer` shows that an **API edit** that sets
 the same ASN on another document at the same moment (it takes no advisory lock) can still give the
 consume task a raw unique-constraint error. The contract only promises P1 between consume tasks.
 
+### Tag scopes (PR-279, 2026-11-29)
+
+`get_or_create_tag_for` looks only among the tags its scope allows: `Owner(o)` = o's own tag first,
+then one without owner; `Unowned` = only tags without owner; `Everyone` = any tag, one without owner
+first. Lock, transaction and insert are as before, and a new tag never has an owner. Two things follow
+on purpose and are not races:
+
+- A tag without owner can now be created next to a user's private tag of the same name (before, the
+  private tag was reused for everybody). `Tag_scope_private_names` shows it: the old promise "one tag
+  per name at all" (`OneTagPerNameStrict`) fails there; it still holds while every caller uses
+  `Everyone` and is checked in `Tag_code`.
+- With `Everyone`, a caller that runs before a tag without owner exists gets a user's tag, a caller
+  after it gets the one without owner (also one after the other). `SameTagForSameName` allows exactly
+  this case and nothing else.
+
 ## Run it
 
 ```bash
-bash verification/parallel-ingest/run.sh          # all 17 checks, about 1 min
+bash verification/parallel-ingest/run.sh          # all 21 checks, about 2 min
 bash verification/parallel-ingest/run.sh --deep   # plus 4 concurrent tasks, about 11 min more
 bash verification/parallel-ingest/run.sh --trace Broken_no_asn_lock   # print one counterexample
 ```
@@ -65,8 +84,11 @@ expected (code configs pass, broken configs fail with the named property).
 - `ParallelIngest`: 3 concurrent consume tasks, ASN values {none, 1, 2}, 2 different file contents,
   every combination of ASN/content/"shrunk or not" per task (1728 starting states, ~2.5 million
   states). `--deep`: 4 tasks, ASN {none, 1} (~44 million states).
-- `TagGetOrCreate`: 4 concurrent callers, one tag word in two spellings ("lower"/"UPPER"), every
-  combination.
+- `TagGetOrCreate`: `Tag_code`: 4 concurrent callers with scope `Everyone`, one tag word in two
+  spellings ("lower"/"UPPER"), every combination, no tags at the start. `Tag_code_scopes` /
+  `Tag_code_unowned`: 3 callers, each with any scope of {`Everyone` or `Unowned`, `Owner(alice)`,
+  `Owner(bob)`}; at the start every combination of "a tag without owner" and "a private tag of alice"
+  (each absent or present in either spelling).
 - Each task may also fail at any point between writing its row and COMMIT (disk full, workflow
   error ...), which rolls back and releases its locks.
 
@@ -95,7 +117,16 @@ that is an argument, not something TLC proved.
 ## Not covered
 
 - Writers outside the consumer (API edit / bulk edit of ASN, tags created in the UI): they take no
-  advisory lock. See `Scope_external_api_writer`.
+  advisory lock. See `Scope_external_api_writer`. Tags that change owner or are deleted while a lookup
+  runs are not modelled either (the tags at the start stay as they are).
+- The statements `store_all` runs after the ASN write and before COMMIT (task row: `record_task_document`
+  and since PR-017 `set_task_header`; `system_note::set_truncation`; since PR-325/327 `record_vision_tx`
+  with `pg_advisory_xact_lock(class, document)` on the id of the document just inserted): they neither
+  read nor write ASN, checksum or tags. The transcript lock uses the two-integer advisory key space (the
+  ASN/checksum/tag locks use the one-bigint space) and an id no other transaction can know before the
+  commit, so it cannot close a lock cycle with them (read from the code, not modelled).
+- New versions (`create_version`: root row `FOR UPDATE`, then read-only queries incl. the PR-222 rights
+  check) and reprocessing (`reprocess.rs`: `record_vision_tx` inside the transaction, before `MEDIA_LOCK`).
 - File names on disk (`MEDIA_LOCK`, unique-name search, unique DB columns), search index, classifier
   cache, the task queue (`pl-queue` claiming and redelivery was not changed by `499c72f0` apart from
   the worker count).

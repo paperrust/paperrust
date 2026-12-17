@@ -17,6 +17,8 @@ pl-queue.workspace = true
 pl-authz.workspace = true
 # pyset (m2m order like CPython set), W11.
 pl-core.workspace = true
+# Free-space helper (`sysinfo::storage`) for PAPERRUST_MIN_FREE_BYTES (audit 2026-12 D).
+pl-system.workspace = true
 # Barcodes, TIFF→PDF, qpdf replacement, text thumbnails (docs/contract/pl-pdfops.md §5).
 pl-pdfops.workspace = true
 # PDF tools (PdfCraft in the child process): repair/shrink on ingestion. CORE-REQUEST: [workspace.dependencies]

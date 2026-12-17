@@ -117,7 +117,7 @@ async fn inner(
             let mut q = crate::trash::trash_select(&user);
             q.order_by((a("documents_document"), a("created")), Order::Desc);
             let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-            let rows: Vec<(i32,)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+            let rows: Vec<(i32,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
             rows.into_iter().map(|(i,)| i64::from(i)).collect()
         }
     };
@@ -132,7 +132,7 @@ async fn inner(
             .limit(1)
             .to_owned();
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-        if sqlx::query_with(&sql, values).fetch_optional(&mut *conn).await?.is_some() {
+        if sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *conn).await?.is_some() {
             return Err(ApiError::ForbiddenText("Insufficient permissions"));
         }
     }
@@ -167,13 +167,56 @@ async fn inner(
         }
     } else {
         let ids = doc_ids.clone().unwrap_or_else(|| docs.clone());
-        if let Err(e) = crate::softdelete::empty_trash(&mut conn, &lctx, &media, &ids).await {
-            tracing::error!(target: "paperless.tasks", "Error while emptying trash: {e:?}");
+        // Audit PR-217 (contract "Known differences"): upstream calls `empty_trash` on a plain
+        // connection (every statement commits on its own), swallows its error and answers OK.
+        // Here the whole deletion is ONE transaction; an error rolls all of it back (notes,
+        // share links, custom fields, rows, audit entries – no file was touched yet) and the
+        // request fails, so "OK" always means "deleted completely". Files go after the commit.
+        let emptied = async {
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            let emptied = crate::softdelete::empty_trash_rows(&mut tx, &lctx, &ids).await?;
+            tx.commit().await?;
+            Ok::<_, ApiError>(emptied)
+        }
+        .await;
+        drop(conn);
+        match emptied {
+            Ok(emptied) => emptied.remove_files(state.db(), &media).await,
+            Err(e) => {
+                tracing::error!(target: "paperless.tasks", "Error while emptying trash: {e:?}");
+                return Err(empty_failed(e));
+            }
         }
         out_ids = Some(ids);
     }
     let body = json!({"result": "OK", "doc_ids": out_ids});
     Ok(pl_core::Drf::ok(body).indent(ctx.negotiation.indent).into_response())
+}
+
+/// Answer when emptying the trash failed (nothing was deleted): a database error keeps its own
+/// rendering (503 when the database is unreachable), everything else is a 500 without internals.
+fn empty_failed(e: ApiError) -> ApiError {
+    match e {
+        ApiError::Database(_) => e,
+        _ => ApiError::Core(pl_core::ApiError::django_text(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Error emptying trash, nothing was deleted. Check logs for more detail.",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod empty_failed_tests {
+    use super::*;
+
+    /// Audit PR-217: a failed deletion is never answered with `{"result": "OK"}`.
+    #[test]
+    fn failure_is_an_error_response() {
+        let r = empty_failed(ApiError::Uncaught("audit insert failed: relation x".into())).into_response();
+        assert_eq!(r.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let r = empty_failed(ApiError::Database(sqlx::Error::PoolTimedOut)).into_response();
+        assert!(r.status().is_server_error());
+    }
 }
 
 #[cfg(test)]

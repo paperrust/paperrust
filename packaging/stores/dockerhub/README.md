@@ -36,7 +36,7 @@ services:
     environment:
       POSTGRES_DB: paperless
       POSTGRES_USER: paperless
-      POSTGRES_PASSWORD: paperless
+      POSTGRES_PASSWORD: ${PAPERRUST_DB_PASSWORD:?set PAPERRUST_DB_PASSWORD in .env}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U paperless -d paperless"]
       interval: 10s
@@ -57,13 +57,13 @@ services:
       - ./consume:/usr/src/paperless/consume
       - ./export:/usr/src/paperless/export
     environment:
-      PAPERRUST_SECRET_KEY: change-this-to-a-long-random-string   # openssl rand -base64 48
+      PAPERRUST_SECRET_KEY: ${PAPERRUST_SECRET_KEY:?set PAPERRUST_SECRET_KEY in .env}
       PAPERRUST_DBHOST: db
       PAPERRUST_DBNAME: paperless
       PAPERRUST_DBUSER: paperless
-      PAPERRUST_DBPASS: paperless
+      PAPERRUST_DBPASS: ${PAPERRUST_DB_PASSWORD:?set PAPERRUST_DB_PASSWORD in .env}
       PAPERRUST_ADMIN_USER: admin
-      PAPERRUST_ADMIN_PASSWORD: change-me-too
+      PAPERRUST_ADMIN_PASSWORD: ${PAPERRUST_ADMIN_PASSWORD:?set PAPERRUST_ADMIN_PASSWORD in .env}
       PAPERRUST_TIME_ZONE: Europe/Berlin
       PAPERRUST_OCR_LANGUAGE: deu+eng
     stop_grace_period: 45s
@@ -74,7 +74,17 @@ volumes:
   pgdata:
 ```
 
-Then open <http://localhost:8000> and sign in with the admin user.
+The file contains no passwords and no secret key. Put your own values into a `.env` file next to it
+(`docker compose` refuses to start while one of them is missing):
+
+```sh
+umask 077
+printf 'PAPERRUST_SECRET_KEY=%s\nPAPERRUST_DB_PASSWORD=%s\nPAPERRUST_ADMIN_PASSWORD=%s\n' \
+  "$(openssl rand -hex 32)" "$(openssl rand -hex 16)" "$(openssl rand -hex 12)" > .env
+```
+
+Then `docker compose up -d`, open <http://localhost:8000> and sign in as `admin` with the
+`PAPERRUST_ADMIN_PASSWORD` from `.env`.
 
 ## Configuration
 

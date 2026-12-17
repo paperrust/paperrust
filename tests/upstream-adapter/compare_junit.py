@@ -8,9 +8,12 @@ Classes:
   regression    passes in-process, fails over HTTP  -> PaperRust differs OR adapter limit
   fixed         fails in-process, passes over HTTP
   both-fail     fails in both (environment problem, not a parity signal)
-  skipped       skipped in either
-  missing       only in one file
-Writes <out>/<stamp>.json and .md and appends history.jsonl. Exit 1 if regressions.
+  lost          passes in-process, but missing or skipped over HTTP -> the green baseline case is
+                no longer covered (counts like a regression: the run is not a parity statement)
+  skipped       skipped in either (baseline not green)
+  missing       only in one file (baseline not green)
+Writes <out>/<stamp>.json and .md and appends history.jsonl.
+Exit 1 if regressions or lost cases, 2 if one of the files contains no test case at all.
 """
 
 from __future__ import annotations
@@ -51,7 +54,9 @@ def main() -> int:
     for name in sorted(set(a) | set(b)):
         sa, ma = a.get(name, ("missing", ""))
         sb, mb = b.get(name, ("missing", ""))
-        if "missing" in (sa, sb):
+        if sa == "pass" and sb in ("missing", "skip"):
+            cls = "lost"
+        elif "missing" in (sa, sb):
             cls = "missing"
         elif "skip" in (sa, sb):
             cls = "skipped"
@@ -71,18 +76,28 @@ def main() -> int:
     (out / f"{stamp}.json").write_text(json.dumps({"counts": counts, "rows": rows}, indent=1), encoding="utf-8")
     with (out / "history.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps({"stamp": stamp, **counts}) + "\n")
-    L = [f"# Upstream-Test-Adapter {stamp}", "", "| ok | regression | fixed | both-fail | skipped | missing |",
-         "|---:|---:|---:|---:|---:|---:|",
+    L = [f"# Upstream-Test-Adapter {stamp}", "", "| ok | regression | lost | fixed | both-fail | skipped | missing |",
+         "|---:|---:|---:|---:|---:|---:|---:|",
          " | ".join(["", *(str(counts.get(k, 0)) for k in
-                         ("ok", "regression", "fixed", "both-fail", "skipped", "missing")), ""]).strip(), ""]
+                         ("ok", "regression", "lost", "fixed", "both-fail", "skipped", "missing")), ""]).strip(), ""]
     reg = [r for r in rows if r["class"] == "regression"]
     if reg:
         L += ["## Regressionen (in-process grün, über HTTP rot)", ""]
         for r in reg[:300]:
             L.append(f"- `{r['test']}`: {r['message'][:200].replace(chr(10), ' ')}")
+    lost = [r for r in rows if r["class"] == "lost"]
+    if lost:
+        L += ["", "## Verlorene Fälle (in-process grün, über HTTP verschwunden oder übersprungen)", ""]
+        for r in lost[:300]:
+            L.append(f"- `{r['test']}`: über HTTP {r['http']} {r['message'][:200].replace(chr(10), ' ')}")
+    if not a or not b:
+        L += ["", "**Nicht abrechenbar:** " + ("Baseline" if not a else "HTTP-Lauf") + " enthält keinen Testfall."]
     (out / f"{stamp}.md").write_text("\n".join(L) + "\n", encoding="utf-8")
     print(f"report: {out / (stamp + '.md')}  {dict(counts)}")
-    return 1 if reg else 0
+    if not a or not b:
+        print("ERROR: " + ("baseline" if not a else "http run") + " contains no test case", file=sys.stderr)
+        return 2
+    return 1 if reg or lost else 0
 
 
 if __name__ == "__main__":

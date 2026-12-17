@@ -1,0 +1,33 @@
+# cargo audit exceptions for the desktop shell graph (apps/desktop-shell/Cargo.lock), audit PR-051.
+# Read by `cargo audit` when it runs in this directory (scripts/run-gates.sh, row audit-desktop).
+# Kept per component: this graph is not the workspace graph (the workspace list is in /deny.toml).
+#
+# Only advisories whose reachability was checked against files of this repository are listed.
+# Checked 2026-11-29 with `cargo audit --no-fetch --stale` and `cargo tree -i <crate>` in this
+# directory (Windows host). Re-check on every dependency update and remove entries that are fixed.
+#
+# NOT listed on purpose (still reported by the gate; the decision is open):
+#   RUSTSEC-2024-0429  glib 0.18.5, unsound `VariantStrIter` iterator. Linux builds only (gtk stack
+#                      below tauri/wry/tao/muda/tray-icon). Neither apps/desktop-shell/src nor the
+#                      sources of those five crates name `VariantStrIter`; the gtk-rs binding crates
+#                      themselves (gtk, gio, webkit2gtk ...) were not available to check. The fix
+#                      needs glib >= 0.20, which the gtk3 bindings used by tauri 2 do not offer.
+#   RUSTSEC-2026-0543 (chrono), RUSTSEC-2024-0370 (proc-macro-error), RUSTSEC-2026-0370/-0371/-0372
+#                      (zvariant, zbus_names, zvariant_derive): "unmaintained" notices, no known
+#                      flaw; whether the gate accepts them is a policy decision.
+
+[advisories]
+ignore = [
+    # libsqlite3-sys 0.30.1 (SQLite reads stale memory from a crafted -wal file). In this graph the
+    # crate comes in only through sqlx-sqlite <- pl-sync-client; pl-dbmigrate (which opens a foreign
+    # SQLite file) is not part of this lock file. pl-sync-client opens exactly one database, the
+    # local replica it creates itself (crates/pl-sync-client/src/store.rs, `Replica::open`), plus an
+    # in-memory one in tests. An attacker would need write access to the user's app data folder.
+    # Same assessment as /deny.toml; the fix needs sqlx 0.9. Remove together with that update.
+    "RUSTSEC-2026-0459",
+    # rsa 0.9.10 (Marvin timing side channel on RSA decryption). Lock file entry only: it belongs
+    # to sqlx-mysql, which cargo records for sqlx but does not build here (pl-sync-client enables
+    # the sqlx features "postgres" and "sqlite" only; `cargo tree -i rsa` prints nothing). No RSA
+    # code is compiled into the desktop shell.
+    "RUSTSEC-2023-0071",
+]

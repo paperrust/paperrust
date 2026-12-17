@@ -8,7 +8,11 @@
   import type { ModalRef } from '../../../lib/modal.svelte'
   import { toastService } from '../../../stores/toasts.svelte'
   import { loadPdfjs, pdfjsAssetUrl } from '../../common/pdf-viewer/pdfjs'
-  import { collectAreas, cssBox, errorText, normRect, redact, redactSearch, toPdf, usableRect, type Matrix, type PdfRect, type RedactArea, type RedactHit } from './pdf-tools-api'
+  import { api } from '../../../api/client'
+  import {
+    areasOnPages, collectAreas, confirmedTerms, cssBox, errorText, newestVersionId, normRect, pinVersion, redact, redactFailure, redactSearch, toPdf, usableRect,
+    type Matrix, type PdfRect, type RedactArea, type RedactHit,
+  } from './pdf-tools-api'
 
   let { modal, documentId, src, onqueued }: { modal: ModalRef<any>; documentId: number; src: string; onqueued?: () => void } = $props()
 
@@ -29,6 +33,12 @@
   let removeMetadata = $state(false)
   let busy = $state(false)
   let drag = $state<{ page: number; x0: number; y0: number; x1: number; y1: number } | null>(null)
+  // Audit PR-388: the version the pages are drawn from; search and redaction must refer to the same one
+  let sourceVersion = $state<number | undefined>(undefined)
+  /** a newer version appeared: the pages were reloaded, the marks have to be checked again */
+  let stale = $state(false)
+  /** Audit PR-389: the server found confirmed text still readable under the marks (422) */
+  let unverified = $state(false)
 
   // pdf.js objects stay outside the reactive state
   let task: any
@@ -37,10 +47,18 @@
   const canvases: HTMLCanvasElement[] = []
   let destroyed = false
 
-  onMount(async () => {
+  async function load() {
+    loading = true
+    loadFailed = false
     try {
       const { lib } = await loadPdfjs()
-      task = lib.getDocument({ url: src, withCredentials: true, wasmUrl: pdfjsAssetUrl('wasm'), iccUrl: pdfjsAssetUrl('iccs'), cMapUrl: pdfjsAssetUrl('cmaps') } as any)
+      // newest version now; the preview is pinned to it, so a version created later cannot slip in
+      sourceVersion = await api
+        .getVersions(documentId)
+        .then((r) => newestVersionId(r.versions, documentId))
+        .catch(() => undefined)
+      task?.destroy()
+      task = lib.getDocument({ url: pinVersion(src, sourceVersion, documentId), withCredentials: true, wasmUrl: pdfjsAssetUrl('wasm'), iccUrl: pdfjsAssetUrl('iccs'), cMapUrl: pdfjsAssetUrl('cmaps') } as any)
       pdf = await task.promise
       const list: { num: number; width: number; height: number }[] = []
       const objs: any[] = []
@@ -54,6 +72,7 @@
       }
       if (destroyed) return
       pages = list
+      drawn = areasOnPages(drawn, list.length)
       loading = false
       await tick()
       const dpr = window.devicePixelRatio || 1
@@ -71,7 +90,21 @@
       loadFailed = true
       toastService.showError(t('pdftools.error_loading_pdf'), e)
     }
-  })
+  }
+
+  onMount(load)
+
+  /** The document got a newer version: draw that one, drop the search hits (their positions belong to the
+      old version), keep the drawn areas for checking and say so. Nothing is redacted without a new click. */
+  async function reloadStale() {
+    stale = true
+    hits = []
+    confirmed.clear()
+    searched = false
+    pages = []
+    viewports.length = 0
+    await load()
+  }
 
   onDestroy(() => {
     destroyed = true
@@ -131,6 +164,12 @@
     searching = true
     try {
       const r = await redactSearch(documentId, terms)
+      if (sourceVersion !== undefined && r.version !== sourceVersion) {
+        // the hits belong to a newer version than the pages shown
+        await reloadStale()
+        return
+      }
+      sourceVersion ??= r.version
       hits = r.hits
       truncated = r.truncated
       fromArchive = r.source === 'archive'
@@ -154,13 +193,29 @@
   async function apply() {
     if (!areas.length && !removeMetadata) return
     busy = true
+    unverified = false
+    const verifyTerms = confirmedTerms(hits, confirmed)
     try {
-      await redact(documentId, areas, removeMetadata)
+      await redact(documentId, areas, removeMetadata, { sourceVersion, verifyTerms })
       toastService.showInfo(t('pdftools.redaction_queued'))
       onqueued?.()
       modal.close()
     } catch (e) {
-      toastService.showError(errorText(e) ?? t('pdftools.error_redacting'), e)
+      const kind = redactFailure(e, verifyTerms.length > 0)
+      if (kind === 'stale') {
+        // 409: nothing was created; show the newer version and let the user check the marks again
+        toastService.showError(t('pdftools.version_changed'), e)
+        await reloadStale()
+      } else if (kind === 'unverified') {
+        // 422: nothing was created; the dialog stays open with the marks
+        unverified = true
+        toastService.showError(t('pdftools.error_not_verified'), e)
+      } else if (kind === 'not_recorded') {
+        // 503: the redaction mark could not be stored, nothing was queued; the dialog stays open for a retry
+        toastService.showError(t('pdftools.error_not_recorded'), e)
+      } else {
+        toastService.showError(errorText(e) ?? t('pdftools.error_redacting'), e)
+      }
       busy = false
     }
   }
@@ -172,6 +227,8 @@
 </div>
 <div class="modal-body">
     <p class="small text-muted mb-2">{t('pdftools.redact_help')}</p>
+    {#if stale}<div class="alert alert-warning small" role="alert" data-testid="redact-stale">{t('pdftools.version_changed')}</div>{/if}
+    {#if unverified}<div class="alert alert-danger small" role="alert" data-testid="redact-unverified">{t('pdftools.error_not_verified')}</div>{/if}
     <div class="row g-3">
         <div class="col-lg-8">
             {#if loading}
@@ -247,7 +304,7 @@
 <div class="modal-footer">
     <span class="me-auto small text-muted">{t('pdftools.areas_selected', { PH: areas.length })}</span>
     <button type="button" class="btn btn-outline-secondary" onclick={() => modal.close()} disabled={busy}>{t('common.cancel')}</button>
-    <button type="button" class="btn btn-danger" onclick={apply} disabled={busy || (!areas.length && !removeMetadata)}>
+    <button type="button" class="btn btn-danger" onclick={apply} disabled={busy || loading || (!areas.length && !removeMetadata)}>
         {#if busy}<span class="spinner-border spinner-border-sm me-1" role="status"></span>{/if}{t('pdftools.redact_permanently')}
     </button>
 </div></pngx-redact-dialog>

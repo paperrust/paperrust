@@ -36,6 +36,30 @@
    ],
    "path": "\\$status|header:(x-api-version|x-version)|\\$",
    "target": "b"
+  },
+  {
+   "name": "correspondents-ordering-last-correspondence-200",
+   "reason": "Audit PR-307 (2026-11-29), bewusst: GET /api/correspondents/?ordering=±last_correspondence ohne den Parameter last_correspondence. upstream sortiert nach einer nicht annotierten Spalte und antwortet mit der Django-500-Seite (FieldError); PaperRust nimmt den Wert nur zum Sortieren in die Abfrage und antwortet 200 mit der normalen Liste (ohne das Feld last_correspondence). Gilt nur bei genau diesem Statuspaar; mit dem Parameter (Fälle …extra0, …order-last-corr-annotated) antworten beide 200 und werden voll verglichen. Blind eingetragen (kein Paritätslauf seit der Änderung).",
+   "ref": "docs/contract/pl-objects.md#known-differences (PR-307 ordering=last_correspondence)",
+   "case": "correspondents.list.ordering[+-]last_correspondence@*",
+   "kind": [
+    "status",
+    "header",
+    "body-kind",
+    "body",
+    "missing",
+    "extra",
+    "value",
+    "type",
+    "length",
+    "key-order"
+   ],
+   "path": "\\$status|header:.*|\\$body|\\$(\\..*)?",
+   "status": {
+    "a": 500,
+    "b": 200
+   },
+   "target": "b"
   }
  ]
 }

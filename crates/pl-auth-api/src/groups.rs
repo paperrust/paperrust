@@ -7,9 +7,10 @@
 
 use crate::db::a;
 use crate::fields::validate_permission_codenames;
-use crate::http::{Data, FieldInput, FieldOpts, HResult, drf_char, get_list_value, get_value, server_error};
+use crate::http::{Data, FieldInput, FieldOpts, HResult, django_text, drf_char, get_list_value, get_value, server_error};
 use crate::profile::begin;
 use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use pl_authz::ObjectModel;
 use pl_core::filters::{CHAR_KWARGS, FieldKind, FilterContext, FilterSet, apply_order_terms, parse_ordering};
@@ -113,7 +114,7 @@ async fn get_object_id(db: &PgPool, raw: &str) -> HResult<i64> {
     let mut q = base_select();
     q.and_where(Expr::col((a("auth_group"), a("id"))).eq(pk));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    match sqlx::query_with(&sql, values).fetch_optional(db).await? {
+    match sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await? {
         Some(r) => Ok(r.try_get::<i64, _>("id")?),
         None => Err(ApiError::not_found_model("Group").into()),
     }
@@ -159,7 +160,7 @@ async fn validate_group(db: &PgPool, data: &Data, partial: bool, instance: Optio
                         q.and_where(Expr::col(a("id")).ne(id));
                     }
                     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-                    if sqlx::query_with(&sql, values).fetch_optional(db).await?.is_some() {
+                    if sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await?.is_some() {
                         msgs.push("group with this name already exists.".to_string());
                     }
                 }
@@ -190,10 +191,47 @@ async fn set_group_permissions(tx: &mut sqlx::PgConnection, group_id: i64, perms
         .and_where(Expr::col(a("group_id")).eq(group_id))
         .and_where(Expr::col(a("permission_id")).is_not_in(perms.iter().copied()))
         .build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
     // Review 2 N12: one multi-row insert
     if let Some((sql, values)) = crate::users::m2m_insert("auth_group_permissions", "group_id", group_id, "permission_id", perms)? {
-        sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
+/// May a non-superuser add the permissions `added` (`app_label.codename`) to a group? Only those
+/// the actor holds (`holds`), directly or through a group.
+fn permissions_delegable(added: &[String], holds: impl Fn(&str) -> bool) -> bool {
+    added.iter().all(|p| holds(p))
+}
+
+/// Delegation boundary for group permissions (PaperRust, same rule as PR-369 for accounts, Lean
+/// finding B2): a non-superuser can add to a group only permissions they hold themselves. Without
+/// it the right to change groups was the right to hand any permission to the own group. What the
+/// group already has may stay; removing is free; superusers are not restricted. `group = None`
+/// for a new group. Runs in the write transaction (for updates under the group row lock).
+async fn check_permission_delegation(
+    tx: &mut sqlx::PgConnection,
+    me: &pl_authz::User,
+    group: Option<i64>,
+    permissions: Option<&[i64]>,
+) -> HResult<()> {
+    if me.is_superuser {
+        return Ok(());
+    }
+    let Some(requested) = permissions.filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    // Names of the requested permissions the group does not have yet.
+    let added: Vec<String> = sqlx::query_scalar(
+        "SELECT ct.app_label || '.' || p.codename FROM auth_permission p          JOIN django_content_type ct ON ct.id = p.content_type_id          WHERE p.id = ANY($1) AND NOT EXISTS (SELECT 1 FROM auth_group_permissions gp                                               WHERE gp.group_id = $2::int8 AND gp.permission_id = p.id)",
+    )
+    .bind(requested)
+    .bind(group.unwrap_or(-1))
+    .fetch_all(&mut *tx)
+    .await?;
+    if !permissions_delegable(&added, |p| me.has_perm(p)) {
+        return Err(django_text(StatusCode::FORBIDDEN, crate::users::PERMISSION_NOT_DELEGABLE));
     }
     Ok(())
 }
@@ -202,10 +240,11 @@ pub async fn create(State(state): State<AppState>, req: Request) -> Response {
     respond(
         async {
             let (r, auth) = begin(&state, req).await?;
-            auth.require_model_perms(&GROUP_MODEL)?;
+            let me = auth.require_model_perms(&GROUP_MODEL)?.clone();
             let data = r.data().await?;
             let input = validate_group(state.db(), &data, false, None).await?;
             let mut tx = state.db().begin().await?;
+            check_permission_delegation(&mut tx, &me, None, input.permissions.as_deref()).await?;
             let (sql, values) = Query::insert()
                 .into_table(a("auth_group"))
                 .columns([a("name")])
@@ -213,7 +252,7 @@ pub async fn create(State(state): State<AppState>, req: Request) -> Response {
                 .map_err(crate::db::qerr)?
                 .returning(Query::returning().column(a("id")))
                 .build_sqlx(PostgresQueryBuilder);
-            let row = sqlx::query_with(&sql, values)
+            let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| if crate::db::is_unique_violation(&e) { server_error("IntegrityError: group name") } else { e.into() })?;
@@ -231,19 +270,23 @@ pub async fn create(State(state): State<AppState>, req: Request) -> Response {
 
 async fn update_impl(state: AppState, raw_id: String, req: Request, partial: bool) -> HResult<Response> {
     let (r, auth) = begin(&state, req).await?;
-    auth.require_model_perms(&GROUP_MODEL)?;
+    let me = auth.require_model_perms(&GROUP_MODEL)?.clone();
     let db = state.db();
     let id = get_object_id(db, &raw_id).await?;
     let data = r.data().await?;
     let input = validate_group(db, &data, partial, Some(id)).await?;
     let mut tx = db.begin().await?;
+    // Group permissions and memberships change under the group row lock (see pl-api-v2 folders
+    // `fresh_caller`, which locks the caller's groups FOR SHARE).
+    lock_group_row(&mut tx, id).await?;
+    check_permission_delegation(&mut tx, &me, Some(id), input.permissions.as_deref()).await?;
     if let Some(name) = input.name {
         let (sql, values) = Query::update()
             .table(a("auth_group"))
             .value(a("name"), name)
             .and_where(Expr::col(a("id")).eq(id))
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, values)
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values)
             .execute(&mut *tx)
             .await
             .map_err(|e| if crate::db::is_unique_violation(&e) { server_error("IntegrityError: group name") } else { e.into() })?;
@@ -289,18 +332,21 @@ pub async fn destroy(State(state): State<AppState>, Path(id): Path<String>, req:
         let db = state.db();
         let id = get_object_id(db, &id).await?;
         let mut tx = db.begin().await?;
+        // Group permissions and memberships change under the group row lock (see pl-api-v2 folders
+        // `fresh_caller`, which locks the caller's groups FOR SHARE).
+        lock_group_row(&mut tx, id).await?;
         for table in GROUP_REFERENCES {
             let (sql, values) = Query::delete()
                 .from_table(a(table))
                 .and_where(Expr::col(a("group_id")).eq(id))
                 .build_sqlx(PostgresQueryBuilder);
-            sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+            sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
         }
         let (sql, values) = Query::delete()
             .from_table(a("auth_group"))
             .and_where(Expr::col(a("id")).eq(id))
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
 
         // post_delete → cleanup_user_deletion(Group)
         let (sql, values) = Query::select()
@@ -309,7 +355,7 @@ pub async fn destroy(State(state): State<AppState>, Path(id): Path<String>, req:
             .from(a("documents_uisettings"))
             .order_by(a("id"), Order::Asc)
             .build_sqlx(PostgresQueryBuilder);
-        let rows = sqlx::query_with(&sql, values).fetch_all(&mut *tx).await?;
+        let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *tx).await?;
         for row in &rows {
             let ui_id: i64 = row.try_get("id")?;
             let settings: Option<sqlx::types::Json<Value>> = row.try_get("settings")?;
@@ -323,7 +369,7 @@ pub async fn destroy(State(state): State<AppState>, Path(id): Path<String>, req:
                     .value(a("settings"), Expr::val(settings.to_string()).cast_as(a("jsonb")))
                     .and_where(Expr::col(a("id")).eq(ui_id))
                     .build_sqlx(PostgresQueryBuilder);
-                sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+                sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
             }
         }
         tx.commit().await?;
@@ -332,10 +378,29 @@ pub async fn destroy(State(state): State<AppState>, Path(id): Path<String>, req:
     .await)
 }
 
+/// Row lock taken by every writer of this group's rights (see pl-api-v2 folders `fresh_caller`).
+async fn lock_group_row(tx: &mut sqlx::PgConnection, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1 FROM auth_group WHERE id = $1::int8 FOR UPDATE").bind(id).execute(&mut *tx).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Lean finding B2: a non-superuser can add to a group only permissions they hold; what the
+    /// group already has is not in `added` and therefore never refused.
+    #[test]
+    fn group_permission_delegation_boundary() {
+        let mine = ["documents.view_document", "auth.change_group"];
+        let holds = |p: &str| mine.contains(&p);
+        let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(permissions_delegable(&v(&[]), holds), "nothing new: allowed");
+        assert!(permissions_delegable(&v(&["documents.view_document"]), holds));
+        assert!(!permissions_delegable(&v(&["documents.view_document", "documents.delete_document"]), holds));
+        assert!(!permissions_delegable(&v(&["auth.change_user"]), holds));
+    }
 
     #[test]
     fn cleanup_lists() {

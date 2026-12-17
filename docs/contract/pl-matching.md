@@ -123,6 +123,11 @@ Neu erzeugen: `reference/venv/Scripts/python.exe -X utf8 tests/parity/pl-matchin
    Sekunde Zeitlimit, mindestens 1 Mio.). Wert ≤ 0 → nur das Budget. Muster ohne solche Konstrukte
    laufen im linearen regex-Crate ohne Zeitlimit und brechen nie ab (`(a+)+$` → kein Treffer, ohne
    „timed out“-Log). `safe_regex_sub`, `fnmatch` und die Datums-Muster nutzen weiter nur das Budget.
+   Höchstens 8 Hilfsthreads gleichzeitig (Review 2026-11-27): fancy-regex lässt sich nicht abbrechen,
+   ein aufgegebener Hilfsthread rechnet bis zum Budget weiter. Sind alle 8 belegt (typisch durch
+   solche Ausreißer), läuft die Suche im Thread des Aufrufers, begrenzt durch dasselbe Budget
+   (Gegendruck statt unbegrenzt vieler Threads). Verbleibende Grenze: ein einzelner Ausreißer
+   belegt seinen Thread bis zum Budget (≈ Zeitlimit bei ~50 Mio. Schritten/s, auf langsamer CPU länger).
    Bei `safe_regex_finditer` zählt upstream auch die Zeit, die dateparser pro Treffer braucht – bei
    langsamem Parsen (kalte Caches, viele Sprachen) werden **upstream** spätere Daten
    nichtdeterministisch abgeschnitten (im Paritätslauf 3 von 304 Fällen). Rust liefert immer alle;
@@ -165,6 +170,10 @@ Neu erzeugen: `reference/venv/Scripts/python.exe -X utf8 tests/parity/pl-matchin
     bei Wörtern, die keine frühe Locale kennt, alle Locale-Regexe kompiliert (Debug-Build ~90 s, Release
     deutlich schneller, RAM-Bedarf einige 100 MB möglich). Mit konfigurierten Sprachen nur diese.
 13. **Dateinamen-Vorfilter zeitgesteuerter Workflows verankert** (2026-11-21, upstream c177c13ac / #14783, nach v3.4.2): `filename_prefilter_regex` liefert `_glob_to_portable_regex(...)` (`^…$`) statt `fnmatch.translate(...)` ohne Anker. Ergebnis unverändert, weil danach die genaue `fnmatch`-Prüfung entscheidet; es kommen nur weniger Kandidaten durch. Dabei behoben: `iregex_search` und benutzerdefinierte reguläre Ausdrücke (`regex_compat`) ignorierten „Groß-/Kleinschreibung egal“, sobald das Muster Vorausblick/Rückblick/atomare Gruppen enthielt (fancy-regex 0.14 wendet `case_insensitive` dann nicht an); jetzt inline `(?i)` wie Pythons `re.IGNORECASE`. Die Datumserkennung bleibt beim Builder-Schalter (Text ist dort schon klein geschrieben; inline `(?i)` verdoppelte die Kompilierzeit aller Sprachdaten).
+14. **Obergrenze für das Regex-Zeitlimit** (Audit 2026-11, PR-070): Werte über
+    `regex_compat::MAX_TIMEOUT_SECONDS` (86 400 s) werden auf diesen Wert begrenzt (upstream: keine
+    Grenze). Fuzzy-Abgleich (PR-069): gleiche Ergebnisse, die Bitmasken des Suchmusters werden je
+    Vergleich nur einmal aufgebaut.
 
 ## Für Aufrufer
 

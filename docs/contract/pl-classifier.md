@@ -237,6 +237,19 @@ Release dürfte nach Erfahrung 10–30× schneller sein (nicht gemessen, `--rele
    Web-Prozesses, 50 min, Treffer verlängert; gültig nur bei gleicher Version/Hash, gleichem
    `modified` des Dokuments, gleichem Nutzer und gleicher Datumsanzahl (upstream: ein Eintrag je
    Dokument für alle Nutzer, gelöscht über `clear_document_caches`).
+8. **Audit 2026-11:**
+   - **Sprachwechsel trainiert neu** (PR-268): `train` überspringt nur, wenn zusätzlich zu Änderungszeit
+     und Hash auch die Sprache gleich der im Modell gespeicherten ist (Folge von Punkt 3; upstream
+     speichert keine Sprache).
+   - **Speichern** (PR-001, PR-436): jede `save`-Ausführung schreibt eine eigene Teildatei
+     `<datei>.<pid>-<n>-<nanos>.part` (exklusiv angelegt, unter Unix Modus 0600, vor dem Umbenennen auf
+     die Platte geschrieben) statt upstreams gemeinsamer `<datei>.part`.
+   - **Größengrenze** (PR-002): eine Zielmatrix Dokumente × Klassen über `model::MAX_TARGET_CELLS`
+     (2^28 Zellen = 1 GiB) wird vor dem Training mit `ClassifierError::TrainingSetTooLarge` abgewiesen;
+     das vorhandene Modell bleibt unverändert (upstream: `MemoryError`/OOM).
+   - **Leerer Trainingsbestand** (PR-437): `train` meldet weiter `NoTrainingData` wie upstream;
+     `remove_model(path)` steht für Aufrufer bereit, die danach das alte Modell entfernen (nur wenn die
+     Dokumentabfrage selbst gelungen ist).
 
 ## Lizenzen
 

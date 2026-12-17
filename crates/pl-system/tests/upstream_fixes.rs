@@ -34,8 +34,8 @@ async fn admin() -> PgPool {
 
 async fn copy_db(name: &str) -> PgPool {
     let a = admin().await;
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).execute(&a).await.expect("drop");
-    sqlx::query(&format!("CREATE DATABASE {name} TEMPLATE paperless_snapshot")).execute(&a).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&a).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {name} TEMPLATE paperless_snapshot"))).execute(&a).await.expect("create");
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
         .connect(&format!("postgres://paperless:paperless@127.0.0.1:54329/{name}"))
@@ -46,7 +46,7 @@ async fn copy_db(name: &str) -> PgPool {
 async fn drop_db(pool: PgPool, name: &str) {
     pool.close().await;
     let a = admin().await;
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).execute(&a).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&a).await.expect("drop");
 }
 
 fn app(pool: &PgPool, db: &str, prefix: &str) -> Router {

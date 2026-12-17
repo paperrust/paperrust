@@ -25,32 +25,58 @@ pub struct Message {
     pub epilogue: Option<Vec<u8>>,
 }
 
-/// Lines incl. line ending (`\r\n`, `\r`, `\n`) like `NLCRE_crack`.
-fn split_lines(data: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < data.len() {
-        match data[i] {
-            b'\n' => {
-                out.push(&data[start..=i]);
-                start = i + 1;
-            }
-            b'\r' => {
-                if data.get(i + 1) == Some(&b'\n') {
-                    i += 1;
-                }
-                out.push(&data[start..=i]);
-                start = i + 1;
-            }
-            _ => {}
+// Lines incl. line ending (`\r\n`, `\r`, `\n`) like `NLCRE_crack`. PR-455: lines are found on
+// demand by byte offset; there is no index with one slice per line (16 bytes per line, which for
+// a message of very short lines was a multiple of the message itself).
+
+/// End (exclusive) of the line starting at `start`; `None` at the end of the data.
+fn line_end(data: &[u8], start: usize) -> Option<usize> {
+    let tail = data.get(start..).filter(|t| !t.is_empty())?;
+    Some(match tail.iter().position(|&c| c == b'\n' || c == b'\r') {
+        None => data.len(),
+        Some(p) => {
+            let i = start + p;
+            if data[i] == b'\r' && data.get(i + 1) == Some(&b'\n') { i + 2 } else { i + 1 }
         }
-        i += 1;
+    })
+}
+
+/// Start of the line that ends at `end` (inverse of [`line_end`]).
+fn line_start(data: &[u8], end: usize) -> usize {
+    let end = end.min(data.len());
+    if end == 0 {
+        return 0;
     }
-    if start < data.len() {
-        out.push(&data[start..]);
+    let mut content_end = end;
+    if data[end - 1] == b'\n' {
+        content_end = end - 1;
+        if content_end > 0 && data[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+    } else if data[end - 1] == b'\r' {
+        content_end = end - 1;
     }
-    out
+    data[..content_end].iter().rposition(|&c| c == b'\n' || c == b'\r').map_or(0, |j| j + 1)
+}
+
+/// Iterator over the lines of `data` (incl. line ending).
+struct Lines<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let end = line_end(self.data, self.pos)?;
+        let l = &self.data[self.pos..end];
+        self.pos = end;
+        Some(l)
+    }
+}
+
+fn split_lines(data: &[u8]) -> Lines<'_> {
+    Lines { data, pos: 0 }
 }
 
 /// headerRE = `^(From |[\041-\071\073-\176]*:|[\t ])`
@@ -86,7 +112,8 @@ fn is_blank_line(l: &[u8]) -> bool {
 }
 
 struct Input<'a> {
-    lines: Vec<&'a [u8]>,
+    data: &'a [u8],
+    /// byte offset of the next line
     pos: usize,
     /// active boundaries (`--boundary`) – a matching line ends reading
     eof: Vec<Vec<u8>>,
@@ -109,32 +136,36 @@ fn boundary_match(line: &[u8], sep: &[u8]) -> Option<bool> {
 }
 
 impl<'a> Input<'a> {
+    /// Next line and the offset after it, without consuming it and without boundary check.
+    fn peek(&self) -> Option<(&'a [u8], usize)> {
+        let end = line_end(self.data, self.pos)?;
+        Some((&self.data[self.pos..end], end))
+    }
     fn readline(&mut self) -> Option<&'a [u8]> {
-        let l = *self.lines.get(self.pos)?;
+        let (l, end) = self.peek()?;
         for sep in self.eof.iter().rev() {
             if boundary_match(l, sep).is_some() {
                 return None;
             }
         }
-        self.pos += 1;
+        self.pos = end;
         Some(l)
     }
+    /// Steps back one line.
     fn unread(&mut self) {
-        self.pos -= 1;
+        self.pos = line_start(self.data, self.pos);
     }
-    fn rest(&mut self) -> Vec<&'a [u8]> {
-        let mut v = Vec::new();
-        while let Some(l) = self.readline() {
-            v.push(l);
-        }
-        v
+    /// All remaining lines (up to an active boundary) as one slice.
+    fn rest(&mut self) -> &'a [u8] {
+        let start = self.pos;
+        while self.readline().is_some() {}
+        &self.data[start..self.pos]
     }
 }
 
 impl Message {
     pub fn parse(data: &[u8], max_depth: usize) -> Message {
-        let lines = split_lines(data);
-        let mut input = Input { lines, pos: 0, eof: Vec::new() };
+        let mut input = Input { data, pos: 0, eof: Vec::new() };
         parsegen(&mut input, "text/plain", 0, max_depth)
     }
 
@@ -222,8 +253,10 @@ impl Message {
 
 fn parsegen<'a>(input: &mut Input<'a>, default_type: &'static str, depth: usize, max_depth: usize) -> Message {
     let start_pos = input.pos;
-    // Collect header lines
-    let mut hlines: Vec<&[u8]> = Vec::new();
+    // Header lines: a contiguous byte range, `n` lines (no per-line list, PR-455)
+    let h_start = input.pos;
+    let mut h_end = h_start;
+    let mut n = 0usize;
     while let Some(line) = input.readline() {
         if !is_header_line(line) {
             if !is_blank_line(line) {
@@ -231,36 +264,41 @@ fn parsegen<'a>(input: &mut Input<'a>, default_type: &'static str, depth: usize,
             }
             break;
         }
-        hlines.push(line);
+        h_end = input.pos;
+        n += 1;
     }
+    let hdata: &[u8] = &input.data[h_start..h_end];
     let mut headers: Vec<(String, HeaderValue)> = Vec::new();
-    let mut last: Vec<&[u8]> = Vec::new();
-    let flush = |last: &mut Vec<&[u8]>, headers: &mut Vec<(String, HeaderValue)>| {
-        if last.is_empty() {
+    // Header being collected: its first line and the byte range (in `hdata`) of its continuation
+    // lines, which directly follow it.
+    let mut last: Option<(&[u8], usize, usize)> = None;
+    let flush = |last: &mut Option<(&[u8], usize, usize)>, headers: &mut Vec<(String, HeaderValue)>| {
+        let Some((first, cont_start, cont_end)) = last.take() else {
             return;
-        }
-        let first = last[0];
+        };
         let colon = first.iter().position(|&c| c == b':').unwrap_or(first.len());
         let name = String::from_utf8_lossy(&first[..colon]).into_owned();
-        let mut value: Vec<u8> = first.get(colon + 1..).unwrap_or(&[]).to_vec();
-        let lead = value.iter().take_while(|&&c| c == b' ' || c == b'\t').count();
-        value.drain(..lead);
-        for l in &last[1..] {
-            value.extend_from_slice(l);
-        }
+        let head = first.get(colon + 1..).unwrap_or(&[]);
+        let lead = head.iter().take_while(|&&c| c == b' ' || c == b'\t').count();
+        let mut value: Vec<u8> = Vec::with_capacity(head.len() - lead + (cont_end - cont_start));
+        value.extend_from_slice(&head[lead..]);
+        value.extend_from_slice(&hdata[cont_start..cont_end]);
         while value.last().is_some_and(|&c| c == b'\r' || c == b'\n') {
             value.pop();
         }
         headers.push((name, HeaderValue(value)));
-        last.clear();
     };
-    let n = hlines.len();
-    for (lineno, line) in hlines.iter().enumerate() {
+    let mut off = 0usize;
+    let mut lineno_next = 0usize;
+    while let Some(end) = line_end(hdata, off) {
+        let line = &hdata[off..end];
+        let lineno = lineno_next;
+        lineno_next += 1;
+        off = end;
         if line.first().is_some_and(|&c| c == b' ' || c == b'\t') {
-            if last.is_empty() {
-                continue;
+            if let Some(l) = last.as_mut() {
+                l.2 = end;
             }
-            last.push(line);
             continue;
         }
         flush(&mut last, &mut headers);
@@ -278,7 +316,7 @@ fn parsegen<'a>(input: &mut Input<'a>, default_type: &'static str, depth: usize,
         if i == 0 {
             continue;
         }
-        last.push(line);
+        last = Some((line, end, end));
     }
     flush(&mut last, &mut headers);
     let mut msg = Message { headers, payload: Payload::Bytes(Vec::new()), default_type, raw: Vec::new(), epilogue: None };
@@ -290,13 +328,15 @@ fn parsegen<'a>(input: &mut Input<'a>, default_type: &'static str, depth: usize,
     } else if maintype == "multipart" && depth < max_depth {
         match msg.get_boundary() {
             None => {
-                msg.payload = Payload::Bytes(input.rest().concat());
+                msg.payload = Payload::Bytes(input.rest().to_vec());
             }
             Some(boundary) => {
                 let sep = format!("--{boundary}").into_bytes();
                 let child_default = if ct == "multipart/digest" { "message/rfc822" } else { "text/plain" };
                 let mut capturing_preamble = true;
-                let mut preamble: Vec<&[u8]> = Vec::new();
+                // the preamble lines are contiguous: byte range instead of a list of lines
+                let pre_start = input.pos;
+                let mut pre_end = pre_start;
                 let mut parts: Vec<Message> = Vec::new();
                 let mut close_seen = false;
                 while let Some(line) = input.readline() {
@@ -313,8 +353,8 @@ fn parsegen<'a>(input: &mut Input<'a>, default_type: &'static str, depth: usize,
                         }
                         // consume further directly following boundary lines
                         loop {
-                            match input.lines.get(input.pos) {
-                                Some(l) if boundary_match(l, &sep) == Some(false) => input.pos += 1,
+                            match input.peek() {
+                                Some((l, end)) if boundary_match(l, &sep) == Some(false) => input.pos = end,
                                 _ => break,
                             }
                         }
@@ -328,25 +368,26 @@ fn parsegen<'a>(input: &mut Input<'a>, default_type: &'static str, depth: usize,
                         continue;
                     }
                     if capturing_preamble {
-                        preamble.push(line);
+                        pre_end = input.pos;
                     }
                 }
                 if capturing_preamble {
                     // no start boundary: preamble is the body
-                    msg.payload = Payload::Bytes(preamble.concat());
+                    msg.payload = Payload::Bytes(input.data[pre_start..pre_end].to_vec());
                 } else {
                     msg.payload = Payload::Parts(parts);
                     if close_seen {
-                        let epi = input.rest().concat();
+                        let epi = input.rest().to_vec();
                         msg.epilogue = Some(epi);
                     }
                 }
             }
         }
     } else {
-        msg.payload = Payload::Bytes(input.rest().concat());
+        msg.payload = Payload::Bytes(input.rest().to_vec());
     }
-    msg.raw = input.lines[start_pos..input.pos].concat();
+    // a "From " line handed back from the headers can leave `pos` before `start_pos`
+    msg.raw = input.data.get(start_pos..input.pos).unwrap_or(&[]).to_vec();
     msg
 }
 
@@ -460,6 +501,73 @@ mod tests {
         assert!(matches!(&ps[0].payload, Payload::Bytes(b) if b == b"hallo"));
         assert!(matches!(&ps[1].payload, Payload::Bytes(b) if b == b"zwei"));
         assert_eq!(m.walk().len(), 3);
+    }
+
+    /// PR-455: on-demand line splitting gives the same lines as the old index, forwards and
+    /// backwards, for every mix of line endings.
+    #[test]
+    fn lines_by_offset() {
+        fn reference(data: &[u8]) -> Vec<&[u8]> {
+            let mut out = Vec::new();
+            let (mut start, mut i) = (0, 0);
+            while i < data.len() {
+                match data[i] {
+                    b'\n' => {
+                        out.push(&data[start..=i]);
+                        start = i + 1;
+                    }
+                    b'\r' => {
+                        if data.get(i + 1) == Some(&b'\n') {
+                            i += 1;
+                        }
+                        out.push(&data[start..=i]);
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if start < data.len() {
+                out.push(&data[start..]);
+            }
+            out
+        }
+        for data in [&b"a\r\nb\rc\n\n\r\r\nd"[..], b"", b"\n", b"\r", b"x", b"\r\n\r\n", b"a\n\rb\r\n", b"\n\n\n"] {
+            let want = reference(data);
+            assert_eq!(split_lines(data).collect::<Vec<_>>(), want, "{data:?}");
+            // walking back from the end visits the same line starts
+            let mut end = data.len();
+            for l in want.iter().rev() {
+                let start = line_start(data, end);
+                assert_eq!(&data[start..end], *l, "{data:?}");
+                end = start;
+            }
+            assert_eq!(end, 0);
+        }
+    }
+
+    /// PR-455: a message of very many one-byte lines parses without a line index and keeps its
+    /// body; headers with continuation lines and a trailing "From " line behave as before.
+    #[test]
+    fn many_short_lines_and_header_edge_cases() {
+        let mut data = b"Subject: s\n\tcont\nX: 1\n\n".to_vec();
+        data.extend(std::iter::repeat_n(b'\n', 200_000));
+        let m = Message::parse(&data, 32);
+        assert_eq!(m.get("subject").unwrap().0, b"s\n\tcont");
+        assert!(matches!(&m.payload, Payload::Bytes(b) if b.len() == 200_000));
+        assert_eq!(m.raw.len(), data.len());
+        // leading continuation line is skipped, "From " in the middle is skipped, value without name skipped
+        let m = Message::parse(b" lead\nA: 1\nFrom x\n: nope\nB: 2\n 3\nbody\n", 32);
+        let names: Vec<&str> = m.headers.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["A", "B"]);
+        assert_eq!(m.get("b").unwrap().0, b"2\n 3");
+        assert!(matches!(&m.payload, Payload::Bytes(b) if b == b"body\n"));
+        // "From " as the last header line is handed back to the body
+        let m = Message::parse(b"A: 1\nFrom x\nbody\n", 32);
+        assert!(matches!(&m.payload, Payload::Bytes(b) if b == b"From x\nbody\n"));
+        // multipart without a start boundary: the preamble is the body
+        let m = Message::parse(b"Content-Type: multipart/mixed; boundary=B\n\npre1\npre2\n--B--\nepi\n", 32);
+        assert!(matches!(&m.payload, Payload::Bytes(b) if b == b"pre1\npre2\n"));
     }
 
     #[test]

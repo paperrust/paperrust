@@ -33,6 +33,9 @@ pub fn paperrust_migrations() -> Vec<(&'static str, &'static str)> {
     // tests/chaos C6: without 0003, paperrust_ai_prompt/_option/_job were missing after `manage migrate` (only the
     // server start created them) – a restore via document_importer lost their content.
     v.push(("pl_ai.0003_paperrust_ai_prompts_jobs", include_str!("../../pl-ai/migrations/0003_paperrust_ai_prompts_jobs.sql")));
+    // KI-Abschrift transcripts (docs/OCR-NEXT.md 2.8); the foreign key picks paperrust_document after the conversion.
+    v.push(("pl_ai.0004_paperrust_ai_transcript", include_str!("../../pl-ai/migrations/0004_paperrust_ai_transcript.sql")));
+    v.push(("pl_ai.0005_paperrust_ai_job_lease", include_str!("../../pl-ai/migrations/0005_paperrust_ai_job_lease.sql")));
     // Sync change capture (P2, docs/SYNC.md §2): side tables + AFTER triggers.
     v.extend_from_slice(pl_sync::migrations::ALL);
     // Device tokens (P3b, pl-authz): paperrust_device_token.
@@ -48,6 +51,8 @@ pub fn paperrust_migrations() -> Vec<(&'static str, &'static str)> {
     // Roles (pl-api-v2, docs/DESIGN2-ENTWIRREN.md §1): paperrust_role/_assignment/_config. File directly
     // (pl-cli does not depend on pl-api-v2); same SQL as pl_api_v2::roles::MIGRATION.
     v.push(("pl_api_v2.0001_paperrust_role", include_str!("../../pl-api-v2/migrations/0001_paperrust_role.sql")));
+    // PR-345: append-only history of the roles API; same SQL as pl_api_v2::roles (applied there on first use).
+    v.push(("pl_api_v2.0003_paperrust_role_audit", include_str!("../../pl-api-v2/migrations/0003_paperrust_role_audit.sql")));
     // L1 (ARCHITECTURE-V2 §5): partial index of the document list for the filter AST (pl_store::docsql).
     v.extend_from_slice(pl_store::migrations::ALL);
     // L5 (ARCHITECTURE-V2 §5): grant index paperrust_grant (derived from guardian, trigger).
@@ -341,7 +346,7 @@ pub async fn command(argv: Vec<String>) -> CliResult {
             let mut tx = conn.begin().await?;
             for (app, name, sql) in &steps {
                 if !sql.trim().is_empty() {
-                    sqlx::raw_sql(sql.as_str()).execute(&mut *tx).await?;
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str())).execute(&mut *tx).await?;
                 }
                 sqlx::query("INSERT INTO django_migrations (app, name, applied) VALUES ($1, $2, clock_timestamp())")
                     .bind(app)
@@ -432,7 +437,7 @@ pub async fn fresh_install(conn: &mut PgConnection) -> CliResult {
         let (Some(seq), Some(val)) = (r.first(), r.get(1).and_then(|v| v.parse::<i64>().ok())) else { continue };
         sqlx::query("SELECT setval($1::regclass, $2, true)").bind(format!("public.{seq}")).bind(val).execute(&mut *tx).await?;
     }
-    sqlx::raw_sql(&schema_post()).execute(&mut *tx).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(&*schema_post())).execute(&mut *tx).await?;
     verify_structure(&mut tx).await?;
     tx.commit().await?;
     Ok(())
@@ -721,19 +726,82 @@ pub async fn showmigrations(argv: Vec<String>) -> CliResult {
         }
     }
     if filter.is_empty() {
-        let pending = pending_paperrust(&mut conn).await.unwrap_or_default();
-        println!("paperrust");
-        for (n, _) in paperrust_migrations() {
-            let x = if pending.iter().any(|p| p == n) { " " } else { "X" };
-            println!(" [{x}] {n}");
+        for l in paperrust_show_lines(pending_paperrust(&mut conn).await)? {
+            println!("{l}");
         }
     }
     Ok(())
 }
 
+/// The `paperrust` block of `showmigrations`. A failed query for the pending migrations is an
+/// error (review finding 8): showing every migration as applied would hide a broken state.
+fn paperrust_show_lines(pending: CliResult<Vec<String>>) -> CliResult<Vec<String>> {
+    let pending = pending?;
+    let mut out = vec!["paperrust".to_string()];
+    for (n, _) in paperrust_migrations() {
+        let x = if pending.iter().any(|p| p == n) { " " } else { "X" };
+        out.push(format!(" [{x}] {n}"));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (2026-11-25): pl-ai 0004 was only applied by the server start, i.e. after the
+    /// data model stages, and failed there ("documents_document" is a view). Every AI migration the
+    /// server applies must also run in `manage migrate`, with the same SQL.
+    #[cfg(feature = "ai")]
+    #[test]
+    fn every_ai_migration_is_part_of_manage_migrate() {
+        let ours = paperrust_migrations();
+        for (name, sql) in pl_ai::server::migrations::ALL {
+            let want = format!("pl_ai.{name}");
+            let found = ours.iter().find(|(n, _)| *n == want);
+            assert!(found.is_some(), "{want} missing in paperrust_migrations()");
+            assert_eq!(found.map(|(_, s)| *s), Some(*sql), "{want}: different SQL");
+        }
+    }
+
+    /// Audit follow-up: migrations other crates added must be part of `manage migrate`, once each.
+    /// The file lists of the crates without a shared constant (pl-api-v2) are compared with the
+    /// migration folder, so a new file cannot be forgotten here.
+    #[test]
+    fn new_crate_migrations_are_registered() {
+        let ours = paperrust_migrations();
+        let names: Vec<&str> = ours.iter().map(|(n, _)| *n).collect();
+        for want in [
+            "pl_api_v2.0003_paperrust_role_audit",
+            "pl_documents_write.0002_paperrust_file_cleanup",
+            "pl_guard.0002_paperrust_backup_filecache_verify",
+            "pl_scan.0002_scanner_tls_fingerprint",
+            "pl_timeline.0002_paperrust_doc_date_source",
+        ] {
+            assert!(names.contains(&want), "{want} missing in paperrust_migrations()");
+        }
+        let unique: BTreeSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len(), "a migration is listed twice");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pl-api-v2/migrations");
+        for e in std::fs::read_dir(&dir).expect("pl-api-v2 migrations folder") {
+            let file = e.expect("entry").file_name().to_string_lossy().into_owned();
+            let Some(stem) = file.strip_suffix(".sql") else { continue };
+            assert!(names.contains(&format!("pl_api_v2.{stem}").as_str()), "pl_api_v2.{stem} missing in paperrust_migrations()");
+        }
+    }
+
+    /// Review finding 8: a failed pending query must not print every migration as `[X]` and exit
+    /// successfully.
+    #[test]
+    fn showmigrations_propagates_pending_query_error() {
+        let r = paperrust_show_lines(Err(CliError::Other("relation paperrust_migrations: permission denied".into())));
+        assert!(r.is_err(), "error swallowed: {r:?}");
+        let all: Vec<String> = paperrust_migrations().into_iter().map(|(n, _)| n.to_string()).collect();
+        let lines = paperrust_show_lines(Ok(all[..1].to_vec())).unwrap();
+        assert_eq!(lines[0], "paperrust");
+        assert_eq!(lines[1], format!(" [ ] {}", all[0]));
+        assert!(lines[2..].iter().all(|l| l.starts_with(" [X] ")));
+    }
 
     fn present_all() -> BTreeSet<(String, String)> {
         baseline::migrations_applied().into_iter().collect()

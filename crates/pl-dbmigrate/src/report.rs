@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
 pub struct Issue {
+    /// Primary key of the row; for tables whose key is a credential (session key, API token) a
+    /// stand-in label (`migrate::pk_label`), never the key itself
     pub pk: String,
     pub column: String,
     /// true = value cannot be adopted (abort); false = changed according to policy (reported)
@@ -74,6 +76,11 @@ pub struct Report {
     pub utf8_policy: String,
     /// paperless-ngx migrations caught up while copying (older source, `catchup.rs`)
     pub catchup: Vec<String>,
+    /// Move only: was the target empty when the move began to write? `None` = that point was not
+    /// reached (nothing written).
+    pub target_empty_at_start: Option<bool>,
+    /// After a failure/abort: what was found out about the target (`migrate::target_state_after_failure`)
+    pub target_state: Option<String>,
 }
 
 impl Report {
@@ -118,7 +125,7 @@ impl Report {
             "schema_version": self.schema_version,
             "catchup_migrations": self.catchup,
             "source": { "url": self.source, "dialect": self.source_dialect, "version": self.source_version },
-            "target": { "url": self.target, "version": self.target_version },
+            "target": { "url": self.target, "version": self.target_version, "state_after_failure": self.target_state },
             "started": self.started,
             "finished": self.finished,
             "duration_s": self.duration_s,
@@ -209,18 +216,38 @@ impl Report {
         if let Some(e) = &self.error {
             s.push_str(&format!("\nFehler: {e}\n"));
         }
+        // no blanket "target rolled back": only what was actually found out (audit PR-376)
+        let state = self.target_state.as_deref().unwrap_or("Zustand des Ziels nicht geprüft.");
         s.push_str(&format!(
             "\nErgebnis: {}\n",
             match self.result.as_str() {
-                "migrated" => "UMZUG ERFOLGREICH – alle Prüfungen bestanden.",
-                "verified" => "PRÜFUNG BESTANDEN – Ziel entspricht der Quelle.",
-                "dry-run-ok" => "PROBELAUF OK – Umzug sollte gelingen.",
-                "dry-run-problems" => "PROBELAUF MIT PROBLEMEN – siehe oben.",
-                "verify-failed" => "PRÜFUNG FEHLGESCHLAGEN – Ziel NICHT verwenden.",
-                "aborted" => "ABGEBROCHEN – Ziel zurückgerollt (leer), Quelle unverändert.",
-                _ => "FEHLGESCHLAGEN – Ziel zurückgerollt (leer), Quelle unverändert.",
+                "migrated" => "UMZUG ERFOLGREICH – alle Prüfungen bestanden.".to_string(),
+                "verified" => "PRÜFUNG BESTANDEN – Ziel entspricht der Quelle.".to_string(),
+                "dry-run-ok" => "PROBELAUF OK – Umzug sollte gelingen.".to_string(),
+                "dry-run-problems" => "PROBELAUF MIT PROBLEMEN – siehe oben.".to_string(),
+                "verify-failed" => "PRÜFUNG FEHLGESCHLAGEN – Ziel NICHT verwenden.".to_string(),
+                "aborted" => format!("ABGEBROCHEN – Quelle unverändert. {state}"),
+                _ => format!("FEHLGESCHLAGEN – Quelle unverändert. {state}"),
             }
         ));
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit PR-376: a failed or aborted move reports what was found out about the target instead
+    /// of always claiming a rollback.
+    #[test]
+    fn failed_result_states_what_is_known_about_the_target() {
+        let mut r = Report { result: "failed".into(), ..Default::default() };
+        let t = r.to_text();
+        assert!(!t.contains("zurückgerollt") && t.contains("Zustand des Ziels nicht geprüft"), "{t}");
+        r.target_state = Some("Ziel geprüft: leer – nichts festgeschrieben (zurückgerollt).".into());
+        r.result = "aborted".into();
+        assert!(r.to_text().contains("ABGEBROCHEN – Quelle unverändert. Ziel geprüft: leer"));
+        assert_eq!(r.to_json()["target"]["state_after_failure"], "Ziel geprüft: leer – nichts festgeschrieben (zurückgerollt).");
     }
 }

@@ -45,6 +45,23 @@ pub fn bind_vis<'q, O>(
 
 /// Field `set_permissions` (parser + `validate_set_permissions`).
 pub async fn set_permissions_field(db: &PgPool, e: &mut Errors, data: &Map<String, Value>, partial: bool) -> Got<ValidSetPermissions> {
+    match db.acquire().await {
+        Ok(mut conn) => set_permissions_field_on(&mut conn, e, data, partial).await,
+        Err(err) => {
+            tracing::error!(target: "pl_mail", "set_permissions lookup failed: {err}");
+            e.add("set_permissions", drf::err("Some users in don't exist or were specified twice."));
+            Got::Skip
+        }
+    }
+}
+
+/// [`set_permissions_field`] on a connection (PR-009).
+pub async fn set_permissions_field_on(
+    db: &mut sqlx::PgConnection,
+    e: &mut Errors,
+    data: &Map<String, Value>,
+    partial: bool,
+) -> Got<ValidSetPermissions> {
     match drf::empty_values::<()>(drf::raw(data, "set_permissions"), drf::OPTIONAL, partial, None) {
         Err(fe) => {
             e.add("set_permissions", fe);
@@ -56,7 +73,7 @@ pub async fn set_permissions_field(db: &PgPool, e: &mut Errors, data: &Map<Strin
                 e.add("set_permissions", fe);
                 Got::Skip
             }
-            Ok(sp) => match perms::validate_set_permissions(db, &sp).await {
+            Ok(sp) => match perms::validate_set_permissions_on(db, &sp).await {
                 Ok(valid) => Got::Set(valid),
                 Err(fe) => {
                     e.add("set_permissions", fe);

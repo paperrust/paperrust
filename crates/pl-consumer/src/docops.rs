@@ -113,7 +113,7 @@ pub async fn remove_tags(conn: &mut PgConnection, audit: &AuditLog, doc: &DocIns
         .to_owned();
     crate::lookup::forget_tags(doc.row.id);
     let (sql, v) = d.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
     let names = tag_names(conn, Some(tag_ids)).await?;
     m2m_delete(conn, audit, doc, &names).await
 }
@@ -123,7 +123,7 @@ pub async fn clear_tags(conn: &mut PgConnection, audit: &AuditLog, doc: &DocInst
     let d = Query::delete().from_table(a("documents_document_tags")).and_where(Expr::col(a("document_id")).eq(doc.row.id)).to_owned();
     crate::lookup::forget_tags(doc.row.id);
     let (sql, v) = d.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, v).execute(&mut *conn).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), v).execute(&mut *conn).await?;
     let names = tag_names(conn, None).await?;
     m2m_delete(conn, audit, doc, &names).await
 }

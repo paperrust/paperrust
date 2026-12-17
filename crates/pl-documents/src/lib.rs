@@ -14,6 +14,8 @@ use pl_core::ApiRoute;
 use pl_core::route::{ALLOW_MODEL_DETAIL, ALLOW_POST_ONLY, ALLOW_READ_ONLY, drf_view};
 
 pub mod db;
+/// Concurrency limits for expensive reads (DoS audit 2026-12).
+pub mod limits;
 /// Moved to pl-parsers (2026-11-21) so pl-consumer can use it too (OCR language automatic).
 pub use pl_parsers::langdetect;
 pub mod listing;

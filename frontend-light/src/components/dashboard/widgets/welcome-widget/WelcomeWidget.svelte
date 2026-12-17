@@ -1,6 +1,7 @@
 <!-- Port of dashboard/widgets/welcome-widget/welcome-widget.component.html (+ ngb-alert markup).
      Host <pngx-welcome-widget> in the parent markup. The tour (ngx-ui-tour) is not ported yet. -->
 <script lang="ts">
+  import { withPrefix } from '../../../../lib/script-prefix'
   import '../../../../styles/components/welcome-widget.css'
   import '../../../../styles/parts/alert.css'
   import { t, tRich } from '../../../../lib/i18n'
@@ -10,7 +11,7 @@
 
   const UPSTREAM_URL = 'https://github.com/paperless-ngx/paperless-ngx'
   const LICENSE_URL = 'https://www.gnu.org/licenses/gpl-3.0.html'
-  const DOCS_URL = '/rs/docs/README.md'
+  const DOCS_URL = withPrefix('/rs/docs/README.md')
   let shown = $state(true)
   const moreDetail = $derived(tRich('dashboard.more_detail_how_use'))
   const attribution = $derived(tRich('common.paperrust_based_paperless_ngx'))

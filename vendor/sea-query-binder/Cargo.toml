@@ -1,0 +1,30 @@
+# Copy of sea-query-binder 0.7.0 (SeaQL, MIT OR Apache-2.0, https://github.com/SeaQL/sea-query),
+# reduced to the PostgreSQL driver and moved to sqlx 0.9. Reason: sea-query-binder (even 0.8 rc)
+# requires sqlx 0.8, and sqlx 0.8 keeps libsqlite3-sys 0.30 in the lock file, whose bundled SQLite
+# is affected by RUSTSEC-2026-0459. Used through `[patch.crates-io]` in the root Cargo.toml.
+# Original manifest: Cargo.toml.upstream. Drop this copy once an upstream release supports sqlx 0.9.
+[package]
+name = "sea-query-binder"
+version = "0.7.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+sea-query = { version = "0.32", default-features = false, features = ["thread-safe", "backend-postgres"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["postgres"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+serde_json = { version = "1", default-features = false, optional = true }
+uuid = { version = "1", default-features = false, optional = true }
+
+[features]
+sqlx-postgres = []
+with-chrono = ["sqlx/chrono", "sea-query/with-chrono", "dep:chrono"]
+with-json = ["sqlx/json", "sea-query/with-json", "dep:serde_json"]
+with-uuid = ["sqlx/uuid", "sea-query/with-uuid", "dep:uuid"]
+
+[lints.rust]
+# cfg names of the drivers and value types removed from this copy
+unexpected_cfgs = "allow"
+# imports that only the removed array/vector value types used
+unused_imports = "allow"

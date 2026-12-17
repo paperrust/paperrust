@@ -72,7 +72,9 @@ pub fn str_to_bool(v: &str) -> Result<bool, ConfigError> {
 }
 
 /// `AIConfig` (effective values) + PaperRust extensions.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` is written by hand: both API keys are masked (audit PR-252).
+#[derive(Clone, PartialEq)]
 pub struct AiConfig {
     pub ai_enabled: bool,
     pub llm_embedding_backend: Option<EmbeddingBackend>,
@@ -91,6 +93,39 @@ pub struct AiConfig {
     pub llm_extra_params: serde_json::Map<String, serde_json::Value>,
     /// Extensions (`PAPERRUST_AI_*`).
     pub rs: RsAiConfig,
+}
+
+/// Debug stand-in for a secret: says only whether one is set.
+fn masked(v: &Option<String>) -> &'static str {
+    match v {
+        Some(s) if !s.is_empty() => "Some(\"***\")",
+        Some(_) => "Some(\"\")",
+        None => "None",
+    }
+}
+
+impl std::fmt::Debug for AiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiConfig")
+            .field("ai_enabled", &self.ai_enabled)
+            .field("llm_embedding_backend", &self.llm_embedding_backend)
+            .field("llm_embedding_model", &self.llm_embedding_model)
+            .field("llm_embedding_api_key", &format_args!("{}", masked(&self.llm_embedding_api_key)))
+            .field("llm_embedding_endpoint", &self.llm_embedding_endpoint)
+            .field("llm_embedding_chunk_size", &self.llm_embedding_chunk_size)
+            .field("llm_context_size", &self.llm_context_size)
+            .field("llm_request_timeout", &self.llm_request_timeout)
+            .field("llm_backend", &self.llm_backend)
+            .field("llm_model", &self.llm_model)
+            .field("llm_api_key", &format_args!("{}", masked(&self.llm_api_key)))
+            .field("llm_endpoint", &self.llm_endpoint)
+            .field("llm_output_language", &self.llm_output_language)
+            .field("llm_allow_internal_endpoints", &self.llm_allow_internal_endpoints)
+            // provider parameters may carry credentials (headers, tokens): keys only
+            .field("llm_extra_params", &self.llm_extra_params.keys().collect::<Vec<_>>())
+            .field("rs", &self.rs)
+            .finish()
+    }
 }
 
 /// PaperRust's own settings.
@@ -112,7 +147,9 @@ pub struct RsAiConfig {
     /// (default no; public addresses only, SSRF protection).
     pub mcp_allow_url_fetch: bool,
     /// `PAPERRUST_AI_MCP_MAX_UPLOAD_BYTES` – largest file for `add_document` (decoded, default
-    /// 1 572 864 = 1.5 MiB, fits below pl-server's 2.5 MiB limit when base64-encoded).
+    /// 1 572 864 = 1.5 MiB, fits below pl-server's 2.5 MiB limit when base64-encoded). Values above
+    /// [`MCP_INLINE_UPLOAD_MAX_BYTES`] only take effect for URL fetches; content inside the request
+    /// is limited to that size ([`mcp_inline_upload_max`]).
     pub mcp_max_upload_bytes: u32,
     /// `PAPERRUST_AI_MCP_MAX_INGESTS_PER_HOUR` – `add_document` per token and hour (default 30).
     pub mcp_max_ingests_per_hour: u32,
@@ -128,6 +165,20 @@ pub struct RsAiConfig {
     pub auto_max_new_objects: u32,
     /// `PAPERRUST_AI_AUTO_MAX_DOCUMENTS_PER_RUN` (Standard 50).
     pub auto_max_documents_per_run: u32,
+}
+
+/// Largest request body the server buffers for `POST /mcp` (pl-core
+/// `body::DATA_UPLOAD_MAX_MEMORY_SIZE`, 2.5 MiB; `/mcp` is not a streaming route).
+pub const MCP_REQUEST_BODY_MAX_BYTES: usize = 2_621_440;
+/// Part of an MCP request body reserved for the JSON-RPC framing and the other arguments.
+pub const MCP_REQUEST_FRAMING_BYTES: usize = 256 * 1024;
+/// Largest file that fits base64-encoded into one MCP request (audit PR-328): 1 769 472 bytes.
+pub const MCP_INLINE_UPLOAD_MAX_BYTES: usize = (MCP_REQUEST_BODY_MAX_BYTES - MCP_REQUEST_FRAMING_BYTES) / 4 * 3;
+
+/// Effective largest size of content sent inside the request (`file_base64`, `text`) for a
+/// configured `PAPERRUST_AI_MCP_MAX_UPLOAD_BYTES`: a larger setting only applies to URL fetches.
+pub fn mcp_inline_upload_max(configured: usize) -> usize {
+    configured.min(MCP_INLINE_UPLOAD_MAX_BYTES)
 }
 
 /// Automation mode.
@@ -160,7 +211,9 @@ impl Default for RsAiConfig {
 }
 
 /// Values from `paperless_applicationconfiguration` (all nullable).
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// `Debug` masks both API keys like [`AiConfig`] (audit PR-252).
+#[derive(Clone, Default, PartialEq)]
 pub struct AppConfigRow {
     pub ai_enabled: Option<bool>,
     pub llm_embedding_backend: Option<String>,
@@ -175,6 +228,26 @@ pub struct AppConfigRow {
     pub llm_endpoint: Option<String>,
     pub llm_output_language: Option<String>,
     pub llm_request_timeout: Option<i32>,
+}
+
+impl std::fmt::Debug for AppConfigRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfigRow")
+            .field("ai_enabled", &self.ai_enabled)
+            .field("llm_embedding_backend", &self.llm_embedding_backend)
+            .field("llm_embedding_model", &self.llm_embedding_model)
+            .field("llm_embedding_api_key", &format_args!("{}", masked(&self.llm_embedding_api_key)))
+            .field("llm_embedding_endpoint", &self.llm_embedding_endpoint)
+            .field("llm_embedding_chunk_size", &self.llm_embedding_chunk_size)
+            .field("llm_context_size", &self.llm_context_size)
+            .field("llm_backend", &self.llm_backend)
+            .field("llm_model", &self.llm_model)
+            .field("llm_api_key", &format_args!("{}", masked(&self.llm_api_key)))
+            .field("llm_endpoint", &self.llm_endpoint)
+            .field("llm_output_language", &self.llm_output_language)
+            .field("llm_request_timeout", &self.llm_request_timeout)
+            .finish()
+    }
 }
 
 fn non_empty(v: Option<&String>) -> Option<String> {
@@ -362,6 +435,19 @@ mod tests {
         assert_eq!(c.rs.mcp_max_upload_bytes, 1_572_864);
     }
 
+    /// PR-328: the inline limit follows from the request body the server accepts.
+    #[test]
+    fn mcp_inline_upload_limit() {
+        assert_eq!(MCP_INLINE_UPLOAD_MAX_BYTES, 1_769_472);
+        // base64 of the largest inline file plus framing fits into the body limit
+        assert!(MCP_INLINE_UPLOAD_MAX_BYTES.div_ceil(3) * 4 + MCP_REQUEST_FRAMING_BYTES <= MCP_REQUEST_BODY_MAX_BYTES);
+        assert_eq!(mcp_inline_upload_max(RsAiConfig::default().mcp_max_upload_bytes as usize), 1_572_864, "default is unchanged");
+        assert_eq!(mcp_inline_upload_max(50_000_000), MCP_INLINE_UPLOAD_MAX_BYTES, "a larger setting is capped for inline content");
+        assert_eq!(mcp_inline_upload_max(64), 64);
+        #[cfg(feature = "server")]
+        assert_eq!(MCP_REQUEST_BODY_MAX_BYTES, pl_core::body::DATA_UPLOAD_MAX_MEMORY_SIZE);
+    }
+
     #[test]
     fn mcp_groups() {
         let c = AiConfig::from_env_map(&env(&[
@@ -381,6 +467,27 @@ mod tests {
         assert!(AiConfig::from_env_map(&env(&[("PAPERLESS_AI_LLM_CONTEXT_SIZE", "0")])).is_err());
         assert!(AiConfig::from_env_map(&env(&[("PAPERLESS_AI_LLM_EXTRA_PARAMS", "[1]")])).is_err());
         assert!(AiConfig::from_env_map(&env(&[("PAPERLESS_AI_ENABLED", "maybe")])).is_err());
+    }
+
+    /// PR-252: neither key shows up in the debug output of the effective or the stored config.
+    #[test]
+    fn debug_masks_both_keys() {
+        let c = AiConfig::from_env_map(&env(&[
+            ("PAPERLESS_AI_LLM_API_KEY", "sk-chat-SECRET"),
+            ("PAPERLESS_AI_LLM_EMBEDDING_API_KEY", "sk-embed-SECRET"),
+            ("PAPERLESS_AI_LLM_EXTRA_PARAMS", r#"{"extra_headers":{"x-token":"hdr-SECRET"}}"#),
+        ]))
+        .unwrap();
+        let row = AppConfigRow {
+            llm_api_key: Some("db-chat-SECRET".into()),
+            llm_embedding_api_key: Some("db-embed-SECRET".into()),
+            ..Default::default()
+        };
+        for out in [format!("{c:?}"), format!("{c:#?}"), format!("{row:?}"), format!("{:?}", c.with_app_config(&row))] {
+            assert!(!out.contains("SECRET"), "{out}");
+            assert!(out.contains("llm_api_key: Some(\"***\")") && out.contains("llm_embedding_api_key: Some(\"***\")"), "{out}");
+        }
+        assert!(format!("{:?}", AiConfig::from_env_map(&env(&[])).unwrap()).contains("llm_api_key: None"));
     }
 
     #[test]

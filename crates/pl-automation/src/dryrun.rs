@@ -352,14 +352,8 @@ pub async fn apply(
         .await?;
     let owns = user.is_superuser || common::owns_all_docs(&mut conn, user, &ids).await?;
     apply_gate(owns, enabled.unwrap_or(false), trigger, user.has_perm(CHANGE_WORKFLOW))?;
-    let (filter_documents, match_trigger) = apply_mode(trigger);
-    let mut kw = Map::new();
-    kw.insert("document_ids".into(), json!(ids));
-    kw.insert("workflow_id".into(), json!(id));
-    kw.insert("filter_documents".into(), json!(filter_documents));
-    if let Some(t) = match_trigger {
-        kw.insert("match_trigger".into(), json!(t));
-    }
+    let (filter_documents, _) = apply_mode(trigger);
+    let kw = apply_kwargs(&ids, id, trigger, user.id);
     let mut req = pl_core::tasks::TaskRequest::new(pl_consumer::manual::RUN_WORKFLOWS_FOR_DOCUMENTS)
         .trigger_source(pl_core::tasks::trigger_source::MANUAL);
     req.kwargs = kw;
@@ -395,9 +389,40 @@ pub fn apply_mode(trigger: i64) -> (bool, Option<i64>) {
     if trigger == 1 { (false, None) } else { (true, Some(trigger)) }
 }
 
+/// kwargs of the `run_workflows_for_documents` task queued by `apply`.
+///
+/// Audit PR-267: `actor_id` names the user who started the run; the worker checks that user again
+/// when the job runs and records the user as the actor of the audit entries.
+pub fn apply_kwargs(document_ids: &[i64], workflow_id: i64, trigger: i64, actor_id: i64) -> Map<String, Value> {
+    let (filter_documents, match_trigger) = apply_mode(trigger);
+    let mut kw = Map::new();
+    kw.insert("document_ids".into(), json!(document_ids));
+    kw.insert("workflow_id".into(), json!(workflow_id));
+    kw.insert("filter_documents".into(), json!(filter_documents));
+    kw.insert("actor_id".into(), json!(actor_id));
+    if let Some(t) = match_trigger {
+        kw.insert("match_trigger".into(), json!(t));
+    }
+    kw
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit PR-267: the queued run names its user, in the form the worker parses.
+    #[test]
+    fn apply_kwargs_name_the_user() {
+        let kw = apply_kwargs(&[4, 9], 7, 3, 12);
+        assert_eq!(kw.get("actor_id"), Some(&json!(12)));
+        assert_eq!(kw.get("match_trigger"), Some(&json!(3)));
+        let parsed = pl_consumer::manual::parse_kwargs_ext(&kw).unwrap();
+        assert_eq!((parsed.actor_id, parsed.workflow_id, parsed.filter_documents), (Some(12), 7, true));
+        assert_eq!(parsed.document_ids, vec![4, 9]);
+        let manual = apply_kwargs(&[4], 7, 1, 12);
+        assert!(!manual.contains_key("match_trigger"));
+        assert_eq!(manual.get("filter_documents"), Some(&json!(false)));
+    }
 
     /// Security review F1: non-owners, disabled workflows and foreign triggers without
     /// `change_workflow` are rejected.

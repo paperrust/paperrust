@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 use crate::compat;
 use crate::db::{self, DocRow};
 use crate::docfile::{self, Ctx};
+use crate::naming;
 use crate::perms;
 use crate::resolve;
 use crate::serve::{self, TempGuard};
@@ -39,12 +40,12 @@ pub enum Compression {
     Lzma,
 }
 
-/// Compression choices PaperRust cannot produce (`ZIP_BZIP2`, `ZIP_LZMA`): the choice name.
+/// Compression choices PaperRust cannot produce: the choice name. Since audit PR-126 the ZIP
+/// writer knows all four upstream methods (`ZIP_STORED`, `ZIP_DEFLATED`, `ZIP_BZIP2`,
+/// `ZIP_LZMA`), so this is `None` for every choice.
 pub fn unsupported_compression(c: Compression) -> Option<&'static str> {
     match c {
-        Compression::Bzip2 => Some("bzip2"),
-        Compression::Lzma => Some("lzma"),
-        _ => None,
+        Compression::None | Compression::Deflated | Compression::Bzip2 | Compression::Lzma => None,
     }
 }
 
@@ -312,17 +313,54 @@ fn is_json_content_type(ct: &str) -> bool {
 struct Planned {
     src: Option<PathBuf>,
     name: String,
+    /// Source lies in the archive directory (else: originals directory).
+    archive: bool,
+}
+
+/// `BulkArchiveStrategy.make_unique_filename`: first `counter` (0, 1, 2, …) whose public file
+/// name is not in the archive yet.
+///
+/// Upstream starts at 0 for every document, which is quadratic for many documents with the same
+/// public name (audit PR-125). Names are only ever added, so for one `(folder, name, extension)`
+/// every counter below the last one handed out is still taken: the search continues there and
+/// yields the same names with linear work.
+#[derive(Default)]
+struct UniqueNames {
+    /// Normalized names already in the archive (`zipf.namelist()`).
+    taken: std::collections::HashSet<String>,
+    /// Next counter to try per `(folder, document string, extension)`.
+    next: std::collections::HashMap<(&'static str, String, &'static str), u32>,
+}
+
+impl UniqueNames {
+    fn unique(&mut self, folder: &'static str, doc_str: &str, ext: &'static str) -> String {
+        let counter = self.next.entry((folder, doc_str.to_string(), ext)).or_insert(0);
+        loop {
+            let candidate = format!("{folder}{}", naming::public_filename(doc_str, ext, *counter));
+            *counter = counter.saturating_add(1);
+            // Review 1 N10: `filename in zipf.namelist()` compares normalized names
+            if !name_taken(&self.taken, &candidate) {
+                break candidate;
+            }
+        }
+    }
+
+    fn insert(&mut self, name: &str) {
+        self.taken.insert(zipw::normalize_arcname(name));
+    }
 }
 
 /// `BulkArchiveStrategy.make_unique_filename` + `add_document` for all docs, in order.
 async fn plan(cx: Ctx<'_>, docs: &[DocRow], content: Content, follow_formatting: bool) -> Result<Vec<Planned>, sqlx::Error> {
     let mut out: Vec<Planned> = Vec::new();
-    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut names = UniqueNames::default();
+    // `Document.file_type` per MIME type, resolved once (`image/tiff` asks the app config).
+    let mut extensions: std::collections::HashMap<String, &'static str> = std::collections::HashMap::new();
 
     for doc in docs {
         let context = resolve::root_of(cx.db, doc).await?;
         // (archive?, folder)
-        let mut parts: Vec<(bool, &str)> = Vec::new();
+        let mut parts: Vec<(bool, &'static str)> = Vec::new();
         match content {
             Content::Originals => parts.push((false, "")),
             Content::Archive => parts.push((doc.has_archive_version(), "")),
@@ -345,19 +383,24 @@ async fn plan(cx: Ctx<'_>, docs: &[DocRow], content: Content, follow_formatting:
                 let joined = if folder.is_empty() { f } else { format!("{folder}{f}") };
                 zipw::normalize_arcname(&joined)
             } else {
-                let mut counter = 0u32;
-                loop {
-                    let candidate = format!("{folder}{}", docfile::public_filename(cx, doc, &context, archive, counter).await?);
-                    // Review 1 N10: `filename in zipf.namelist()` compares normalized names
-                    if name_taken(&names, &candidate) {
-                        counter += 1;
-                    } else {
-                        break candidate;
+                // `get_public_filename(archive, counter)`, same parts as `docfile::public_filename`
+                let ext = if archive {
+                    ".pdf"
+                } else {
+                    match extensions.get(&doc.mime_type) {
+                        Some(e) => *e,
+                        None => {
+                            let e = docfile::file_type(cx, &doc.mime_type).await?;
+                            extensions.insert(doc.mime_type.clone(), e);
+                            e
+                        }
                     }
-                }
+                };
+                let doc_str = naming::document_str(context.created, context.correspondent.as_deref(), &context.title);
+                names.unique(folder, &doc_str, ext)
             };
-            names.insert(zipw::normalize_arcname(&name));
-            out.push(Planned { src, name });
+            names.insert(&name);
+            out.push(Planned { src, name, archive });
         }
     }
     Ok(out)
@@ -406,8 +449,8 @@ async fn handle(state: &AppState, headers: &HeaderMap, user: &User, body: &[u8])
         Ok(ValidationOutcome::Errors(e)) => return compat::drf_json(StatusCode::BAD_REQUEST, &e),
         Err(e) => return compat::internal("bulk validate", e),
     };
-    // bzip2/lzma need codecs PaperRust does not ship: a clear 400 instead of a zip
-    // (docs/contract/pl-files.md, Known differences; neither web UI offers them).
+    // All four upstream choices are produced since audit PR-126; the check stays for a build
+    // that should ever lack a codec again.
     if let Some(name) = unsupported_compression(v.compression) {
         return compat::drf_json(StatusCode::BAD_REQUEST, &unsupported_compression_error(name));
     }
@@ -446,17 +489,38 @@ async fn handle(state: &AppState, headers: &HeaderMap, user: &User, body: &[u8])
         Err(e) => return compat::internal("bulk plan", e),
     };
 
-    let method = if v.compression == Compression::Deflated { Method::Deflated } else { Method::Stored };
+    let method = match v.compression {
+        Compression::None => Method::Stored,
+        Compression::Deflated => Method::Deflated,
+        Compression::Bzip2 => Method::Bzip2,
+        Compression::Lzma => Method::Lzma,
+    };
+    // Resource budget (audit PR-122): a slot per archive that exists in SCRATCH_DIR, held until
+    // the response body is dropped, and a size limit per archive.
+    let budget = Budget::current();
+    let slot = match tokio::time::timeout(SLOT_WAIT, slots().acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        // closed semaphore (never happens) or still busy after the wait
+        Ok(Err(_)) | Err(_) => return busy_response(),
+    };
+    let roots = Roots { originals: cx.cfg.originals_dir.clone(), archive: cx.cfg.archive_dir.clone() };
     let scratch = cx.cfg.scratch_dir.clone();
     let tz = cx.cfg.tz;
-    let built = tokio::task::spawn_blocking(move || build_zip(planned, method, scratch, tz)).await;
-    let (file, path, len) = match built {
+    // The task owns the slot and gives it back with the archive: when the request is cancelled
+    // while it runs, tokio drops the result, which removes the file and frees the slot.
+    let built = tokio::task::spawn_blocking(move || build_zip(planned, method, &scratch, tz, &roots, budget.max_bytes).map(|b| (b, slot))).await;
+    let (built, slot) = match built {
         Ok(Ok(v)) => v,
-        Ok(Err(e)) => return compat::internal("bulk zip", e),
+        Ok(Err(BuildError::TooLarge { total, limit })) => {
+            tracing::warn!(total, limit, "bulk download refused: selection exceeds PAPERRUST_BULK_DOWNLOAD_MAX_BYTES");
+            return compat::drf_json(StatusCode::BAD_REQUEST, &too_large_error(limit));
+        }
+        Ok(Err(BuildError::Io(e))) => return compat::internal("bulk zip", e),
         Err(e) => return compat::internal("bulk zip task", e),
     };
+    let BuiltZip { file, guard, len } = built;
     let file = tokio::fs::File::from_std(file);
-    let mut r = Response::new(serve::file_body(file, Some(TempGuard(Some(path)))));
+    let mut r = Response::new(serve::file_body_guarded(file, (guard, slot)));
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
@@ -464,39 +528,163 @@ async fn handle(state: &AppState, headers: &HeaderMap, user: &User, body: &[u8])
     r
 }
 
+// ---------------------------------------------------------------------------------------------
+// Resource budget of bulk downloads (audit PR-122, docs/contract/pl-files.md Known difference 13).
+//
+// Every bulk download materializes its whole archive in SCRATCH_DIR, the directory the ingest
+// works in as well. Without a limit, a few parallel downloads of a large selection fill that
+// disk. Budget: at most `PAPERRUST_BULK_DOWNLOAD_MAX_PARALLEL` archives exist at a time (being
+// built or streamed), each of at most `PAPERRUST_BULK_DOWNLOAD_MAX_BYTES` of source files, so
+// the scratch space used by bulk downloads is bounded by their product.
+// ---------------------------------------------------------------------------------------------
+
+/// Default for `PAPERRUST_BULK_DOWNLOAD_MAX_PARALLEL`.
+pub const DEFAULT_MAX_PARALLEL: usize = 2;
+/// Default for `PAPERRUST_BULK_DOWNLOAD_MAX_BYTES` (8 GiB of source files per archive).
+pub const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// How long a request waits for a free slot before it is answered 503.
+const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Budget {
+    /// Sum of the source file sizes one archive may have; `0` = unlimited.
+    max_bytes: u64,
+}
+
+impl Budget {
+    fn current() -> Budget {
+        Budget { max_bytes: parse_limit(pl_core::config::var("PAPERRUST_BULK_DOWNLOAD_MAX_BYTES").as_deref(), DEFAULT_MAX_BYTES) }
+    }
+}
+
+/// Non-negative integer setting; missing, empty or invalid → `default`.
+fn parse_limit(value: Option<&str>, default: u64) -> u64 {
+    value.map(str::trim).filter(|s| !s.is_empty()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(default)
+}
+
+/// Process-wide slots for archives in SCRATCH_DIR (size fixed at the first bulk download).
+fn slots() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS
+        .get_or_init(|| {
+            let n = parse_limit(pl_core::config::var("PAPERRUST_BULK_DOWNLOAD_MAX_PARALLEL").as_deref(), DEFAULT_MAX_PARALLEL as u64);
+            let n = usize::try_from(n).unwrap_or(DEFAULT_MAX_PARALLEL).clamp(1, 64);
+            std::sync::Arc::new(tokio::sync::Semaphore::new(n))
+        })
+        .clone()
+}
+
+/// 400 body for a selection above the size limit (DRF shape).
+pub fn too_large_error(limit: u64) -> Value {
+    json!({"non_field_errors": [format!(
+        "The selected documents exceed the bulk download limit of {limit} bytes (PAPERRUST_BULK_DOWNLOAD_MAX_BYTES). Select fewer documents."
+    )]})
+}
+
+/// 503 while all slots stay busy.
+fn busy_response() -> Response {
+    let mut r = compat::drf_detail(StatusCode::SERVICE_UNAVAILABLE, "Too many bulk downloads are in progress. Try again later.");
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+    r
+}
+
+/// The media directories the sources must really lie in (audit PR-123).
+struct Roots {
+    originals: PathBuf,
+    archive: PathBuf,
+}
+
+/// A finished archive. Field order matters: on drop the handle is closed before the guard
+/// removes the file (an open file cannot be removed on Windows).
+struct BuiltZip {
+    file: std::fs::File,
+    /// Removes the archive when dropped. It travels with the file from the blocking task to the
+    /// response body, so there is no moment in which a cancelled request leaves the archive
+    /// behind (audit PR-121); on Unix it is already unlinked and the guard is empty.
+    guard: TempGuard,
+    len: u64,
+}
+
+#[derive(Debug)]
+enum BuildError {
+    TooLarge { total: u64, limit: u64 },
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for BuildError {
+    fn from(e: std::io::Error) -> Self {
+        BuildError::Io(e)
+    }
+}
+
+/// New temp file that only the service account can read from its first byte on (audit PR-120:
+/// SCRATCH_DIR may be shared and the umask is usually 022). Windows: the file inherits the ACL
+/// of SCRATCH_DIR, like the scratch directories of pl-pdfops.
+fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
 /// Write the archive into a temp file in SCRATCH_DIR, rewind it and hand it back.
 fn build_zip(
     planned: Vec<Planned>,
     method: Method,
-    scratch_dir: PathBuf,
+    scratch_dir: &std::path::Path,
     tz: chrono_tz::Tz,
-) -> std::io::Result<(std::fs::File, PathBuf, u64)> {
+    roots: &Roots,
+    max_bytes: u64,
+) -> Result<BuiltZip, BuildError> {
     use std::io::{Seek, SeekFrom};
-    std::fs::create_dir_all(&scratch_dir)?;
-    let path = scratch_dir.join(format!("tmp{}-compressed-archive", uuid::Uuid::new_v4().simple()));
-    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
-    let guard = TempGuard(Some(path.clone()));
-    let mut z = ZipWriter::new(file, method, tz);
+    // Budget first, before anything is written: sum of the source sizes.
+    let mut sources = Vec::with_capacity(planned.len());
+    let mut total: u64 = 0;
     for p in planned {
         let Some(src) = p.src else {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "path rejected"));
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "path rejected").into());
         };
-        z.write_file(&src, &p.name)?;
+        // Missing source files are an error (500 upstream, exception in `zipf.write`).
+        total = total.saturating_add(std::fs::metadata(&src)?.len());
+        if max_bytes != 0 && total > max_bytes {
+            return Err(BuildError::TooLarge { total, limit: max_bytes });
+        }
+        // PR-123: a stored name that leaves its media directory through a link is not exported.
+        let root = if p.archive { &roots.archive } else { &roots.originals };
+        if !serve::is_within(root, &src)? {
+            tracing::warn!(path = %src.display(), "bulk download: refusing a file that leaves its media directory through a link");
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "path rejected").into());
+        }
+        sources.push((src, p.name));
+    }
+    std::fs::create_dir_all(scratch_dir)?;
+    let path = scratch_dir.join(format!("tmp{}-compressed-archive", uuid::Uuid::new_v4().simple()));
+    let file = create_private_file(&path)?;
+    // From here on every exit removes the file: `z` (declared later) is dropped first and
+    // closes the handle, then the guard deletes.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut guard = TempGuard(Some(path.clone()));
+    let mut z = ZipWriter::new(file, method, tz);
+    for (src, name) in sources {
+        z.write_file(&src, &name)?;
     }
     let mut file = z.finish()?;
     let len = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(0))?;
-    // Unix: unlink now like upstream (the open handle keeps the data); elsewhere the guard on
-    // the response body removes it after streaming.
-    let mut guard = guard;
+    // Unix: unlink now like upstream (the open handle keeps the data); elsewhere, or if the
+    // unlink fails, the guard removes the file when the response body or an unused result is
+    // dropped.
     #[cfg(unix)]
     {
         if std::fs::remove_file(&path).is_ok() {
             guard.0 = None;
         }
     }
-    let path = guard.0.take().unwrap_or(path);
-    Ok((file, path, len))
+    Ok(BuiltZip { file, guard, len })
 }
 
 #[cfg(test)]
@@ -512,6 +700,183 @@ mod tests {
         assert!(name_taken(&names, "a/./b.pdf"));
         assert!(name_taken(&names, "a/b.pdf"));
         assert!(!name_taken(&names, "a/c.pdf"));
+    }
+
+    /// The upstream algorithm: start at counter 0 for every document.
+    fn naive_unique(taken: &mut std::collections::HashSet<String>, folder: &str, doc_str: &str, ext: &str) -> String {
+        let mut counter = 0u32;
+        loop {
+            let candidate = format!("{folder}{}", naming::public_filename(doc_str, ext, counter));
+            if name_taken(taken, &candidate) {
+                counter += 1;
+            } else {
+                taken.insert(zipw::normalize_arcname(&candidate));
+                return candidate;
+            }
+        }
+    }
+
+    /// Audit PR-125: same names as upstream's restart-at-0 search, …
+    #[test]
+    fn unique_names_match_the_upstream_search() {
+        let mut names = UniqueNames::default();
+        let mut taken = std::collections::HashSet::new();
+        let long = "x".repeat(400);
+        let docs: [(&'static str, &str, &'static str); 12] = [
+            ("", "2024-01-01 ACME Invoice", ".pdf"),
+            ("", "2024-01-01 ACME Invoice", ".pdf"),
+            ("originals/", "2024-01-01 ACME Invoice", ".pdf"),
+            ("", "2024-01-01 ACME Invoice", ".png"),
+            ("", "2024-01-01 ACME Invoice", ".pdf"),
+            ("", &long, ".pdf"),
+            ("", &long, ".pdf"),
+            ("archive/", "2024-01-01 ACME Invoice", ".pdf"),
+            ("", "2024-01-01 ACME Invoice_01", ".pdf"),
+            ("", "2024-01-01 ACME Invoice", ".pdf"),
+            ("", "2024-01-01 ACME Invoice_01", ".pdf"),
+            ("originals/", "2024-01-01 ACME Invoice", ".pdf"),
+        ];
+        for (folder, s, ext) in docs {
+            let got = names.unique(folder, s, ext);
+            names.insert(&got);
+            assert_eq!(got, naive_unique(&mut taken, folder, s, ext));
+        }
+        assert_eq!(names.taken, taken);
+    }
+
+    /// … with linear instead of quadratic work: 20 000 documents with one public name need one
+    /// candidate each (the restart-at-0 search would build 200 million names).
+    #[test]
+    fn unique_names_are_linear_for_equal_names() {
+        let n = 20_000u32;
+        let mut names = UniqueNames::default();
+        let started = std::time::Instant::now();
+        for i in 0..n {
+            let name = names.unique("", "2024-01-01 Same Title", ".pdf");
+            if i == 0 {
+                assert_eq!(name, "2024-01-01 Same Title.pdf");
+            }
+            names.insert(&name);
+        }
+        assert_eq!(names.taken.len(), n as usize, "all names unique");
+        assert_eq!(names.next.values().copied().collect::<Vec<_>>(), vec![n], "one candidate per document");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "planning took {:?}", started.elapsed());
+    }
+
+    fn scratch() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("plfiles-bulk-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("originals")).unwrap();
+        std::fs::create_dir_all(d.join("archive")).unwrap();
+        std::fs::create_dir_all(d.join("scratch")).unwrap();
+        d
+    }
+
+    fn roots(d: &std::path::Path) -> Roots {
+        Roots { originals: d.join("originals"), archive: d.join("archive") }
+    }
+
+    fn planned(d: &std::path::Path, files: &[(&str, usize)]) -> Vec<Planned> {
+        files
+            .iter()
+            .map(|(name, size)| {
+                let src = d.join("originals").join(name);
+                std::fs::write(&src, vec![b'a'; *size]).unwrap();
+                Planned { src: Some(src), name: (*name).to_string(), archive: false }
+            })
+            .collect()
+    }
+
+    fn scratch_files(d: &std::path::Path) -> usize {
+        std::fs::read_dir(d.join("scratch")).map(|r| r.count()).unwrap_or(0)
+    }
+
+    /// Audit PR-121: an archive whose result nobody takes (request cancelled while or right
+    /// after it was built) is removed, on every platform; so is one that fails half way.
+    #[test]
+    fn unused_or_failed_archives_are_removed() {
+        let d = scratch();
+        let built = build_zip(planned(&d, &[("a.txt", 10), ("b.txt", 20)]), Method::Stored, &d.join("scratch"), chrono_tz::UTC, &roots(&d), 0)
+            .unwrap();
+        assert!(built.len > 30);
+        // Unix unlinks at once, elsewhere the file exists while the result is alive
+        assert_eq!(scratch_files(&d), if cfg!(unix) { 0 } else { 1 });
+        drop(built);
+        assert_eq!(scratch_files(&d), 0, "dropping the unused result must remove the archive");
+
+        // second source missing: error, nothing left behind
+        let mut p = planned(&d, &[("c.txt", 10)]);
+        p.push(Planned { src: Some(d.join("originals").join("missing.txt")), name: "missing.txt".into(), archive: false });
+        assert!(matches!(build_zip(p, Method::Stored, &d.join("scratch"), chrono_tz::UTC, &roots(&d), 0), Err(BuildError::Io(_))));
+        assert_eq!(scratch_files(&d), 0);
+        // rejected path (traversal guard): error as before
+        let p = vec![Planned { src: None, name: "x".into(), archive: false }];
+        assert!(matches!(build_zip(p, Method::Stored, &d.join("scratch"), chrono_tz::UTC, &roots(&d), 0), Err(BuildError::Io(_))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Audit PR-122: a selection above the size budget fails in a controlled way before
+    /// anything is written; one within the budget is built.
+    #[test]
+    fn size_budget_is_enforced_before_writing() {
+        let d = scratch();
+        let files = [("a.bin", 600usize), ("b.bin", 600)];
+        let r = build_zip(planned(&d, &files), Method::Stored, &d.join("scratch"), chrono_tz::UTC, &roots(&d), 1000);
+        assert!(matches!(r, Err(BuildError::TooLarge { total: 1200, limit: 1000 })), "{:?}", r.map(|b| b.len));
+        assert_eq!(scratch_files(&d), 0, "nothing may be written for a refused export");
+        assert!(build_zip(planned(&d, &files), Method::Stored, &d.join("scratch"), chrono_tz::UTC, &roots(&d), 1200).is_ok());
+        // 0 = unlimited
+        assert!(build_zip(planned(&d, &files), Method::Stored, &d.join("scratch"), chrono_tz::UTC, &roots(&d), 0).is_ok());
+        assert_eq!(scratch_files(&d), 0);
+        assert_eq!(
+            too_large_error(1000),
+            json!({"non_field_errors": ["The selected documents exceed the bulk download limit of 1000 bytes (PAPERRUST_BULK_DOWNLOAD_MAX_BYTES). Select fewer documents."]})
+        );
+        assert_eq!(parse_limit(None, 7), 7);
+        assert_eq!(parse_limit(Some(""), 7), 7);
+        assert_eq!(parse_limit(Some("x"), 7), 7);
+        assert_eq!(parse_limit(Some(" 0 "), 7), 0);
+        assert_eq!(parse_limit(Some("123"), 7), 123);
+        let busy = busy_response();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("30"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Audit PR-122: the slot is held as long as the response body lives and freed with it.
+    #[test]
+    fn slot_lives_as_long_as_the_body() {
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(rt) => rt,
+            Err(e) => panic!("runtime: {e}"),
+        };
+        rt.block_on(async {
+            let d = scratch();
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let slot = sem.clone().acquire_owned().await.unwrap();
+            let built =
+                build_zip(planned(&d, &[("a.txt", 10)]), Method::Stored, &d.join("scratch"), chrono_tz::UTC, &roots(&d), 0).unwrap();
+            let body = serve::file_body_guarded(tokio::fs::File::from_std(built.file), (built.guard, slot));
+            assert_eq!(sem.available_permits(), 0);
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(20), sem.clone().acquire_owned()).await.is_err());
+            drop(body);
+            assert_eq!(sem.available_permits(), 1);
+            assert_eq!(scratch_files(&d), 0, "the archive is removed with the body");
+            let _ = std::fs::remove_dir_all(&d);
+        });
+    }
+
+    /// Audit PR-120: the archive is private to the service account from its creation on.
+    #[cfg(unix)]
+    #[test]
+    fn archive_file_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = scratch();
+        let p = d.join("scratch").join("t");
+        let f = create_private_file(&p).unwrap();
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        // never an existing file (no following of a planted name)
+        assert!(create_private_file(&p).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -556,11 +921,11 @@ mod tests {
 mod compression_tests {
     use super::*;
 
-    /// bzip2/lzma: a clear 400 instead of the former "not supported" 404.
+    /// Audit PR-126: bzip2/lzma are produced like upstream, no choice is refused any more.
     #[test]
     fn unsupported_compressions() {
-        assert_eq!(unsupported_compression(Compression::Bzip2), Some("bzip2"));
-        assert_eq!(unsupported_compression(Compression::Lzma), Some("lzma"));
+        assert_eq!(unsupported_compression(Compression::Bzip2), None);
+        assert_eq!(unsupported_compression(Compression::Lzma), None);
         assert_eq!(unsupported_compression(Compression::Deflated), None);
         assert_eq!(unsupported_compression(Compression::None), None);
         assert_eq!(

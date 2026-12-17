@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
 use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScoreQuery, DisjunctionMaxQuery, ExistsQuery, MoreLikeThisQuery, Occur, Query, TermQuery,
+    AllQuery, BooleanQuery, ConstScoreQuery, DisjunctionMaxQuery, ExistsQuery, MoreLikeThisQuery, Occur, Query, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, FieldType, IndexRecordOption, Value};
 use tantivy::snippet::SnippetGenerator;
@@ -65,20 +65,73 @@ const OCR_TO_SEARCH: &[(&str, &str)] = &[
     ("tur", "tr"),
 ];
 
+/// Settings registered for this process ([`set_process_settings`]).
+static PROCESS_SETTINGS: std::sync::OnceLock<SearchSettings> = std::sync::OnceLock::new();
+
+/// Register the settings resolved once for this process (the server passes the ones built from
+/// `pl_core::Config`, see `routes::register_settings`). Afterwards [`SearchSettings::from_env`]
+/// (and with it the index writer of pl-indexer) returns exactly these, so that reader and writer
+/// can never disagree about the index directory or the search language. Returns false if settings
+/// were registered before (the first registration stays).
+pub fn set_process_settings(settings: SearchSettings) -> bool {
+    PROCESS_SETTINGS.set(settings).is_ok()
+}
+
+/// Settings registered with [`set_process_settings`], if any.
+pub fn process_settings() -> Option<&'static SearchSettings> {
+    PROCESS_SETTINGS.get()
+}
+
+/// Variable names read for `key`, in order (same rule as `pl_core::config::candidates`).
+fn env_names(key: &str) -> Vec<String> {
+    if let Some(rest) = key.strip_prefix("PAPERLESS_RS_").or_else(|| key.strip_prefix("PAPERRUST_")) {
+        vec![format!("PAPERRUST_{rest}"), format!("PAPERLESS_RS_{rest}")]
+    } else if let Some(rest) = key.strip_prefix("PAPERLESS_") {
+        vec![format!("PAPERRUST_{rest}"), key.to_string()]
+    } else {
+        vec![key.to_string()]
+    }
+}
+
+fn absolute(p: &std::path::Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 impl SearchSettings {
-    /// Read the settings from `PAPERLESS_*` environment variables like
-    /// `paperless/settings/__init__.py` does. Only for the engine without the
-    /// `routes` feature (no pl-core); the server uses `routes::settings_from_core`.
+    /// The settings of this process: the registered ones ([`set_process_settings`]) or, before any
+    /// registration (tools, tests, the engine without the `routes` feature), derived from the
+    /// environment with [`SearchSettings::from_lookup`].
     pub fn from_env() -> Self {
-        let get = |k: &str| std::env::var(k).ok();
-        let data_dir = get("PAPERLESS_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("../data"));
-        let fuzzy_threshold = get("PAPERLESS_ADVANCED_FUZZY_SEARCH_THRESHOLD").and_then(|v| v.trim().parse::<f64>().ok());
-        let time_zone = get("PAPERLESS_TIME_ZONE").and_then(|tz| tz.parse::<chrono_tz::Tz>().ok()).unwrap_or(chrono_tz::UTC);
+        if let Some(s) = process_settings() {
+            return s.clone();
+        }
+        #[cfg(feature = "routes")]
+        {
+            // includes the values saved in the UI, like `pl_core::Config`
+            Self::from_lookup(pl_core::config::var)
+        }
+        #[cfg(not(feature = "routes"))]
+        {
+            Self::from_lookup(|k| std::env::var(k).ok())
+        }
+    }
+
+    /// Derive the settings from variables the same way `pl_core::Config::from_env_map` does:
+    /// `DATA_DIR` = `PAPERRUST_DATA_DIR`/`PAPERLESS_DATA_DIR`, otherwise `<BASE_DIR>/data` with
+    /// `BASE_DIR` = `PAPERRUST_BASE_DIR` (default `.`), made absolute; index = `DATA_DIR/index`.
+    /// (Before PR-447 the default was `../data`, a different directory than the one the HTTP side
+    /// read from.)
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let var = |key: &str| env_names(key).iter().find_map(|k| get(k));
+        let base_dir = absolute(&var("PAPERRUST_BASE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")));
+        let data_dir = absolute(&var("PAPERLESS_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| base_dir.join("data")));
+        let fuzzy_threshold = var("PAPERLESS_ADVANCED_FUZZY_SEARCH_THRESHOLD").and_then(|v| v.trim().parse::<f64>().ok());
+        let time_zone = var("PAPERLESS_TIME_ZONE").and_then(|tz| tz.parse::<chrono_tz::Tz>().ok()).unwrap_or(chrono_tz::UTC);
         Self {
             index_dir: data_dir.join("index"),
             language: search_language_setting(
-                get("PAPERLESS_SEARCH_LANGUAGE").as_deref(),
-                &get("PAPERLESS_OCR_LANGUAGE").unwrap_or_else(|| "eng".to_string()),
+                var("PAPERLESS_SEARCH_LANGUAGE").as_deref(),
+                &var("PAPERLESS_OCR_LANGUAGE").unwrap_or_else(|| "eng".to_string()),
             ),
             fuzzy_threshold,
             time_zone,
@@ -180,6 +233,8 @@ struct Opened {
     reader: IndexReader,
     /// false for the in-RAM empty stand-in (index missing/mismatched).
     on_disk: bool,
+    /// Content of `meta.json` the reader was last reloaded for ([`SearchBackend::ensure_fresh`]).
+    meta_seen: Mutex<Option<Vec<u8>>>,
 }
 
 /// Read-only tantivy backend with a reloading reader.
@@ -235,14 +290,14 @@ impl SearchBackend {
         }
         register_tokenizers(&index, self.language());
         let reader = index.reader_builder().reload_policy(ReloadPolicy::OnCommitWithDelay).try_into()?;
-        Ok(Some(Opened { index, reader, on_disk: true }))
+        Ok(Some(Opened { index, reader, on_disk: true, meta_seen: Mutex::new(None) }))
     }
 
     fn open_empty(&self) -> Result<Opened, SearchError> {
         let index = Index::create_in_ram(build_schema());
         register_tokenizers(&index, self.language());
         let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into()?;
-        Ok(Opened { index, reader, on_disk: false })
+        Ok(Opened { index, reader, on_disk: false, meta_seen: Mutex::new(None) })
     }
 
     fn current(&self) -> Result<Arc<Opened>, SearchError> {
@@ -283,6 +338,35 @@ impl SearchBackend {
     pub fn reload(&self) -> Result<(), SearchError> {
         let o = self.current()?;
         o.reader.reload()?;
+        Ok(())
+    }
+
+    /// Make sure the reader shows the last commit on disk (PR-231/PR-232).
+    ///
+    /// The automatic reload (`OnCommitWithDelay`) runs some time after a commit, and a reload can
+    /// fail; a second process has its own reader. Paths that trust the permission columns of the
+    /// index because `paperrust_search_dirty` is empty must therefore first see every commit that
+    /// emptied it: read the dirty state from the database, THEN call this, then search. Compares the
+    /// bytes of `meta.json` (replaced atomically by every commit and by the rebuild swap) with the
+    /// ones of the last reload and reloads on a difference. `Err` = the reader may be stale; the
+    /// caller must not use the index permissions then.
+    ///
+    /// Cost: one read of the small `meta.json` per call; a reload only after a commit.
+    pub fn ensure_fresh(&self) -> Result<(), SearchError> {
+        let o = self.current()?;
+        if !o.on_disk {
+            // the empty in-RAM stand-in has nothing to show
+            return Ok(());
+        }
+        let meta = std::fs::read(self.settings.index_dir.join("meta.json"))
+            .map_err(|e| SearchError::Index(format!("search index meta.json not readable: {e}")))?;
+        let mut seen = o.meta_seen.lock().map_err(|_| SearchError::Internal("search backend lock poisoned".into()))?;
+        if seen.as_deref() == Some(meta.as_slice()) {
+            return Ok(());
+        }
+        // The bytes were read BEFORE the reload: the reader ends up at least as new as `meta`.
+        o.reader.reload()?;
+        *seen = Some(meta);
         Ok(())
     }
 
@@ -591,7 +675,24 @@ impl SearchBackend {
     }
 
     /// `autocomplete(term, limit, user)`; `user` is `None` for superusers.
+    ///
+    /// Filters with the permission columns stored in the index only. Callers that serve users must
+    /// use [`Self::autocomplete_checked`] with the permission state read from the database at
+    /// request time (PR-231).
     pub fn autocomplete(&self, term: &str, limit: usize, user: Option<&SearchUser>) -> Result<Vec<String>, SearchError> {
+        self.autocomplete_checked(term, limit, user, &AclPatch::Index)
+    }
+
+    /// [`Self::autocomplete`] with the index permission filter corrected by `acl` (ignored for
+    /// superusers, `user = None`), within the resource bounds of [`ScanBudget::AUTOCOMPLETE`]
+    /// (PR-234); `limit` is capped at [`AUTOCOMPLETE_MAX_LIMIT`].
+    pub fn autocomplete_checked(
+        &self,
+        term: &str,
+        limit: usize,
+        user: Option<&SearchUser>,
+        acl: &AclPatch,
+    ) -> Result<Vec<String>, SearchError> {
         let normalized = ascii_fold(&py_lower(term));
         if normalized.is_empty() {
             return Ok(Vec::new());
@@ -599,10 +700,21 @@ impl SearchBackend {
         let o = self.current()?;
         let searcher = o.reader.searcher();
         let permission_query = match user {
-            Some(u) => Some(build_permission_filter(&o.index, u)?),
+            Some(u) => match acl_filter(&o.index, u, acl)? {
+                Some(q) => Some(q),
+                // nothing visible
+                None => return Ok(Vec::new()),
+            },
             None => None,
         };
-        terms_with_prefix(&searcher, "autocomplete_word", &normalized, permission_query.as_deref(), Some(limit))
+        terms_with_prefix_bounded(
+            &searcher,
+            "autocomplete_word",
+            &normalized,
+            permission_query.as_deref(),
+            Some(limit.min(AUTOCOMPLETE_MAX_LIMIT)),
+            &ScanBudget::AUTOCOMPLETE,
+        )
     }
 
     /// `more_like_this_ids`. `doc_id` must already be the root document id
@@ -697,6 +809,47 @@ pub fn build_permission_filter(index: &Index, user: &SearchUser) -> Result<Box<d
         disjuncts.push(term("viewer_group_id", *g)?);
     }
     Ok(Box::new(DisjunctionMaxQuery::new(disjuncts)))
+}
+
+/// Request-time correction of the permission columns stored in the index (PR-231). The index is
+/// written some time after a change in the database; whoever may see a document is decided by the
+/// database at request time (`db::index_acl_state`), never by what the index stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AclPatch {
+    /// The index is current for permissions (no open row in `paperrust_search_dirty` and the reader
+    /// is fresh, [`SearchBackend::ensure_fresh`]): its permission columns apply unchanged.
+    #[default]
+    Index,
+    /// Documents with a pending change: `deny` = all of them (their index columns are not trusted),
+    /// `allow` = the ones of them the user may see according to the database right now.
+    Patch { deny: Vec<i64>, allow: Vec<i64> },
+    /// No trustworthy index permissions at all: exactly these documents (visible per database).
+    Only(Vec<i64>),
+}
+
+/// `id IN ids` over the indexed `id` field.
+fn id_set_query(index: &Index, ids: &[i64]) -> Result<Box<dyn Query>, SearchError> {
+    let f = field(&index.schema(), "id")?;
+    Ok(Box::new(TermSetQuery::new(ids.iter().filter_map(|i| u64::try_from(*i).ok()).map(|i| Term::from_field_u64(f, i)))))
+}
+
+/// The document filter for `user` under `acl`; `None` = no document can match.
+fn acl_filter(index: &Index, user: &SearchUser, acl: &AclPatch) -> Result<Option<Box<dyn Query>>, SearchError> {
+    match acl {
+        AclPatch::Index => Ok(Some(build_permission_filter(index, user)?)),
+        AclPatch::Only(ids) if ids.is_empty() => Ok(None),
+        AclPatch::Only(ids) => Ok(Some(id_set_query(index, ids)?)),
+        AclPatch::Patch { deny, allow } => {
+            let mut base = build_permission_filter(index, user)?;
+            if !deny.is_empty() {
+                base = Box::new(BooleanQuery::new(vec![(Occur::Must, base), (Occur::MustNot, id_set_query(index, deny)?)]));
+            }
+            if allow.is_empty() {
+                return Ok(Some(base));
+            }
+            Ok(Some(Box::new(BooleanQuery::new(vec![(Occur::Should, base), (Occur::Should, id_set_query(index, allow)?)]))))
+        }
+    }
 }
 
 /// tantivy-py `Searcher.fast_field_values("id", addrs)`.
@@ -813,6 +966,26 @@ fn next_prefix_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// Largest number of words one autocomplete request returns (PR-234; upstream has no cap).
+pub const AUTOCOMPLETE_MAX_LIMIT: usize = 100;
+
+/// Upper bounds for the work of one [`terms_with_prefix_bounded`] call (PR-234).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanBudget {
+    /// distinct terms looked at (dictionary entries with the prefix, merged over segments)
+    pub max_terms: usize,
+    /// posting entries read to count the documents a filter lets through
+    pub max_postings: u64,
+}
+
+impl ScanBudget {
+    pub const UNLIMITED: ScanBudget = ScanBudget { max_terms: usize::MAX, max_postings: u64::MAX };
+    /// Autocomplete: far above what a personal archive needs for any prefix, small enough that a
+    /// single request cannot bind a core for long. When a bound is hit, the words found so far (in
+    /// dictionary order) are ranked.
+    pub const AUTOCOMPLETE: ScanBudget = ScanBudget { max_terms: 200_000, max_postings: 5_000_000 };
+}
+
 /// tantivy-py `Searcher.terms_with_prefix(field, prefix, filter_query, limit)`:
 /// per term the number of (filtered) documents containing it, summed over
 /// segments, sorted by count desc then term asc, top `limit`.
@@ -825,6 +998,24 @@ pub fn terms_with_prefix(
     filter: Option<&dyn Query>,
     limit: Option<usize>,
 ) -> Result<Vec<String>, SearchError> {
+    terms_with_prefix_bounded(searcher, field_name, prefix, filter, limit, &ScanBudget::UNLIMITED)
+}
+
+/// [`terms_with_prefix`] within `budget`. The sorted term streams of the segments are merged, and
+/// only the best `limit` words are kept (a heap of `limit` entries): memory is `O(limit +
+/// segments)`, not the whole matching dictionary, and nothing is sorted beyond those `limit` words.
+pub fn terms_with_prefix_bounded(
+    searcher: &Searcher,
+    field_name: &str,
+    prefix: &str,
+    filter: Option<&dyn Query>,
+    limit: Option<usize>,
+    budget: &ScanBudget,
+) -> Result<Vec<String>, SearchError> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    use tantivy::DocSet;
+
     let schema = searcher.schema();
     let f = field(schema, field_name)?;
     if !matches!(schema.get_field_entry(f).field_type(), FieldType::Str(_)) {
@@ -846,7 +1037,10 @@ pub fn terms_with_prefix(
     let prefix_bytes = prefix.as_bytes();
     let upper = next_prefix_bound(prefix_bytes);
     let open_ended = upper.is_none() && !prefix_bytes.is_empty();
-    let mut counts: HashMap<String, u64> = HashMap::new();
+    let in_range = |key: &[u8]| !open_ended || key.starts_with(prefix_bytes);
+
+    // one inverted index per segment that can contribute
+    let mut segments = Vec::new();
     for (seg_ord, segment) in searcher.segment_readers().iter().enumerate() {
         let filter_set = match &filter_sets {
             Some(sets) => match sets.iter().find(|s| s.ord as usize == seg_ord) {
@@ -855,47 +1049,95 @@ pub fn terms_with_prefix(
             },
             None => None,
         };
-        let inv = segment.inverted_index(f)?;
+        segments.push((segment.inverted_index(f)?, filter_set));
+    }
+    // one cursor per segment, positioned on its first term with the prefix
+    let mut cursors = Vec::with_capacity(segments.len());
+    for (inv, filter_set) in &segments {
         let mut builder = inv.terms().range().ge(prefix_bytes);
         if let Some(u) = &upper {
             builder = builder.lt(u);
         }
         let mut stream = builder.into_stream()?;
-        while stream.advance() {
-            let key = stream.key();
-            if open_ended && !key.starts_with(prefix_bytes) {
-                break;
-            }
-            let Ok(term) = std::str::from_utf8(key) else {
+        if stream.advance() && in_range(stream.key()) {
+            cursors.push((stream, inv, *filter_set));
+        }
+    }
+
+    // min-heap of the best words: the root is the worst kept one (lowest count, then largest term)
+    let mut best: BinaryHeap<Reverse<(u64, Reverse<String>)>> = BinaryHeap::new();
+    let (mut terms_seen, mut postings_seen) = (0usize, 0u64);
+    let mut truncated = false;
+    let mut current: Vec<u8> = Vec::new();
+    'merge: while !cursors.is_empty() {
+        // smallest term over all segments
+        current.clear();
+        if let Some(min) = cursors.iter().map(|c| c.0.key()).min() {
+            current.extend_from_slice(min);
+        }
+        if terms_seen >= budget.max_terms {
+            truncated = true;
+            break;
+        }
+        terms_seen += 1;
+        let mut count = 0u64;
+        let mut i = 0;
+        while i < cursors.len() {
+            if cursors[i].0.key() != current.as_slice() {
+                i += 1;
                 continue;
-            };
-            let count: u64 = match filter_set {
-                None => u64::from(stream.value().doc_freq),
+            }
+            let (stream, inv, filter_set) = &mut cursors[i];
+            match filter_set {
+                None => count += u64::from(stream.value().doc_freq),
                 Some(set) => {
+                    postings_seen = postings_seen.saturating_add(u64::from(stream.value().doc_freq));
+                    if postings_seen > budget.max_postings {
+                        truncated = true;
+                        break 'merge;
+                    }
                     let mut postings = inv.read_postings_from_terminfo(stream.value(), IndexRecordOption::Basic)?;
-                    let mut c = 0u64;
-                    use tantivy::DocSet;
                     let mut doc = postings.doc();
                     while doc != tantivy::TERMINATED {
                         if set.contains(doc) {
-                            c += 1;
+                            count += 1;
                         }
                         doc = postings.advance();
                     }
-                    c
                 }
-            };
-            if count > 0 {
-                *counts.entry(term.to_string()).or_insert(0) += count;
+            }
+            if stream.advance() && in_range(stream.key()) {
+                i += 1;
+            } else {
+                cursors.swap_remove(i);
             }
         }
+        if count == 0 {
+            continue;
+        }
+        let Ok(term) = std::str::from_utf8(&current) else {
+            continue;
+        };
+        match limit {
+            Some(l) if best.len() >= l => {
+                // full: only a word better than the worst kept one gets in
+                let better = best.peek().is_some_and(|Reverse((c, Reverse(t)))| count > *c || (count == *c && term < t.as_str()));
+                if better {
+                    best.pop();
+                    best.push(Reverse((count, Reverse(term.to_string()))));
+                }
+            }
+            _ => best.push(Reverse((count, Reverse(term.to_string())))),
+        }
     }
-    let mut all: Vec<(String, u64)> = counts.into_iter().collect();
-    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if let Some(l) = limit {
-        all.truncate(l);
+    if truncated {
+        tracing::debug!(
+            "terms_with_prefix: scan budget reached after {terms_seen} terms / {postings_seen} postings; ranking the words found so far"
+        );
     }
-    Ok(all.into_iter().map(|(t, _)| t).collect())
+    let mut all: Vec<(u64, String)> = best.into_iter().map(|Reverse((c, Reverse(t)))| (c, t)).collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(all.into_iter().map(|(_, t)| t).collect())
 }
 
 /// Silence "unused" for the Value trait import used by `get_first().is_some()`.

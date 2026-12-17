@@ -61,12 +61,11 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
             continue;
         }
         let backend = pl_search::routes::backend(&state);
-        let reload = || {
-            if let Err(e) = backend.reload() {
-                tracing::warn!(target: "paperless.search", error = %e, "search reader reload failed");
-            }
-        };
-        match pl_indexer::dirty::drain_once(&ix, pool, reload).await {
+        // Audit PR-232: if the reader cannot be reloaded after the commit, the noted rows stay in
+        // `paperrust_search_dirty` (the run ends with `IndexerError::ReaderReload`), so searches
+        // keep using the exact path for them until a later run succeeds.
+        let reload = || backend.reload().map_err(|e| e.to_string());
+        match pl_indexer::dirty::drain_once_checked(&ix, pool, reload).await {
             Ok(d) if d.deferred => {
                 tracing::debug!(target: "paperless.search", pending = d.seen, "search index sync: index lock busy");
                 wait = BUSY_RETRY;

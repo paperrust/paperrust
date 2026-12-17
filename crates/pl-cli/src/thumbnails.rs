@@ -66,6 +66,10 @@ impl Job {
         if source.ends_with(pl_consumer::files::UNSAFE_MARKER) {
             return Err("original file name is unsafe, treated as missing".into());
         }
+        // audit PR-123: no thumbnail from a file that a link below ORIGINALS_DIR leads to from outside
+        if !pl_core::safepath::readable_within(&self.originals_dir, &source) {
+            return Err("original file leaves the media directory through a link, treated as missing".into());
+        }
         let original = it.original.as_deref().unwrap_or("");
         let Some(parser) = self.parsing.parser_for(&it.mime, original, &source, true) else {
             tracing::warn!(target: "paperless.management.thumbnails", "Document {id}: No parser for mime type {}", it.mime);

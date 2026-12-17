@@ -15,7 +15,7 @@ use pl_core::AppState;
 use pl_core::sqlbind::SqlxBinder;
 use sea_query::{Alias, Expr, JoinType, PostgresQueryBuilder, Query, SelectStatement};
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 use crate::audit::{self, CfState, CfiState};
 use crate::authz::require_model_perm;
@@ -102,7 +102,7 @@ async fn counts_for(db: &PgPool, ctx: &Ctx, ids: &[i64]) -> ApiResult<std::colle
     let q = count_select_ext(ctx, Some(ids), counters);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
     let sql = format!("SELECT pl_cq.field_id::int8, pl_cq.c::int8 FROM ({sql}) pl_cq");
-    let rows: Vec<(i64, i64)> = sqlx::query_as_with(&sql, values).fetch_all(db).await?;
+    let rows: Vec<(i64, i64)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     Ok(rows.into_iter().collect())
 }
 
@@ -145,7 +145,7 @@ async fn load(db: &PgPool, ctx: &Ctx, id: i64) -> ApiResult<Row_> {
     select_columns(&mut q, true);
     q.and_where(Expr::cust_with_values("cf.id = $1", [id]));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_optional(db).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await?;
     match row {
         Some(r) => Ok(from_row(&r)?),
         None => Err(ApiError::not_found(LABEL)),
@@ -181,7 +181,7 @@ async fn list_inner(db: &PgPool, ctx: &Ctx) -> ApiResult<Response> {
     let mut cq = Query::select();
     cq.expr(Expr::cust("COUNT(*)::int8")).from_subquery(count_q, a("sub"));
     let (sql, values) = cq.build_sqlx(PostgresQueryBuilder);
-    let count: i64 = sqlx::query_scalar_with(&sql, values).fetch_one(db).await?;
+    let count: i64 = sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
 
     match terms {
         Some(terms) => apply_ordering(&mut q, &terms, |n| match n {
@@ -199,7 +199,7 @@ async fn list_inner(db: &PgPool, ctx: &Ctx) -> ApiResult<Response> {
         let mut iq = q.clone();
         iq.expr_as(Expr::cust("cf.id::int8"), a("id"));
         let (sql, values) = iq.build_sqlx(PostgresQueryBuilder);
-        Some(sqlx::query_scalar_with::<_, i64, _>(&sql, values).fetch_all(db).await?)
+        Some(sqlx::query_scalar_with::<_, i64, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?)
     } else {
         None
     };
@@ -207,7 +207,7 @@ async fn list_inner(db: &PgPool, ctx: &Ctx) -> ApiResult<Response> {
     select_columns(&mut q, in_query);
     q.limit(page.page_size).offset(page.offset());
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     let mut rows = rows.iter().map(from_row).collect::<Result<Vec<_>, _>>()?;
     if !in_query {
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
@@ -347,7 +347,7 @@ pub fn check_currency(extra: &Value) -> Check {
     }
 }
 
-async fn validate(db: &PgPool, data: &Map<String, Value>, instance: Option<&Row_>, partial: bool) -> ApiResult<Attrs> {
+async fn validate(db: &mut PgConnection, data: &Map<String, Value>, instance: Option<&Row_>, partial: bool) -> ApiResult<Attrs> {
     let mut errs = Errors::default();
     let name = char_field(
         data,
@@ -362,7 +362,7 @@ async fn validate(db: &PgPool, data: &Map<String, Value>, instance: Option<&Row_
             let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents_customfield WHERE name = $1 AND id <> $2)")
                 .bind(&n)
                 .bind(instance.map(|i| i.id).unwrap_or(-1) as i32)
-                .fetch_one(db)
+                .fetch_one(&mut *db)
                 .await?;
             if exists {
                 errs.add("name", "custom field with this name already exists.");
@@ -436,7 +436,10 @@ pub async fn create(State(st): State<AppState>, ctx: Ctx, body: Bytes) -> Respon
 async fn create_inner(db: &PgPool, ctx: &Ctx, body: &[u8]) -> ApiResult<Response> {
     require_model_perm(ctx, &OM)?;
     let data = require_object(parse_body(&ctx.headers, body)?)?;
-    let attrs = validate(db, &data, None, false).await?;
+    let attrs = {
+        let mut conn = db.acquire().await?;
+        validate(&mut conn, &data, None, false).await?
+    };
     let (Some(name), Some(data_type)) = (attrs.name, attrs.data_type) else {
         return Err(ApiError::ServerError);
     };
@@ -454,7 +457,7 @@ async fn create_inner(db: &PgPool, ctx: &Ctx, body: &[u8]) -> ApiResult<Response
         ])
         .returning(Query::returning().expr(Expr::cust("id::int8")));
     let (sql, values) = iq.build_sqlx(PostgresQueryBuilder);
-    let id: i64 = sqlx::query_scalar_with(&sql, values).fetch_one(&mut *tx).await?;
+    let id: i64 = sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *tx).await?;
     let state = CfState { id, created: now, name: name.clone(), data_type: data_type.clone(), extra_data: extra.clone() };
     audit::log(&mut *tx, ctx, MODEL, id, &state.repr(), audit::ACTION_CREATE, &audit::cf_create_changes(&state)).await?;
     tx.commit().await?;
@@ -474,13 +477,68 @@ pub async fn partial_update(State(st): State<AppState>, Path(pk): Path<String>, 
     finish(DETAIL_ALLOW, update_inner(&st, &ctx, &pk, &body, true).await)
 }
 
+/// Outcome of [`enqueue_cf_select_update_in`].
+enum Queued {
+    /// The task row is part of the caller's transaction.
+    InTransaction,
+    /// This queue cannot enqueue inside a transaction (or none is attached as a queue service).
+    Unsupported,
+}
+
+/// Audit PR-144: `process_cf_select_update(custom_field_id)` is written into the PaperRust queue
+/// inside the transaction that changes the field (in a savepoint), so the change and its
+/// clean-up request are committed together and the clean-up survives a crash or a dispatcher
+/// outage right after the commit.
+async fn enqueue_cf_select_update_in(st: &AppState, conn: &mut PgConnection, id: i64) -> ApiResult<Queued> {
+    let Some(queue) = st.service::<std::sync::Arc<dyn pl_queue::TaskQueue>>() else {
+        return Ok(Queued::Unsupported);
+    };
+    let mut kwargs = Map::new();
+    kwargs.insert("custom_field_id".into(), json!(id));
+    let mut sp = sqlx::Connection::begin(&mut *conn).await?;
+    match queue.enqueue_in_conn(&mut sp, crate::celery::PROCESS_CF_SELECT_UPDATE, kwargs, pl_queue::EnqueueOptions::default()).await {
+        Ok(_) => {
+            sp.commit().await?;
+            Ok(Queued::InTransaction)
+        }
+        Err(pl_queue::QueueError::Unsupported(_)) => {
+            sp.rollback().await?;
+            Ok(Queued::Unsupported)
+        }
+        Err(e) => {
+            tracing::error!(target: "paperless.handlers", "process_cf_select_update not queued, field left unchanged: {e}");
+            Err(ApiError::ServerError)
+        }
+    }
+}
+
 async fn update_inner(st: &AppState, ctx: &Ctx, pk: &str, body: &[u8], partial: bool) -> ApiResult<Response> {
     let db = &st.inner.db;
     require_model_perm(ctx, &OM)?;
     let id = parse_pk(pk)?;
-    let inst = load(db, ctx, id).await?;
+    let seen = load(db, ctx, id).await?;
     let data = require_object(parse_body(&ctx.headers, body)?)?;
-    let attrs = validate(db, &data, Some(&inst), partial).await?;
+
+    // Audit PR-143: the row is locked (`FOR UPDATE`) and read again inside the transaction;
+    // validation, the merge of a partial update and the audit entry all use that locked state.
+    // Two parallel updates therefore run one after the other, each on top of the other's result.
+    let mut tx = db.begin().await?;
+    let locked = sqlx::query("SELECT created, name, data_type, extra_data FROM documents_customfield WHERE id = $1 FOR UPDATE")
+        .bind(id as i32)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(locked) = locked else {
+        return Err(ApiError::not_found(LABEL));
+    };
+    let inst = Row_ {
+        id,
+        created: locked.try_get("created")?,
+        name: locked.try_get("name")?,
+        data_type: locked.try_get("data_type")?,
+        extra_data: locked.try_get::<Option<sqlx::types::Json<Value>>, _>("extra_data")?.map(|j| j.0).unwrap_or(Value::Null),
+        document_count: seen.document_count,
+    };
+    let attrs = validate(&mut tx, &data, Some(&inst), partial).await?;
 
     let new_name = attrs.name.clone().unwrap_or_else(|| inst.name.clone());
     let new_type = attrs.data_type.clone().unwrap_or_else(|| inst.data_type.clone());
@@ -496,15 +554,14 @@ async fn update_inner(st: &AppState, ctx: &Ctx, pk: &str, body: &[u8], partial: 
              WHERE field_id = $1 AND deleted_at IS NULL)",
         )
         .bind(id as i32)
-        .fetch_one(db)
+        .fetch_one(&mut *tx)
         .await?;
         if has_instances {
             send_cf_select_update = true;
         }
     }
 
-    let mut tx = db.begin().await?;
-    // auditlog log_update: old state from the DB (pre_save)
+    // auditlog log_update: old state from the DB (pre_save) = the locked row
     let old = CfState {
         id,
         created: inst.created,
@@ -521,15 +578,25 @@ async fn update_inner(st: &AppState, ctx: &Ctx, pk: &str, body: &[u8], partial: 
         ])
         .and_where(Expr::col(a("id")).eq(id));
     let (sql, values) = uq.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(&mut *tx).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
     let new = CfState { id, created: inst.created, name: new_name.clone(), data_type: new_type.clone(), extra_data: new_extra.clone() };
     audit::log(&mut *tx, ctx, MODEL, id, &new.repr(), audit::ACTION_UPDATE, &audit::cf_update_changes(&old, &new)).await?;
-    tx.commit().await?;
-    if send_cf_select_update {
+
+    // Audit PR-144: the clean-up request is committed with the change. Queues that cannot do
+    // that get the task right after the commit; then a missing dispatcher is an error *before*
+    // the commit (nothing changed) and a failed publish is reported to the client instead of a
+    // success, so the (idempotent) request is repeated and queues the clean-up again.
+    let mut after_commit = None;
+    if send_cf_select_update && matches!(enqueue_cf_select_update_in(st, &mut tx, id).await?, Queued::Unsupported) {
         let req = pl_core::tasks::TaskRequest::new(crate::celery::PROCESS_CF_SELECT_UPDATE).kwarg("custom_field_id", id);
-        if let Err(e) = pl_core::tasks::send_task(st, req).await {
-            tracing::error!(target: "paperless.handlers", "process_cf_select_update not queued: {e:?}");
-        }
+        after_commit = Some(pl_core::tasks::prepare_task(st, req)?);
+    }
+    tx.commit().await?;
+    if let Some(task) = after_commit
+        && let Err(e) = task.publish(st).await
+    {
+        tracing::error!(target: "paperless.handlers", "process_cf_select_update not queued after the field change: {e:?}");
+        return Err(e.into());
     }
     Ok(json_response(StatusCode::OK, &to_json(id, &new_name, &new_type, &new_extra, Some(inst.document_count))))
 }
@@ -583,7 +650,7 @@ async fn destroy_inner(db: &PgPool, ctx: &Ctx, pk: &str) -> ApiResult<Response> 
 
     // Fast deletes: M2M through tables of the WorkflowAction
     for t in ["documents_workflowaction_assign_custom_fields", "documents_workflowaction_remove_custom_fields"] {
-        sqlx::query(&format!("DELETE FROM {t} WHERE customfield_id = $1")).bind(id32).execute(&mut *tx).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("DELETE FROM {t} WHERE customfield_id = $1"))).bind(id32).execute(&mut *tx).await?;
     }
     // SET_NULL
     sqlx::query(

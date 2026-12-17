@@ -52,7 +52,7 @@ pub mod migrations {
     pub async fn apply(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         for (_, sql) in ALL {
             let mut tx = pool.begin().await?;
-            sqlx::raw_sql(sql).execute(&mut *tx).await?;
+            sqlx::raw_sql(*sql).execute(&mut *tx).await?;
             tx.commit().await?;
         }
         Ok(())
@@ -121,9 +121,12 @@ impl Kind {
 pub enum SyncError {
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
+    /// Capture is not installed **or switched off** (`manage sync disable`): without triggers the
+    /// log is frozen, so the feed must not be served as if it were current (PR-166).
     #[error("sync capture is not installed (run `paperrust manage migrate` or `paperrust manage sync enable`)")]
     NotInstalled,
-    /// Cursor older than `min_cursor` (tombstones cleaned up / identity reset) → `410`.
+    /// Cursor older than `min_cursor` (tombstones cleaned up / identity reset) or beyond the highest
+    /// sequence this database ever assigned (database restored to an earlier state) → `410`.
     #[error("cursor expired (min_cursor {min_cursor})")]
     CursorExpired { min_cursor: i64 },
     #[error("invalid cursor: {0}")]
@@ -206,6 +209,19 @@ async fn require_installed(pool: &PgPool) -> Result<()> {
     if installed(pool).await? { Ok(()) } else { Err(SyncError::NotInstalled) }
 }
 
+/// Is the capture switched on (`enabled` in `paperrust_sync_meta`; a missing key counts as on)?
+/// `false` after `manage sync disable`: the triggers are gone and the log no longer follows the data.
+pub async fn enabled(pool: &PgPool) -> Result<bool> {
+    require_installed(pool).await?;
+    enabled_on(pool).await
+}
+
+async fn enabled_on<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT coalesce((SELECT value = 'true'::jsonb FROM paperrust_sync_meta WHERE key = 'enabled'), true)")
+        .fetch_one(ex)
+        .await?)
+}
+
 /// Ergebnis eines Sequenzer-Aufrufs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct Sequenced {
@@ -285,7 +301,7 @@ pub async fn enable(pool: &PgPool) -> Result<Enabled> {
         // all sync migrations: 0003 brings the functions for the data model from stage 5
         let tracked: bool = sqlx::query_scalar("SELECT to_regclass('paperrust_migrations') IS NOT NULL").fetch_one(&mut *tx).await?;
         for (name, sql) in migrations::ALL {
-            sqlx::raw_sql(sql).execute(&mut *tx).await?;
+            sqlx::raw_sql(*sql).execute(&mut *tx).await?;
             if tracked {
                 sqlx::query("INSERT INTO paperrust_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING")
                     .bind(name)
@@ -421,10 +437,16 @@ async fn meta<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> Result<Meta> {
     Ok(Meta { server_uuid: r.try_get(0)?, perm_epoch: r.try_get(1)?, min_cursor: r.try_get(2)? })
 }
 
-/// Highest assigned `seq` (0 = empty feed).
+/// End of the feed: highest `seq` still in the log, but never below `min_cursor` (retention may have
+/// removed the highest numbered entry; a cursor below `min_cursor` would be expired at once). 0 = empty.
 pub async fn last_seq(pool: &PgPool) -> Result<i64> {
     require_installed(pool).await?;
-    Ok(sqlx::query_scalar("SELECT coalesce(max(seq), 0) FROM paperrust_sync_log").fetch_one(pool).await?)
+    Ok(sqlx::query_scalar(
+        "SELECT greatest(coalesce((SELECT max(seq) FROM paperrust_sync_log), 0),
+                         coalesce((SELECT (value #>> '{}')::bigint FROM paperrust_sync_meta WHERE key = 'min_cursor'), 0))",
+    )
+    .fetch_one(pool)
+    .await?)
 }
 
 /// `server_uuid`, `perm_epoch`, `min_cursor`.
@@ -534,20 +556,98 @@ pub struct Page {
     pub last_seq: i64,
 }
 
+/// Sequence bounds of the feed in one snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bounds {
+    /// `min_cursor` (cursors below it are expired)
+    min_cursor: i64,
+    /// highest `seq` still in the log (0 = empty)
+    log_max: i64,
+    /// highest value the sequence `paperrust_sync_seq` ever handed out (0 = never used)
+    seq_upper: i64,
+}
+
+impl Bounds {
+    /// End of the feed handed out as cursor: never below `min_cursor` (PR-165), never from the bare
+    /// sequence (it may be ahead of entries that are not committed yet).
+    fn last_seq(self) -> i64 {
+        self.log_max.max(self.min_cursor)
+    }
+
+    /// Highest cursor this database can have handed out.
+    fn upper(self) -> i64 {
+        self.seq_upper.max(self.last_seq())
+    }
+
+    /// A cursor below `min_cursor` is expired; one above [`Self::upper`] cannot come from this
+    /// database state (restore to an earlier state, PR-430) – both → full resync.
+    ///
+    /// Exception (Lean finding Sync S-2, `bootstrap_complete` in `Sync.lean`): a bootstrap
+    /// continuation cursor below `min_cursor` is accepted when its `floor` (the `min_cursor` of the
+    /// page that issued it) is still current, `min_cursor <= floor <= upper`. Every change the
+    /// client has not seen yet then has a log row above the cursor: a row created after the issuing
+    /// page has `seq > floor`, and retention removes only tombstones at or below `min_cursor`.
+    /// If retention raised `min_cursor` above the floor, the cursor is refused; a restart without
+    /// cursor is always accepted and its cursors carry the new floor, so there is no endless loop.
+    fn check(self, after: Option<i64>, floor: Option<i64>) -> Result<()> {
+        let Some(c) = after else { return Ok(()) };
+        let upper = self.upper();
+        let floor_current = floor.is_some_and(|f| self.min_cursor <= f && f <= upper);
+        if c > upper || (c < self.min_cursor && !floor_current) {
+            return Err(SyncError::CursorExpired { min_cursor: self.min_cursor });
+        }
+        Ok(())
+    }
+}
+
+/// Cut of one feed page. `read` = `seq` of the rows read after `cursor` in ascending order (the
+/// query asks for `limit + 1`). Returns how many of them belong to the page, whether more follow,
+/// and the cursor after the page.
+///
+/// The decision is taken on the rows read. Deciding on the rows kept after dropping unknown kinds
+/// (as before) made a page with such a row look like the last one: the cursor then jumped to the
+/// end of the feed and every entry between was never delivered.
+fn page_cut(read: &[i64], limit: usize, cursor: i64, last_seq: i64) -> (usize, bool, i64) {
+    if read.len() > limit {
+        // the last row of the page; with `limit >= 1` there always is one
+        (limit, true, read[..limit].last().copied().unwrap_or(cursor))
+    } else {
+        // read everything up to the current end: seq values only become visible in commit order
+        // (one sequencer at a time), hence the maximum is safe.
+        (read.len(), false, last_seq.max(cursor))
+    }
+}
+
 /// Feed after `after` (exclusive; `None` = complete state), at most `limit` entries (1–1000),
 /// optionally only certain kinds. Reads in one snapshot (REPEATABLE READ). Returns
-/// [`SyncError::CursorExpired`] for `after < min_cursor`.
+/// [`SyncError::CursorExpired`] for `after < min_cursor` and for a cursor beyond the highest
+/// sequence ever assigned, [`SyncError::NotInstalled`] while the capture is switched off.
+/// A plain cursor (no floor); bootstrap continuations go through [`changes_with_floor`].
 pub async fn changes(pool: &PgPool, after: Option<i64>, limit: i64, kinds: Option<&[Kind]>) -> Result<Page> {
+    changes_with_floor(pool, after, None, limit, kinds).await
+}
+
+/// [`changes`] for a cursor that may carry a `floor` (bootstrap continuation, Lean finding Sync
+/// S-2, see [`Bounds::check`]). A page whose `next_cursor` lies below `min_cursor` must be handed to
+/// the client together with that `min_cursor` as the floor (`Page::min_cursor`, same snapshot).
+/// Costs no extra query: `min_cursor` and the bounds are read anyway.
+pub async fn changes_with_floor(pool: &PgPool, after: Option<i64>, floor: Option<i64>, limit: i64, kinds: Option<&[Kind]>) -> Result<Page> {
     require_installed(pool).await?;
     let limit = limit.clamp(1, 1000);
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
-    let m = meta(&mut *tx).await?;
-    if let Some(c) = after
-        && c < m.min_cursor
-    {
-        return Err(SyncError::CursorExpired { min_cursor: m.min_cursor });
+    if !enabled_on(&mut *tx).await? {
+        return Err(SyncError::NotInstalled);
     }
+    let m = meta(&mut *tx).await?;
+    let b = sqlx::query(
+        "SELECT (SELECT coalesce(max(seq), 0) FROM paperrust_sync_log),
+                (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM paperrust_sync_seq)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let bounds = Bounds { min_cursor: m.min_cursor, log_max: b.try_get(0)?, seq_upper: b.try_get(1)? };
+    bounds.check(after, floor)?;
     let cursor = after.unwrap_or(0);
     let codes: Option<Vec<i16>> = kinds.map(|ks| ks.iter().map(|k| k.code()).collect());
     let rows = sqlx::query(
@@ -560,8 +660,18 @@ pub async fn changes(pool: &PgPool, after: Option<i64>, limit: i64, kinds: Optio
     .bind(limit + 1)
     .fetch_all(&mut *tx)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
+    // Page end and cursor come from the rows **read**, not from the rows kept: a row whose kind
+    // this version does not know is left out of the page, but it still counts for `has_more` and
+    // for the cursor (see `page_cut`).
+    let mut read = Vec::with_capacity(rows.len());
+    for r in &rows {
+        read.push(r.try_get::<i64, _>(0)?);
+    }
+    // same snapshot as the rows above; never below min_cursor (see `Bounds::last_seq`)
+    let last_seq = bounds.last_seq();
+    let (taken, has_more, next_cursor) = page_cut(&read, usize::try_from(limit).unwrap_or(1), cursor, last_seq);
+    let mut out = Vec::with_capacity(taken);
+    for r in rows.iter().take(taken) {
         let code: i16 = r.try_get(1)?;
         let Some(kind) = Kind::from_code(code) else { continue };
         let op: String = r.try_get(4)?;
@@ -576,16 +686,6 @@ pub async fn changes(pool: &PgPool, after: Option<i64>, limit: i64, kinds: Optio
             at: r.try_get(7)?,
         });
     }
-    let has_more = out.len() as i64 > limit;
-    let last_seq: i64 = sqlx::query_scalar("SELECT coalesce(max(seq), 0) FROM paperrust_sync_log").fetch_one(&mut *tx).await?;
-    let next_cursor = if has_more {
-        out.truncate(limit as usize);
-        out.last().map(|c| c.seq).unwrap_or(cursor)
-    } else {
-        // read everything up to the current end: seq values only become visible in commit order
-        // (one sequencer at a time), hence the maximum is safe.
-        last_seq.max(cursor)
-    };
     tx.commit().await?;
     Ok(Page {
         changes: out,
@@ -599,9 +699,14 @@ pub async fn changes(pool: &PgPool, after: Option<i64>, limit: i64, kinds: Optio
 }
 
 /// Long-poll helper: waits at most `timeout` until the feed has an entry `> after`.
-/// Returns `true` if new entries are present.
+/// Returns `true` if new entries are present. [`SyncError::NotInstalled`] while the capture is
+/// switched off (nothing would ever arrive).
 pub async fn wait_for_changes(pool: &PgPool, after: i64, timeout: Duration) -> Result<bool> {
     let mut listener = sqlx::postgres::PgListener::connect_with(pool).await?;
+    // checked on the listener's own connection (no second connection from `pool`, see below)
+    if !enabled_on(&mut listener).await? {
+        return Err(SyncError::NotInstalled);
+    }
     listener.listen(FEED_CHANNEL).await?;
     // FINDINGS B2: the check query runs over the listener's own connection, not over a
     // second connection from `pool` (otherwise every waiting client would hold one connection and wait
@@ -667,6 +772,70 @@ mod tests {
         assert_eq!(c.retention_interval, Duration::from_secs(3600));
         let d = SyncConfig::from_lookup(|_| None);
         assert!(d.sequencer);
+    }
+
+    /// PR-165: after retention removed the highest numbered entry the handed-out end of the feed
+    /// stays at `min_cursor`. PR-430: a cursor beyond everything this database assigned is refused.
+    #[test]
+    fn cursor_bounds() {
+        // empty log after retention of seq 40
+        let b = Bounds { min_cursor: 40, log_max: 0, seq_upper: 40 };
+        assert_eq!(b.last_seq(), 40);
+        assert!(b.check(None, None).is_ok());
+        assert!(b.check(Some(40), None).is_ok(), "the cursor just handed out stays valid");
+        assert!(matches!(b.check(Some(39), None), Err(SyncError::CursorExpired { min_cursor: 40 })));
+        // remaining maximum below the removed tombstone
+        let b = Bounds { min_cursor: 40, log_max: 37, seq_upper: 40 };
+        assert_eq!(b.last_seq(), 40);
+        // normal state: sequence ahead of the log (uncommitted sequencer batch) is not handed out
+        let b = Bounds { min_cursor: 0, log_max: 100, seq_upper: 105 };
+        assert_eq!(b.last_seq(), 100);
+        assert!(b.check(Some(100), None).is_ok());
+        assert!(b.check(Some(105), None).is_ok());
+        // database restored to an earlier state: client cursor 500, sequence only reached 105
+        assert!(matches!(b.check(Some(500), None), Err(SyncError::CursorExpired { .. })));
+        // fresh installation, sequence never used
+        let b = Bounds { min_cursor: 0, log_max: 0, seq_upper: 0 };
+        assert!(b.check(Some(0), None).is_ok());
+        assert!(b.check(Some(1), None).is_err());
+    }
+
+    /// Lean finding Sync S-2: the input of `Finding.bootstrap_cursor_is_refused` (log 1, 2, 3,
+    /// tombstone 5 removed, `min_cursor = 5`, limit 1). The first page ends at 1 with more to
+    /// follow; the cursor carries the floor 5 and is accepted. Once retention raises `min_cursor`
+    /// above the floor it is refused (the client restarts without cursor, which is always allowed).
+    #[test]
+    fn bootstrap_cursor_with_current_floor_is_accepted() {
+        let b = Bounds { min_cursor: 5, log_max: 3, seq_upper: 5 };
+        let (taken, more, next) = page_cut(&[1, 2], 1, 0, b.last_seq());
+        assert_eq!((taken, more, next), (1, true, 1));
+        assert!(b.check(Some(next), None).is_err(), "plain cursor below min_cursor stays refused");
+        assert!(b.check(Some(next), Some(b.min_cursor)).is_ok(), "bootstrap cursor with current floor");
+        // retention removed a tombstone above the floor meanwhile
+        let later = Bounds { min_cursor: 9, log_max: 12, seq_upper: 12 };
+        assert!(matches!(later.check(Some(next), Some(5)), Err(SyncError::CursorExpired { min_cursor: 9 })));
+        assert!(later.check(None, None).is_ok());
+        // a floor this database cannot have issued (restored to an earlier state) is ignored
+        assert!(b.check(Some(1), Some(6)).is_err());
+        // a floor never lowers the bar for cursors beyond the sequence
+        assert!(b.check(Some(6), Some(5)).is_err());
+        // at or above min_cursor the floor does not matter
+        assert!(b.check(Some(5), Some(2)).is_ok());
+        // floor still equal after writes (min_cursor unchanged, sequence grew)
+        let grown = Bounds { min_cursor: 5, log_max: 20, seq_upper: 21 };
+        assert!(grown.check(Some(1), Some(5)).is_ok());
+    }
+
+    /// Lean finding S-1: a row of an unknown kind inside the `limit + 1` rows read must not end
+    /// the paging. Rows 1 and 2 are read with limit 1 (row 2 would be dropped as unknown kind),
+    /// row 3 is still in the log: the page ends at 1 and announces more.
+    #[test]
+    fn page_cut_counts_rows_read() {
+        assert_eq!(page_cut(&[1, 2], 1, 0, 3), (1, true, 1));
+        // nothing beyond the limit: the cursor moves to the end of the feed
+        assert_eq!(page_cut(&[1, 2], 2, 0, 3), (2, false, 3));
+        assert_eq!(page_cut(&[], 10, 7, 5), (0, false, 7), "the cursor never moves back");
+        assert_eq!(page_cut(&[8, 9, 12], 2, 7, 12), (2, true, 9));
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::files::FileCache;
 use crate::remote::{ChangePage, PaperRustRemote, ServerInfo};
 use crate::secret::{SecretStore, target_for};
-use crate::selection::{Limits, Plan, Wants, plan};
+use crate::selection::{Limits, Plan, SkippedEntry, Wants, plan};
 use crate::store::{META_KINDS, Replica, SelectionItem, now};
 use crate::tls::TlsOptions;
 
@@ -37,6 +37,8 @@ pub const RESOLVE_THROTTLE: Duration = Duration::from_secs(30);
 pub const FULL_SYNC_EVERY: chrono::Duration = chrono::Duration::hours(24);
 /// Documents no longer selected stay for 7 days.
 pub const UNSELECTED_RETENTION: chrono::Duration = chrono::Duration::days(7);
+/// Orphan sweep of the file cache at most this often (listing the cache folder costs time).
+pub const ORPHAN_SWEEP_EVERY: Duration = Duration::from_secs(3600);
 /// Parallel file downloads.
 pub const FILE_PARALLEL: usize = 4;
 /// UUIDs per `objects/batch`.
@@ -94,10 +96,17 @@ pub struct SyncReport {
     pub objects_upserted: u64,
     pub objects_deleted: u64,
     pub documents_fetched: u64,
+    /// Documents removed locally with all their files gone from disk.
     pub documents_removed: u64,
+    /// Documents removed locally whose files could not (yet) be deleted (kept as `pending_delete`,
+    /// retried by the housekeeping) – not counted in `documents_removed`.
+    pub documents_pending_delete: u64,
     pub files_downloaded: u64,
     pub file_errors: u64,
     pub resolved: bool,
+    /// Selection entries that the server cannot resolve (e.g. saved view with a full-text rule →
+    /// 501), as `type key: reason`; they were skipped, the rest of the selection was synced.
+    pub skipped_entries: Vec<String>,
 }
 
 struct Inner {
@@ -113,9 +122,14 @@ struct Inner {
     resolve_dirty: AtomicBool,
     last_resolve: std::sync::Mutex<Option<Instant>>,
     has_feed: AtomicBool,
+    /// the server refused something that was allowed before → full reconciliation in the next run
+    force_full: AtomicBool,
     resolve_throttle: std::sync::Mutex<Duration>,
     /// paperless-ngx: interval of the fingerprint check (default 15 min)
     fingerprint_every: std::sync::Mutex<Duration>,
+    /// last orphan sweep of the file cache + minimum interval
+    last_sweep: std::sync::Mutex<Option<Instant>>,
+    sweep_every: std::sync::Mutex<Duration>,
     wake: Notify,
 }
 
@@ -149,6 +163,10 @@ impl SyncClient {
         let limits = Self::limits_of(&replica).await?;
         let files = FileCache::new(cfg.dir.join("files"), cache_limit(limits));
         let (token, device) = split_secret(secrets.get(&target_for(&cfg.profile_id))?);
+        // A revocation the server already confirmed (401) outlives the restart: the stored token
+        // is not adopted and local data stays locked until a new login succeeds.
+        let locked = replica.setting(AUTH_LOCKED).await?.is_some();
+        let token = if locked { None } else { token };
         let logged_in = token.is_some();
         if let Some(n) = &ngx {
             n.set_token(token.clone());
@@ -185,8 +203,11 @@ impl SyncClient {
                 resolve_dirty: AtomicBool::new(true),
                 last_resolve: std::sync::Mutex::new(None),
                 has_feed: AtomicBool::new(true),
+                force_full: AtomicBool::new(false),
                 resolve_throttle: std::sync::Mutex::new(RESOLVE_THROTTLE),
                 fingerprint_every: std::sync::Mutex::new(ngx::FINGERPRINT_EVERY),
+                last_sweep: std::sync::Mutex::new(None),
+                sweep_every: std::sync::Mutex::new(ORPHAN_SWEEP_EVERY),
                 wake: Notify::new(),
             }),
         })
@@ -245,6 +266,14 @@ impl SyncClient {
         }
     }
 
+    /// Minimum interval between two orphan sweeps of the file cache (default
+    /// [`ORPHAN_SWEEP_EVERY`]; tests 0).
+    pub fn set_orphan_sweep_interval(&self, d: Duration) {
+        if let Ok(mut t) = self.inner.sweep_every.lock() {
+            *t = d;
+        }
+    }
+
     fn resolve_throttle(&self) -> Duration {
         self.inner.resolve_throttle.lock().map(|t| *t).unwrap_or(RESOLVE_THROTTLE)
     }
@@ -284,6 +313,27 @@ impl SyncClient {
             s.logged_in = false;
             s.state = "auth_required".into();
         });
+    }
+
+    /// Like [`Self::mark_unauthenticated`], and remembers the confirmed revocation in the replica,
+    /// so the profile stays locked after a restart without network. Only [`Self::login`] unlocks.
+    pub async fn lock_session(&self) {
+        self.mark_unauthenticated();
+        if let Err(e) = self.inner.replica.set_setting(AUTH_LOCKED, &now()).await {
+            tracing::warn!("could not record the revoked session: {e}");
+        }
+    }
+
+    /// The server refused (403) a request for data that is mirrored locally: check the visibility
+    /// completely in the next run (started right away).
+    pub async fn note_denied(&self) {
+        // nothing mirrored (any more) → nothing to check
+        if self.inner.replica.count_documents(false).await.unwrap_or(1) == 0 {
+            return;
+        }
+        self.inner.force_full.store(true, Ordering::SeqCst);
+        self.inner.resolve_dirty.store(true, Ordering::SeqCst);
+        self.wake();
     }
 
     fn set_status(&self, f: impl FnOnce(&mut Status)) {
@@ -329,6 +379,11 @@ impl SyncClient {
         let grant = self.inner.remote.create_device(username, &password, code, &self.inner.cfg.device_name).await;
         drop(password);
         let grant = grant?;
+        // stable identity of the account on this server (a user name can be given to someone else)
+        let me = self.inner.remote.me_as(grant.token.as_str()).await?;
+        let identity = account_identity(&me)?;
+        // another account than the replica's owner → purge before anything is unlocked
+        self.switch_owner(username, &identity).await?;
         // Keychain: token + device UUID (for revocation even without a replica)
         let secret = Zeroizing::new(format!("{}\n{}", grant.token.as_str(), grant.device_uuid));
         self.inner.secrets.set(&target_for(&self.inner.cfg.profile_id), &secret)?;
@@ -336,6 +391,8 @@ impl SyncClient {
         let r = &self.inner.replica;
         r.set_remote_field("user_name", Some(username)).await?;
         r.set_remote_field("device_uuid", Some(&grant.device_uuid)).await?;
+        r.set_setting(OWNER_IDENTITY, &identity).await?;
+        r.clear_setting(AUTH_LOCKED).await?;
         self.set_status(|s| {
             s.logged_in = true;
             if s.state == "auth_required" {
@@ -373,6 +430,41 @@ impl SyncClient {
         Ok(revoked)
     }
 
+    /// Login as `username` with the server-side account `identity`: if the replica belongs to
+    /// another account (other name, other identity, or an older replica without a recorded identity),
+    /// discard its documents, files, selection and response cache **before** local access is
+    /// unlocked. Runs under the reconciliation lock (a running long poll is woken up first).
+    pub(crate) async fn switch_owner(&self, username: &str, identity: &str) -> Result<()> {
+        let prev = self.inner.replica.remote().await?.and_then(|r| r.user_name);
+        let prev_identity = self.inner.replica.setting(OWNER_IDENTITY).await?;
+        if prev.as_deref() == Some(username) && prev_identity.as_deref() == Some(identity) {
+            return Ok(());
+        }
+        self.set_status(|s| s.logged_in = false);
+        self.wake();
+        let _g = self.inner.run_lock.lock().await;
+        if prev.is_some() {
+            tracing::info!("another account logs in on this profile; discarding the local data of the previous one");
+        }
+        self.inner.replica.purge_account_data().await?;
+        self.inner.resolve_dirty.store(true, Ordering::SeqCst);
+        if let Ok(mut l) = self.inner.last_resolve.lock() {
+            *l = None;
+        }
+        let root = self.inner.files.root().to_path_buf();
+        if root.is_dir()
+            && let Err(e) = tokio::fs::remove_dir_all(&root).await
+        {
+            // rows are gone, so nothing is served from these files; the orphan sweep removes them
+            tracing::warn!("could not remove the file cache of the previous account: {e}");
+            if let Ok(mut l) = self.inner.last_sweep.lock() {
+                *l = None;
+            }
+        }
+        self.set_status(|s| s.documents = 0);
+        Ok(())
+    }
+
     async fn wipe_data(&self) -> Result<()> {
         self.inner.replica.reset_data().await?;
         self.inner.resolve_dirty.store(true, Ordering::SeqCst);
@@ -406,6 +498,7 @@ impl SyncClient {
         // Resolve individual documents together (one request per ≤ 5,000), tags/views individually
         let doc_keys: Vec<String> = items.iter().filter(|i| i.kind == "document").map(|i| i.key.clone()).collect();
         let mut by_uuid: HashMap<String, crate::remote::ResolvedDoc> = HashMap::new();
+        let mut skipped = Vec::new();
         for chunk in doc_keys.chunks(5_000).map(<[String]>::to_vec).collect::<Vec<_>>() {
             let r = self.inner.remote.resolve(&chunk, &[], &[], Some("any")).await?;
             as_of = as_of.max(r.as_of_seq);
@@ -418,14 +511,40 @@ impl SyncClient {
                 kind => {
                     let one = vec![it.key.clone()];
                     let (tags, views): (&[String], &[String]) = if kind == "tag" { (&one, &[]) } else { (&[], &one) };
-                    let r = self.inner.remote.resolve(&[], tags, views, Some("any")).await?;
-                    as_of = as_of.max(r.as_of_seq);
-                    r.documents
+                    match self.inner.remote.resolve(&[], tags, views, Some("any")).await {
+                        // Defensive: the server answers 501 when only unsupported views are
+                        // requested, but if it reports this view in `skipped_saved_views`
+                        // instead, treat it the same way.
+                        Ok(r) if kind == "saved_view" && r.skipped_saved_views.iter().any(|v| v.eq_ignore_ascii_case(&it.key)) => {
+                            as_of = as_of.max(r.as_of_seq);
+                            let message = "Saved view cannot be resolved on the server (skipped_saved_views).".to_string();
+                            tracing::warn!(view = it.key.as_str(), "selection: saved view cannot be resolved, skipped: {message}");
+                            skipped.push(SkippedEntry { item: it, reason: message });
+                            continue;
+                        }
+                        Ok(r) => {
+                            as_of = as_of.max(r.as_of_seq);
+                            if !r.skipped_saved_views.is_empty() {
+                                tracing::warn!(skipped = ?r.skipped_saved_views, "selection: server skipped saved views");
+                            }
+                            r.documents
+                        }
+                        // The server cannot evaluate this saved view (full-text rule, unknown rule
+                        // type): skip only this entry and report it, keep the rest of the selection.
+                        Err(Error::Api { status: 501, message, .. }) if kind == "saved_view" => {
+                            tracing::warn!(view = it.key.as_str(), "selection: saved view cannot be resolved, skipped: {message}");
+                            skipped.push(SkippedEntry { item: it, reason: message });
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             };
             resolved.push((it, docs));
         }
-        Ok(plan(resolved, self.limits().await?, as_of))
+        let mut p = plan(resolved, self.limits().await?, as_of);
+        p.skipped = skipped;
+        Ok(p)
     }
 
     /// Adopt the selection; over the limit → [`Error::LimitExceeded`] (nothing changed).
@@ -493,6 +612,10 @@ impl SyncClient {
             if outcome.is_none() {
                 let _ = self.inner.replica.set_remote_field("last_contact", Some(ts.as_str())).await;
             }
+            // 401 for a token that was sent: the revocation is confirmed → stays locked after a restart
+            if outcome.as_ref().is_some_and(|o| o.unauthenticated) && self.inner.remote.has_token() {
+                let _ = self.inner.replica.set_setting(AUTH_LOCKED, &ts).await;
+            }
             let feed = self.inner.has_feed.load(Ordering::SeqCst);
             self.set_status(move |s| {
                 s.documents = docs;
@@ -534,33 +657,38 @@ impl SyncClient {
         if sendable(r.remote_text("me_json")).await?.is_none() || row.cursor.is_none() {
             sendable(self.refresh_profile_data()).await;
         }
+        // Replica of an older client version without a recorded account identity: the session that
+        // filled it is still valid (same token), so its identity is the owner's.
+        if sendable(r.setting(OWNER_IDENTITY)).await?.is_none()
+            && let Ok(me) = self.inner.remote.me().await
+            && let Ok(id) = account_identity(&me)
+        {
+            sendable(r.set_setting(OWNER_IDENTITY, &id)).await?;
+        }
 
         let full_due = row
             .last_full_sync
             .as_deref()
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
             .is_none_or(|t| chrono::Utc::now().signed_duration_since(t.with_timezone(&chrono::Utc)) > FULL_SYNC_EVERY);
+        let full_due = self.inner.force_full.swap(false, Ordering::SeqCst) || full_due;
         let epoch_changed = matches!((row.perm_epoch, info.perm_epoch), (Some(a), Some(b)) if a != b);
 
+        let mut feed = feed;
         if feed {
-            match row.cursor.clone() {
-                None => {
-                    sendable(self.initial_metadata(&mut rep)).await?;
+            match sendable(self.sync_feed(row.cursor.clone(), info.min_cursor.clone(), full_due, epoch_changed, info.perm_epoch, &mut rep)).await {
+                // The server announces the feed but does not serve it (change capture switched off
+                // or not installed): its log is frozen, so an empty page proves nothing. Check the
+                // visibility completely instead (query mode) until the feed is back.
+                Err(e) if feed_unavailable(&e) => {
+                    tracing::warn!("change feed not available on the server; using full reconciliation: {e}");
+                    self.inner.has_feed.store(false, Ordering::SeqCst);
+                    feed = false;
                 }
-                Some(c) => match sendable(self.follow_feed(Some(c), 0, &mut rep)).await {
-                    Err(Error::CursorExpired) => {
-                        r.set_remote_field("cursor", None).await?;
-                        sendable(self.initial_metadata(&mut rep)).await?;
-                        sendable(self.full_reconcile(&mut rep)).await?;
-                    }
-                    other => other?,
-                },
+                other => other?,
             }
-            if (full_due && row.cursor.is_some()) || epoch_changed {
-                sendable(self.full_reconcile(&mut rep)).await?;
-            }
-            sendable(r.set_perm_epoch(info.perm_epoch)).await?;
-        } else {
+        }
+        if !feed {
             // Query mode: metadata completely via ids + batch
             sendable(self.full_reconcile(&mut rep)).await?;
             self.inner.resolve_dirty.store(true, Ordering::SeqCst);
@@ -573,6 +701,45 @@ impl SyncClient {
         }
         sendable(self.housekeeping()).await?;
         Ok(rep)
+    }
+
+    /// Feed mode of one run: initial metadata or the feed from the stored cursor, plus the full
+    /// reconciliation when it is due.
+    async fn sync_feed(
+        &self,
+        cursor: Option<String>,
+        floor: Option<String>,
+        full_due: bool,
+        epoch_changed: bool,
+        server_epoch: Option<i64>,
+        rep: &mut SyncReport,
+    ) -> Result<()> {
+        let r = &self.inner.replica;
+        let had_cursor = cursor.is_some();
+        match cursor {
+            None => {
+                self.initial_metadata(floor.as_deref(), rep).await?;
+            }
+            Some(c) => match self.follow_feed(Some(c), 0, rep).await {
+                Err(Error::CursorExpired) => {
+                    r.set_remote_field("cursor", None).await?;
+                    // `true` = the bootstrap already ran the full reconciliation
+                    if !self.initial_metadata(floor.as_deref(), rep).await? {
+                        self.full_reconcile(rep).await?;
+                    }
+                }
+                other => other?,
+            },
+        }
+        if epoch_changed {
+            // permissions changed: stored v1 answers may show more than is allowed now
+            r.cache_clear().await?;
+        }
+        if (full_due && had_cursor) || epoch_changed {
+            self.full_reconcile(rep).await?;
+        }
+        r.set_perm_epoch(server_epoch).await?;
+        Ok(())
     }
 
     async fn refresh_profile_data(&self) {
@@ -603,12 +770,32 @@ impl SyncClient {
     }
 
     /// Initial sync of the metadata: feed without cursor, metadata kinds only.
-    async fn initial_metadata(&self, rep: &mut SyncReport) -> Result<()> {
+    ///
+    /// `floor` = the server's `min_cursor`. The log holds one entry per object, so entries older
+    /// than the last removed tombstone lie below `min_cursor`. A bootstrap that needs more than one
+    /// page there gets a continuation cursor below `min_cursor`, which the server refuses (`410`) –
+    /// every time. In that case the feed is read again from `floor` (always accepted) and
+    /// everything below it comes from the full reconciliation, which runs **before** the cursor is
+    /// stored: an interrupted run starts over instead of keeping a cursor with missing objects.
+    /// Returns `true` if the full reconciliation ran here.
+    async fn initial_metadata(&self, floor: Option<&str>, rep: &mut SyncReport) -> Result<bool> {
         rep.full = true;
         self.set_status(|s| s.phase = Some("metadata".into()));
         let mut cursor: Option<String> = None;
+        let mut restarted = false;
         loop {
-            let page = self.inner.remote.changes(cursor.as_deref(), FEED_LIMIT, Some(&META_KINDS), 0).await?;
+            let page = match self.inner.remote.changes(cursor.as_deref(), FEED_LIMIT, Some(&META_KINDS), 0).await {
+                Err(Error::CursorExpired) => match bootstrap_restart(cursor.is_some(), restarted, floor) {
+                    Some(from) => {
+                        tracing::info!("bootstrap cursor below the server's min_cursor; reading the feed from min_cursor and reconciling in full");
+                        cursor = Some(from);
+                        restarted = true;
+                        continue;
+                    }
+                    None => return Err(Error::CursorExpired),
+                },
+                other => other?,
+            };
             let more = page.has_more;
             cursor = Some(page.next_cursor.clone());
             self.apply_page(page, rep).await?;
@@ -616,11 +803,14 @@ impl SyncClient {
                 break;
             }
         }
+        if restarted {
+            self.full_reconcile(rep).await?;
+        }
         let r = &self.inner.replica;
         r.set_remote_field("cursor", cursor.as_deref()).await?;
         r.set_remote_field("last_full_sync", Some(&now())).await?;
         self.inner.resolve_dirty.store(true, Ordering::SeqCst);
-        Ok(())
+        Ok(restarted)
     }
 
     /// Read the feed from `cursor` until `has_more = false` (first request with `wait`).
@@ -634,6 +824,7 @@ impl SyncClient {
             if let Some(e) = page.perm_epoch {
                 let old = self.inner.replica.remote().await?.and_then(|r| r.perm_epoch);
                 if old.is_some_and(|o| o != e) {
+                    self.inner.replica.cache_clear().await?;
                     self.full_reconcile(rep).await?;
                     self.inner.replica.set_perm_epoch(Some(e)).await?;
                 }
@@ -658,9 +849,11 @@ impl SyncClient {
             rep.feed_changes += 1;
             match (ch.kind.as_str(), ch.op.as_str()) {
                 ("document", "delete") => {
-                    let paths = r.delete_document(&ch.uuid).await?;
-                    FileCache::remove_paths(&paths).await;
-                    rep.documents_removed += 1;
+                    if self.inner.files.purge_document(r, &ch.uuid).await? {
+                        rep.documents_removed += 1;
+                    } else {
+                        rep.documents_pending_delete += 1;
+                    }
                 }
                 ("document", _) => {
                     let local = r.document_state(&ch.uuid).await?;
@@ -711,8 +904,14 @@ impl SyncClient {
         for kind in META_KINDS {
             let ids = match self.inner.remote.ids(kind).await {
                 Ok(i) => i,
-                // Kind not readable for this user (e.g. users without auth.view_user)
-                Err(Error::Api { status: 403 | 404, .. }) => crate::remote::Ids { items: vec![], as_of_seq: None },
+                // Kind not readable for this user (e.g. users without auth.view_user): nothing of
+                // it stays local, neither objects (below) nor stored v1 answers
+                Err(Error::Api { status: 403 | 404, .. }) => {
+                    if let Some(p) = v1_prefix(kind) {
+                        r.cache_delete_prefix(&p).await?;
+                    }
+                    crate::remote::Ids { items: vec![], as_of_seq: None }
+                }
                 Err(e) => return Err(e),
             };
             let remote: HashMap<String, i64> = ids.items.into_iter().collect();
@@ -730,14 +929,25 @@ impl SyncClient {
                 r.upsert_objects(kind, &b.items).await?;
             }
         }
-        let ids = self.inner.remote.ids("document").await?;
+        let ids = match self.inner.remote.ids("document").await {
+            Ok(i) => i,
+            // The server confirms that this account may not read documents (any more): nothing is
+            // visible, so every local document goes. Network errors still abort the run above.
+            Err(Error::Api { status: 403, .. }) => {
+                tracing::warn!("the server denies reading documents; removing the local documents");
+                crate::remote::Ids { items: vec![], as_of_seq: None }
+            }
+            Err(e) => return Err(e),
+        };
         let remote: HashMap<String, i64> = ids.items.into_iter().collect();
         for (key, rev, _sel, _) in r.document_states().await? {
             match remote.get(&key) {
                 None => {
-                    let paths = r.delete_document(&key).await?;
-                    FileCache::remove_paths(&paths).await;
-                    rep.documents_removed += 1;
+                    if self.inner.files.purge_document(r, &key).await? {
+                        rep.documents_removed += 1;
+                    } else {
+                        rep.documents_pending_delete += 1;
+                    }
                 }
                 Some(rv) if *rv != rev => self.inner.resolve_dirty.store(true, Ordering::SeqCst),
                 _ => {}
@@ -753,10 +963,19 @@ impl SyncClient {
         self.set_status(|s| s.phase = Some("resolve".into()));
         let r = &self.inner.replica;
         let items = r.selection().await?;
-        let p = self.preview_selection(&items).await?;
+        let p = match self.preview_selection(&items).await {
+            // resolve refused: if the document list is refused as well, the account lost the right
+            // to read documents → remove them instead of failing at the same place every run
+            Err(Error::Api { status: 403, .. }) if matches!(self.inner.remote.ids("document").await, Err(Error::Api { status: 403, .. })) => {
+                tracing::warn!("the server denies reading documents; removing the local documents");
+                return self.purge_all_documents(rep).await;
+            }
+            other => other?,
+        };
         if !p.within_limits {
             return Err(Error::LimitExceeded(p.message.unwrap_or_default()));
         }
+        rep.skipped_entries = p.skipped.iter().map(SkippedEntry::describe).collect();
         // deselected
         let at = now();
         let states = r.document_states().await?;
@@ -782,6 +1001,19 @@ impl SyncClient {
         Ok(())
     }
 
+    /// Remove every local document with its files (confirmed loss of the right to read documents).
+    pub(crate) async fn purge_all_documents(&self, rep: &mut SyncReport) -> Result<()> {
+        let r = &self.inner.replica;
+        for (key, ..) in r.document_states().await? {
+            if self.inner.files.purge_document(r, &key).await? {
+                rep.documents_removed += 1;
+            } else {
+                rep.documents_pending_delete += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Fetch documents with `content`/`notes` (in blocks of 500).
     async fn fetch_details(&self, keys: &[String], rep: &mut SyncReport) -> Result<()> {
         let total = keys.len() as u64;
@@ -797,8 +1029,9 @@ impl SyncClient {
             r.upsert_documents(&b.items, true, true).await?;
             rep.documents_fetched += b.items.len() as u64;
             for m in b.missing {
-                let paths = r.delete_document(&m).await?;
-                FileCache::remove_paths(&paths).await;
+                if !self.inner.files.purge_document(r, &m).await? {
+                    rep.documents_pending_delete += 1;
+                }
             }
             done += chunk.len() as u64;
             self.set_status(|s| s.done = done);
@@ -819,13 +1052,16 @@ impl SyncClient {
         if items.iter().all(|i| i.files == "none") {
             return Ok(());
         }
-        let wants = items.iter().fold(Wants::default(), |w, i| w.union(Wants::from_mode(&i.files)));
         let mut jobs = Vec::new();
         for k in stale {
             if let Some(doc) = self.inner.replica.document_json(&k).await? {
                 let has_archive = !doc["files"]["archive"].is_null();
-                for v in wants.variants(has_archive) {
-                    jobs.push((doc.clone(), v.to_string()));
+                // per document, never the union over the whole selection: a metadata-only entry
+                // must not pull in files because another entry wants them
+                let cached: Vec<String> =
+                    self.inner.replica.files_of(&k).await?.into_iter().map(|f| f.variant).filter(|v| v != "thumb").collect();
+                for v in stale_variants(&items, &doc, has_archive, &cached) {
+                    jobs.push((doc.clone(), v));
                 }
                 jobs.push((doc, "thumb".to_string()));
             }
@@ -844,8 +1080,7 @@ impl SyncClient {
             // delete variants no longer wanted
             for f in self.inner.replica.files_of(key).await? {
                 if f.variant != "thumb" && !variants.contains(&f.variant.as_str()) {
-                    let _ = tokio::fs::remove_file(&f.path).await;
-                    self.inner.replica.delete_file(key, &f.variant).await?;
+                    self.inner.files.drop_file(&self.inner.replica, &f).await?;
                 }
             }
             for v in variants {
@@ -879,7 +1114,7 @@ impl SyncClient {
         while let Some((key, v, res)) = stream.next().await {
             done += 1;
             match res {
-                Ok(crate::files::Fetched::Unchanged) => {}
+                Ok(crate::files::Fetched::Unchanged | crate::files::Fetched::Removed) => {}
                 Ok(_) => rep.files_downloaded += 1,
                 // Network gone → abort the run (resume next time)
                 Err(e @ (Error::Offline(_) | Error::Unauthenticated | Error::PinMismatch)) => {
@@ -903,13 +1138,35 @@ impl SyncClient {
         }
     }
 
+    /// Retention of deselected documents (files first, then rows), retry of pending file
+    /// deletions, orphan sweep of the cache folder (throttled, [`ORPHAN_SWEEP_EVERY`]).
     async fn housekeeping(&self) -> Result<()> {
+        let r = &self.inner.replica;
         let before = (chrono::Utc::now() - UNSELECTED_RETENTION).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let gone = self.inner.replica.purge_unselected(&before).await?;
-        for k in gone {
-            self.inner.files.remove_doc(&self.inner.replica, &k).await?;
+        for k in r.unselected_before(&before).await? {
+            self.inner.files.purge_document(r, &k).await?;
+        }
+        let left = self.inner.files.retry_pending(r).await?;
+        if left > 0 {
+            tracing::warn!(files = left, "cache files still waiting for deletion");
+        }
+        if self.take_sweep_due() {
+            let n = self.inner.files.sweep_orphans(r).await?;
+            if n > 0 {
+                tracing::info!(files = n, "removed orphan cache files");
+            }
         }
         Ok(())
+    }
+
+    fn take_sweep_due(&self) -> bool {
+        let every = self.inner.sweep_every.lock().map(|t| *t).unwrap_or(ORPHAN_SWEEP_EVERY);
+        let Ok(mut last) = self.inner.last_sweep.lock() else { return true };
+        if last.is_some_and(|t| t.elapsed() < every) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
     }
 
     // ------------------------------------------------------------------ continuous operation
@@ -981,11 +1238,77 @@ impl SyncClient {
             r = self.follow_feed(Some(cursor), wait, &mut rep) => r,
             _ = &mut notified => Ok(()),
         };
+        // feed switched off on the server: the next run falls back to the full reconciliation
+        if res.as_ref().is_err_and(feed_unavailable) {
+            self.inner.has_feed.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
         if let Err(e) = &res {
             self.after_run(Some(Outcome::of(e))).await;
         }
         res
     }
+}
+
+/// Setting: the server confirmed that the session is revoked (value = time).
+const AUTH_LOCKED: &str = "auth_locked";
+/// Setting: stable server-side identity (user UUID) of the account the replica belongs to.
+pub(crate) const OWNER_IDENTITY: &str = "owner_identity";
+
+/// Stable identity of the logged-in account from `/me` (`uuid`).
+pub(crate) fn account_identity(me: &Value) -> Result<String> {
+    me["uuid"].as_str().filter(|u| !u.trim().is_empty()).map(str::to_string).ok_or_else(|| Error::Protocol("account identity missing".into()))
+}
+
+/// Where the bootstrap continues after the server answered `410` to one of its requests.
+///
+/// Only a **continuation** cursor of the bootstrap is replaced, once, by the server's
+/// `min_cursor` (`floor`); the caller then runs the full reconciliation. The first request carries
+/// no cursor and cannot expire; a second `410` (retention ran in between) or a server that
+/// announces no `min_cursor` ends the run with the error, the next run starts over.
+fn bootstrap_restart(continuation: bool, restarted: bool, floor: Option<&str>) -> Option<String> {
+    if continuation && !restarted { floor.map(str::to_string) } else { None }
+}
+
+/// The server has no usable change feed: `501` (no feed attached) or `503 not_installed` (change
+/// capture not installed or switched off).
+fn feed_unavailable(e: &Error) -> bool {
+    match e {
+        Error::Api { status: 501, .. } => true,
+        Error::Api { status: 503, code, .. } => code == "not_installed",
+        _ => false,
+    }
+}
+
+/// v1 path prefix of a metadata kind in the response cache (`/api/tags/`).
+pub(crate) fn v1_prefix(kind: &str) -> Option<String> {
+    pl_domain::Kind::parse(kind).map(|k| format!("/api/{}/", k.plural()))
+}
+
+/// File variants to reload for one changed document: from the selection entries that are known to
+/// apply to it (the document itself, its tags). Saved views cannot be evaluated locally – with one in
+/// the selection the variants already cached for this document are kept (the next `resolve` decides
+/// anew), so nothing is added that the document's own entries did not ask for.
+fn stale_variants(items: &[SelectionItem], doc: &Value, has_archive: bool, cached: &[String]) -> Vec<String> {
+    let key = doc["uuid"].as_str().unwrap_or("");
+    let tags: Vec<&str> = doc["tags"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let wants = items
+        .iter()
+        .filter(|i| match i.kind.as_str() {
+            "document" => i.key == key,
+            "tag" => tags.contains(&i.key.as_str()),
+            _ => false,
+        })
+        .fold(Wants::default(), |w, i| w.union(Wants::from_mode(&i.files)));
+    let mut out: Vec<String> = wants.variants(has_archive).into_iter().map(str::to_string).collect();
+    if items.iter().any(|i| i.kind == "saved_view") {
+        for v in cached {
+            if (v != "archive" || has_archive) && !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Keychain value `token + newline + device_uuid` → (token, device UUID).
@@ -1040,4 +1363,55 @@ fn outcome(res: &Result<SyncReport>) -> Option<Outcome> {
 /// Cache limit = selection limit + room for thumbnails/opened files.
 pub fn cache_limit(l: Limits) -> u64 {
     l.max_bytes.saturating_add(256 * 1024 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn item(kind: &str, key: &str, files: &str) -> SelectionItem {
+        SelectionItem { kind: kind.into(), key: key.into(), files: files.into() }
+    }
+
+    /// PR-338: the incremental reload takes the file wishes of the entries that apply to the
+    /// document, not the union over the whole selection.
+    #[test]
+    fn stale_variants_are_per_document() {
+        let items = [item("tag", "t-meta", "none"), item("tag", "t-files", "both"), item("document", "d3", "original")];
+        let meta_only = json!({"uuid": "d1", "tags": ["t-meta"]});
+        let with_files = json!({"uuid": "d2", "tags": ["t-meta", "t-files"]});
+        let direct = json!({"uuid": "d3", "tags": []});
+        assert!(stale_variants(&items, &meta_only, true, &[]).is_empty(), "metadata-only entry loads no files");
+        assert_eq!(stale_variants(&items, &with_files, true, &[]), vec!["original", "archive"]);
+        assert_eq!(stale_variants(&items, &with_files, false, &[]), vec!["original"]);
+        assert_eq!(stale_variants(&items, &direct, true, &[]), vec!["original"]);
+        // saved views cannot be evaluated locally: keep what is cached, add nothing else
+        let with_view = [item("tag", "t-meta", "none"), item("saved_view", "v1", "both")];
+        assert!(stale_variants(&with_view, &meta_only, true, &[]).is_empty());
+        assert_eq!(stale_variants(&with_view, &meta_only, true, &["archive".to_string()]), vec!["archive"]);
+        assert!(stale_variants(&with_view, &meta_only, false, &["archive".to_string()]).is_empty(), "archive gone on the server");
+    }
+
+    /// Lean finding SC-1: a bootstrap page cursor below `min_cursor` is answered with `410`; the
+    /// bootstrap then continues once from `min_cursor` instead of failing on every run.
+    #[test]
+    fn bootstrap_restarts_once_from_min_cursor() {
+        assert_eq!(bootstrap_restart(true, false, Some("c2.abc.40")), Some("c2.abc.40".to_string()));
+        assert_eq!(bootstrap_restart(true, true, Some("c2.abc.40")), None, "a second 410 ends the run");
+        assert_eq!(bootstrap_restart(false, false, Some("c2.abc.40")), None, "a request without cursor cannot expire");
+        assert_eq!(bootstrap_restart(true, false, None), None, "server without min_cursor");
+    }
+
+    #[test]
+    fn feed_unavailable_codes() {
+        let api = |status, code: &str| Error::Api { status, code: code.into(), message: String::new() };
+        assert!(feed_unavailable(&api(501, "not_implemented")));
+        assert!(feed_unavailable(&api(503, "not_installed")));
+        assert!(!feed_unavailable(&api(503, "offline")));
+        assert!(!feed_unavailable(&api(403, "permission_denied")));
+        assert!(!feed_unavailable(&Error::Offline("x".into())));
+        assert_eq!(v1_prefix("document_type").as_deref(), Some("/api/document_types/"));
+        assert!(account_identity(&json!({"uuid": ""})).is_err());
+    }
 }

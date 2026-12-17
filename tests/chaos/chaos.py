@@ -665,9 +665,12 @@ VOLATILE = {
     "paperrust_grant_perm": "abgeleiteter Freigabe-Index",
     "paperrust_grant_raw": "abgeleiteter Freigabe-Index",
     "paperrust_doc_date_state": "abgeleitet (Fristen-Erkennung)",
-    "paperrust_timeline_state": "abgeleitet (Fristen-Erkennung)",
     "paperrust_ai_job": "KI-Aufgaben (Betriebszustand)",
-    "paperrust_setting_history": "Änderungsverlauf der Einstellungen",
+    # Since audit PR-230 the export carries this table (and paperrust_timeline_state, which is therefore
+    # compared now: done/snoozed dates are user state and must survive a restore). The history stays
+    # out of the comparison: the restored system may add entries of its own while it is set up
+    # (not verified by a run since the change).
+    "paperrust_setting_history": "Änderungsverlauf der Einstellungen (seit PR-230 im Export; das Zielsystem kann eigene Einträge ergänzen)",
     "authtoken_token": "API-Token: upstream-Exporter sichert sie nicht (Zugänge nach Wiederherstellung neu anlegen)",
 }
 

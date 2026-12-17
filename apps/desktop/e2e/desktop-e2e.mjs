@@ -101,8 +101,9 @@ async function shot(page, name) {
 
 function processesFor(home) {
   // Processes whose command line names the data folder (postgres, pg_ctl) or that run from the
-  // installation folder.
-  const ps = `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and ($_.CommandLine.Contains('${home.replace(/'/g, "''")}') -or $_.ExecutablePath -like '${installDir.replace(/'/g, "''")}*') } | ForEach-Object { "$($_.ProcessId) $($_.Name)" }`;
+  // installation folder. Excluded: the querying PowerShell ($PID) and this Node process itself, whose
+  // command line carries the same data folder as an argument (it is not a left-over service).
+  const ps = `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne ${process.pid} -and $_.CommandLine -and ($_.CommandLine.Contains('${home.replace(/'/g, "''")}') -or $_.ExecutablePath -like '${installDir.replace(/'/g, "''")}*') } | ForEach-Object { "$($_.ProcessId) $($_.Name)" }`;
   const out = execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], { encoding: "utf8" });
   return out.split(/\r?\n/).filter(Boolean);
 }

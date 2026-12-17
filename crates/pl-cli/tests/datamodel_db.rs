@@ -19,14 +19,14 @@ const ADMIN_URL: &str = "postgres://paperless:paperless@127.0.0.1:54329/postgres
 
 /// Hash over all rows of the relation (columns in table/view order, text representation).
 async fn rows_hash(pool: &PgPool, rel: &str) -> String {
-    sqlx::query_scalar(&format!("SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t.id)), '') FROM {rel} t"))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT coalesce(md5(string_agg(t::text, '|' ORDER BY t.id)), '') FROM {rel} t")))
         .fetch_one(pool)
         .await
         .expect("hash")
 }
 
 async fn scalar_i64(pool: &PgPool, sql: &str) -> i64 {
-    sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
+    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).fetch_one(pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
 async fn manage(args: &[&str]) -> i32 {
@@ -40,7 +40,7 @@ async fn counters_match_live(pool: &PgPool, when: &str) {
     use sea_query::PostgresQueryBuilder;
     async fn run(pool: &PgPool, q: sea_query::SelectStatement) -> std::collections::BTreeMap<i64, i64> {
         let (sql, values) = pl_core::sqlbind::SqlxBinder::build_sqlx(&q, PostgresQueryBuilder);
-        let rows: Vec<(i64, i64)> = sqlx::query_as_with(&format!("SELECT k::int8, n::int8 FROM ({sql}) x"), values)
+        let rows: Vec<(i64, i64)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*format!("SELECT k::int8, n::int8 FROM ({sql}) x")), values)
             .fetch_all(pool)
             .await
             .unwrap_or_else(|e| panic!("{e}: {sql}"));
@@ -108,8 +108,8 @@ async fn stages_convert_write_and_roll_back() {
         }
     }
     let admin = PgPool::connect(ADMIN_URL).await.expect("admin");
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&admin).await.expect("drop");
-    sqlx::query(&format!("CREATE DATABASE {DB} TEMPLATE paperless_snapshot")).execute(&admin).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&admin).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {DB} TEMPLATE paperless_snapshot"))).execute(&admin).await.expect("create");
     // paperless_snapshot is a template (no connections) → benchmark from the fresh copy
     let copy = PgPool::connect(&format!("postgres://paperless:paperless@127.0.0.1:54329/{DB}")).await.expect("copy");
     let want_doc = rows_hash(&copy, "documents_document").await;
@@ -143,7 +143,7 @@ async fn stages_convert_write_and_roll_back() {
     }
     // Stage 5: identity in the row, side table resolved
     for (rel, want) in [("documents_tag", "v"), ("paperrust_tag", "r"), ("paperrust_sync_object", "v"), ("paperrust_sync_ident", "r")] {
-        let k: String = sqlx::query_scalar(&format!("SELECT relkind::text FROM pg_class WHERE oid = '{rel}'::regclass"))
+        let k: String = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT relkind::text FROM pg_class WHERE oid = '{rel}'::regclass")))
             .fetch_one(&pool)
             .await
             .expect("relkind");
@@ -394,5 +394,5 @@ async fn stages_convert_write_and_roll_back() {
     assert_eq!(rows_hash(&pool, "documents_document").await, before_rollback);
     pool.close().await;
 
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)")).execute(&admin).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)"))).execute(&admin).await.expect("drop");
 }

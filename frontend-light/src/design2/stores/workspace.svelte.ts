@@ -1,7 +1,9 @@
 // Workspace (concept A, docs/DESIGN2.md §4): list context from the route, continuous loading (v1 list like
 // the classic UI), selection, active document. Filter rules/URL parameters = classic logic.
 import { api } from '../../api/client'
-import type { Document } from '../../api/v1'
+import { queryString, type Document } from '../../api/v1'
+import { t } from '../../lib/i18n'
+import { toastService } from '../../stores/toasts.svelte'
 import type { FilterRule } from '../../lib/filter-rules'
 import { queryParamsFromFilterRules } from '../../lib/query-params'
 import { router } from '../../router.svelte'
@@ -62,6 +64,16 @@ class WorkspaceState {
     return this.total !== null && this.docs.length < this.total
   }
 
+  /** Identifies the list context (route, filter, sort): changes whenever another list is shown */
+  get contextKey() {
+    return this.key
+  }
+
+  /** Filter parameters of the current list (shared by the page requests and the "select all" id request) */
+  private listParams() {
+    return { ...queryParamsFromFilterRules(this.effectiveRules()), ...(this.ctx.kind === 'folder' ? folderParams(this.ctx.folder ?? 'unsorted') : {}) }
+  }
+
   /** Base rules of the context (inbox, saved view) */
   baseRules(): FilterRule[] {
     if (this.ctx.kind === 'inbox') return INBOX_RULES
@@ -120,39 +132,38 @@ class WorkspaceState {
     this.page = 1
     this.docs = []
     this.total = null
+    this.allIds = []
     this.focusIndex = 0
-    await this.fetch()
+    await this.fetch(1)
   }
 
   async loadMore() {
     if (this.loading || !this.hasMore) return
-    this.page++
-    await this.fetch()
+    await this.fetch(this.page + 1)
   }
 
-  private async fetch() {
+  /** `page` only becomes the current page once it has arrived: after a failed request the next attempt asks for it again */
+  private async fetch(page: number): Promise<void> {
     const my = ++this.seq
     this.loading = true
     this.error = null
     try {
       const r = await api.listDocuments({
-        page: this.page,
+        page,
         pageSize: PAGE_SIZE,
         sortField: this.state.sortField,
         sortReverse: this.state.sortReverse,
-        extra: { ...queryParamsFromFilterRules(this.effectiveRules()), ...(this.ctx.kind === 'folder' ? folderParams(this.ctx.folder ?? 'unsorted') : {}) },
+        extra: this.listParams(),
       })
       if (my !== this.seq) return
-      this.docs = this.page === 1 ? r.results : [...this.docs, ...r.results.filter((d) => !this.docs.some((x) => x.id === d.id))]
+      this.page = page
+      this.docs = page === 1 ? r.results : [...this.docs, ...r.results.filter((d) => !this.docs.some((x) => x.id === d.id))]
       this.total = r.count
       this.allIds = r.all ?? []
     } catch (e: any) {
       if (my !== this.seq) return
       // Page out of range (e.g. after deleting): back to the start
-      if (e?.status === 404 && this.page > 1) {
-        this.page = 1
-        return this.fetch()
-      }
+      if (e?.status === 404 && page > 1) return this.fetch(1)
       this.error = e?.message ?? String(e)
     } finally {
       if (my === this.seq) this.loading = false
@@ -193,8 +204,30 @@ class WorkspaceState {
     this.anchor = id
   }
 
-  selectAll() {
-    this.selected = this.allIds.length ? [...this.allIds] : this.docs.map((d) => d.id)
+  /**
+   * Select every hit of the current filter, not only the pages loaded so far. API version 10 no longer sends the
+   * `all` id list with a page, so the ids are asked for separately (like the classic list: fields=id). If that
+   * request fails nothing is selected – a partial selection under a "select all N" label would be wrong.
+   */
+  async selectAll() {
+    if (this.allIds.length) {
+      this.selected = [...this.allIds]
+      return
+    }
+    if (!this.hasMore) {
+      this.selected = this.docs.map((d) => d.id)
+      return
+    }
+    const key = this.key
+    try {
+      const r = await api.get<{ results: { id: number }[] }>(
+        `/api/documents/${queryString({ page: 1, page_size: 100000, ordering: (this.state.sortReverse ? '-' : '') + this.state.sortField, fields: 'id', ...this.listParams() })}`,
+      )
+      if (key !== this.key) return
+      this.selected = r.results.map((d) => d.id)
+    } catch (e) {
+      if (key === this.key) toastService.showError(t('common.error_while_loading_documents'), e)
+    }
   }
 
   clearSelection() {

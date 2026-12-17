@@ -42,7 +42,7 @@ pub async fn prune(c: &Ctx) -> CliResult<Vec<(String, i64)>> {
         };
         let Some(oid) = object_id.filter(|v| *v != 0) else { continue };
         let exists: bool =
-            sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM \"{}\" WHERE \"{}\"::text = $1)", model.table, model.pk_column))
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT EXISTS (SELECT 1 FROM \"{}\" WHERE \"{}\"::text = $1)", model.table, model.pk_column)))
                 .bind(oid.to_string())
                 .fetch_one(&mut *tx)
                 .await?;

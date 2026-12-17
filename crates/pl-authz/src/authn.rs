@@ -97,7 +97,7 @@ pub struct RequestMeta {
 }
 
 /// Result of authenticating one request (DRF `request.user` / `request.auth`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthContext {
     /// `request.user` if authenticated (None = AnonymousUser).
     pub user: Option<Arc<User>>,
@@ -112,6 +112,20 @@ pub struct AuthContext {
     pub www_authenticate: Option<String>,
     /// Session side effects.
     pub session: SessionState,
+}
+
+/// PR-061: `token_key` is a reusable credential (the DRF token); `Debug` shows only whether it is set.
+impl std::fmt::Debug for AuthContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthContext")
+            .field("user", &self.user)
+            .field("method", &self.method)
+            .field("token_key", &self.token_key.as_ref().map(|_| "***"))
+            .field("http_method", &self.http_method)
+            .field("www_authenticate", &self.www_authenticate)
+            .field("session", &self.session)
+            .finish()
+    }
 }
 
 impl AuthContext {
@@ -174,13 +188,27 @@ pub struct Authz {
 struct AuthzInner {
     db: PgPool,
     config: AuthConfig,
+    /// Shared counters of the Basic throttle (PR-239); `None` = per process.
+    throttle_store: Option<Arc<dyn crate::basic_throttle::SharedStore>>,
 }
 
 impl Authz {
     pub fn new(db: PgPool, config: AuthConfig) -> Self {
         // L5: track readiness of the grant index in the background (once per process).
         crate::grants::spawn_refresher(db.clone());
-        Self { inner: Arc::new(AuthzInner { db, config }) }
+        Self { inner: Arc::new(AuthzInner { db, config, throttle_store: None }) }
+    }
+
+    /// Count failed Basic logins in the shared cache of `state` (PR-239), so the limits of
+    /// [`crate::basic_throttle`] hold across server processes and restarts. Call it once when the
+    /// server builds its `Authz`: `Authz::new(db, config).with_cache(state.clone())`.
+    pub fn with_cache(self, state: pl_core::AppState) -> Self {
+        self.with_throttle_store(Arc::new(state))
+    }
+
+    /// [`Authz::with_cache`] with any [`crate::basic_throttle::SharedStore`].
+    pub fn with_throttle_store(self, store: Arc<dyn crate::basic_throttle::SharedStore>) -> Self {
+        Self { inner: Arc::new(AuthzInner { db: self.inner.db.clone(), config: self.inner.config.clone(), throttle_store: Some(store) }) }
     }
 
     pub fn db(&self) -> &PgPool {
@@ -254,14 +282,24 @@ impl Authz {
             // PaperRust: throttle failed attempts via Basic auth like the login page (finding S-2).
             // IP only from X-Forwarded-For of trusted proxies (security review 2026-11-19 F7).
             let ip = crate::clientip::throttle_client_ip(headers, meta.remote_addr, &cfg.trusted_proxies);
-            if crate::basic_throttle::is_blocked(ip, userid) {
+            // PR-021: the slot is reserved under the same lock that reads the counters, so
+            // overlapping requests cannot check more passwords than the limit leaves; a request
+            // beyond that waits until an earlier one is decided.
+            // PR-239: with a shared store (`Authz::with_cache`) failures of all processes count.
+            let Some(attempt) = crate::basic_throttle::begin_with(self.inner.throttle_store.as_ref(), ip, userid).await else {
                 self.log_failed_login(Some(userid), headers, meta);
                 return Err(fail(crate::basic_throttle::DETAIL));
-            }
-            let Some(u) = self.authenticate_credentials_from(userid, password, headers, meta).await? else {
-                crate::basic_throttle::record_failure(ip, userid);
-                return Err(fail("Invalid username/password."));
             };
+            // DoS audit 2026-12: while the username limit is reached, an address without own
+            // failures for the name still gets its password checked (`Attempt::locked`); a wrong
+            // one is answered exactly as a blocked name was before.
+            let locked = attempt.locked();
+            let Some(u) = self.authenticate_credentials_from(userid, password, headers, meta).await? else {
+                attempt.failed_recorded().await;
+                return Err(fail(if locked { crate::basic_throttle::DETAIL } else { "Invalid username/password." }));
+            };
+            // Correct password: the slot is released, nothing is counted; a locked name is cleared.
+            attempt.succeeded().await;
             if !u.is_active {
                 return Err(fail("User inactive or deleted."));
             }
@@ -365,32 +403,37 @@ impl Authz {
         meta: &RequestMeta,
     ) -> Result<Option<User>, AuthError> {
         // ModelBackend.authenticate
+        // DoS audit 2026-12: exactly one hash run per attempt whenever at most one account
+        // matches (unknown name: one dummy hash, known name: one real check), so the response
+        // time does not reveal whether a name exists and a flood of made-up names costs one hash
+        // each (upstream: up to two). Every run goes through the bounded hashing slots
+        // (`hashers::verify_password_gated`); when they stay full the request gets a 503, never a
+        // 401.
+        let mut hashed = false;
         let mut exact = retry_stale_once(|| user::load_user_by_username(self.db(), username)).await?;
         let mut checked_id = None;
-        match &mut exact {
-            None => run_blocking_dummy(password).await,
-            Some(u) => {
-                checked_id = Some(u.id);
+        if let Some(u) = &mut exact {
+            checked_id = Some(u.id);
+            hashed = true;
+            if self.check_password_with_setter(u, password).await? && u.is_active {
+                return Ok(exact);
+            }
+        }
+        // allauth AuthenticationBackend.authenticate: empty password -> None;
+        // _authenticate_by_username(get_user_by_username). The same row as ModelBackend is not
+        // checked again (same result, security review 2026-11-19 F5).
+        if !password.is_empty() && !username.is_empty() {
+            let mut found = retry_stale_once(|| user::load_user_by_username_iexact(self.db(), username)).await?;
+            if let (AllauthHashRun::Check, Some(u)) = (allauth_hash_run(found.as_ref().map(|u| u.id), checked_id), found.as_mut()) {
+                hashed = true;
                 if self.check_password_with_setter(u, password).await? && u.is_active {
-                    return Ok(exact);
+                    return Ok(found);
                 }
             }
         }
-        // allauth AuthenticationBackend.authenticate: empty password -> None (no timing
-        // mitigation); _authenticate_by_username(get_user_by_username); dummy hash if no
-        // password was checked.
-        if !password.is_empty() && !username.is_empty() {
-            let mut found = retry_stale_once(|| user::load_user_by_username_iexact(self.db(), username)).await?;
-            match (allauth_hash_run(found.as_ref().map(|u| u.id), checked_id), found.as_mut()) {
-                (AllauthHashRun::Check, Some(u)) => {
-                    if self.check_password_with_setter(u, password).await? && u.is_active {
-                        return Ok(found);
-                    }
-                }
-                _ => run_blocking_dummy(password).await,
-            }
-        } else if !password.is_empty() {
-            run_blocking_dummy(password).await;
+        // ModelBackend's timing mitigation (`set_password` for an unknown user), once.
+        if !hashed {
+            run_blocking_dummy(password).await?;
         }
         self.log_failed_login(Some(username), headers, meta);
         Ok(None)
@@ -405,13 +448,15 @@ impl Authz {
     /// **and** on the object (Django's setter calls `set_password` on the same instance, so a
     /// later `get_session_auth_hash()` / `update_session_auth_hash` sees the new hash).
     async fn check_password_with_setter(&self, u: &mut User, password: &str) -> Result<bool, AuthError> {
-        let (pw, enc) = (password.to_string(), u.password.clone());
-        let v = tokio::task::spawn_blocking(move || hashers::verify_password(&pw, &enc)).await.map_err(AuthError::internal)?;
+        let v = hashers::verify_password_gated(password, &u.password).await?;
         if v.is_correct && v.must_update {
-            let pw = password.to_string();
-            let new = tokio::task::spawn_blocking(move || hashers::make_password(&pw)).await.map_err(AuthError::internal)?;
-            user::update_password(self.db(), u.id, &new).await?;
-            u.password = new;
+            let new = hashers::make_password_gated(password).await?;
+            // PR-019: replace only the hash that was verified. If the password was changed
+            // meanwhile, the stored (newer) hash stays and the object keeps the hash it was checked
+            // against, so later compare-with-stored checks (session hash, device issue) fail closed.
+            if user::update_password_if_unchanged(self.db(), u.id, &u.password, &new).await? {
+                u.password = new;
+            }
         }
         Ok(v.is_correct)
     }
@@ -523,15 +568,15 @@ impl Authz {
 enum AllauthHashRun {
     /// Check the real password of the found row.
     Check,
-    /// Dummy hash (no row, or the same row as ModelBackend).
+    /// No check here (no row, or the same row as ModelBackend).
     Dummy,
 }
 
 /// `found`: row from `load_user_by_username_iexact`, `checked`: row already checked by ModelBackend.
 /// Security review 2026-11-19 F5: if it is the same row, the result is not checked again
-/// (same result, no second rehash), but a dummy hash is computed. Otherwise a known
-/// name would need 1 hash run, an unknown one 2 – the name would be recognisable from the response time.
-/// The form path (pl-accounts `auth.rs`) checks the same row twice: likewise 2.
+/// (same result, no second rehash). DoS audit 2026-12: no extra dummy hash either; the caller
+/// computes one dummy hash only when no real check ran, so known and unknown names both cost
+/// exactly one hash run.
 fn allauth_hash_run(found: Option<i64>, checked: Option<i64>) -> AllauthHashRun {
     match found {
         Some(id) if Some(id) != checked => AllauthHashRun::Check,
@@ -539,9 +584,17 @@ fn allauth_hash_run(found: Option<i64>, checked: Option<i64>) -> AllauthHashRun 
     }
 }
 
-async fn run_blocking_dummy(password: &str) {
-    let pw = password.to_string();
-    let _ = tokio::task::spawn_blocking(move || hashers::dummy_hash(&pw)).await;
+/// One dummy hash under the bounded hashing slots; `Busy` when they stay full (503).
+async fn run_blocking_dummy(password: &str) -> Result<(), AuthError> {
+    match hashers::dummy_hash_gated(password).await {
+        Ok(()) => Ok(()),
+        Err(hashers::HashError::Busy) => Err(AuthError::Busy),
+        // a failed dummy run changes nothing about the result (no account was found)
+        Err(hashers::HashError::Failed(e)) => {
+            tracing::warn!(target: "paperless.auth", error = %e, "dummy hash failed");
+            Ok(())
+        }
+    }
 }
 
 /// `request.META.get("HTTP_AUTHORIZATION")` as bytes (latin-1 roundtrip == raw bytes).
@@ -635,20 +688,39 @@ mod tests {
         assert_eq!(py_b64decode(b"").unwrap(), b"");
     }
 
-    /// Security review 2026-11-19 F5: Basic/token login with a wrong password needs the same number of
-    /// hash runs for known and unknown names (ModelBackend 1 + allauth 1).
+    /// Security review 2026-11-19 F5 + DoS audit 2026-12: a login with a wrong password costs
+    /// exactly one hash run for known and unknown names (one dummy hash only when no real check
+    /// ran), mirroring `authenticate_credentials_from`.
     #[test]
-    fn same_hash_runs_for_known_and_unknown_names() {
-        // ModelBackend always computes exactly one hash (real or dummy); allauth must in every case
-        // compute another one (`Check` or `Dummy`, never "skip").
-        // unknown name: dummy + dummy
-        assert_eq!(allauth_hash_run(None, None), AllauthHashRun::Dummy);
-        // known name, hit exactly: real check + dummy (not skipped)
-        assert_eq!(allauth_hash_run(Some(7), Some(7)), AllauthHashRun::Dummy);
-        // known only case-insensitively: dummy + real check
-        assert_eq!(allauth_hash_run(Some(7), None), AllauthHashRun::Check);
-        // exactly another user than iexact (names differ only in spelling)
+    fn one_hash_run_for_known_and_unknown_names() {
+        fn hash_runs(exact: Option<i64>, iexact: Option<i64>, allauth_step: bool) -> usize {
+            let real = usize::from(exact.is_some())
+                + usize::from(allauth_step && allauth_hash_run(iexact, exact) == AllauthHashRun::Check);
+            if real == 0 { 1 } else { real }
+        }
+        // unknown name: one dummy hash
+        assert_eq!(hash_runs(None, None, true), 1);
+        // known name, hit exactly: one real check, no second run for the same row
+        assert_eq!(hash_runs(Some(7), Some(7), true), 1);
+        // known only case-insensitively: one real check
+        assert_eq!(hash_runs(None, Some(7), true), 1);
+        // empty password / empty name (allauth step skipped): one run either way
+        assert_eq!(hash_runs(None, None, false), 1);
+        assert_eq!(hash_runs(Some(7), None, false), 1);
+        // two accounts whose names differ only in case: both are checked (as upstream)
+        assert_eq!(hash_runs(Some(7), Some(8), true), 2);
         assert_eq!(allauth_hash_run(Some(8), Some(7)), AllauthHashRun::Check);
+    }
+
+    /// PR-061: the DRF token never appears in the `Debug` output (also not via `AuthUser`/`MaybeUser`).
+    #[test]
+    fn debug_masks_token_key() {
+        let mut ctx = AuthContext::for_user(crate::user::test_user(1), AuthMethod::Token, Method::GET);
+        ctx.token_key = Some("MARKER-TOKEN-0123456789abcdef".into());
+        let ctx = Arc::new(ctx);
+        let out = format!("{ctx:?} {:?} {:?}", crate::extract::MaybeUser(ctx.clone()), crate::extract::AuthUser::from_context(ctx.clone()));
+        assert!(!out.contains("MARKER-TOKEN"), "{out}");
+        assert!(out.contains("token_key: Some(\"***\")"), "{out}");
     }
 
     #[test]

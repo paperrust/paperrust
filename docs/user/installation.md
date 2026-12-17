@@ -9,7 +9,7 @@ passt, hängt davon ab, ob schon ein paperless-ngx läuft.
 |---|---|---|
 | [Server ohne Django (Standalone)](#standalone) | neue Installation oder vollständiger Umstieg | lauffähig, Lücken siehe [unten](#standalone-limits) |
 | [Mischbetrieb vor paperless-ngx](#mixed-operation) | – | **gibt es nicht mehr** (nur PaperRust bis v0.1.0) |
-| [Docker](#docker) | Container-Betrieb | Image aus dem Repository bauen (`docker/`); für Linux arm64 gebaut, geprüft und gemessen; amd64 gebaut und im Rauchtest geprüft (2026-11-20); **noch nicht veröffentlicht** |
+| [Docker](#docker) | Container-Betrieb | veröffentlichtes Image `ghcr.io/paperrust/paperrust` für `linux/amd64` und `linux/arm64` (Tag = Version); selbst bauen aus dem Repository (`docker/`) geht weiterhin |
 | [Desktop-App](#desktop) | ein Rechner, ohne Server-Einrichtung | Windows-Installer (noch **nicht signiert**); Linux-Paket (`tar.gz`, x86_64); macOS-Vorschau (`.dmg`, unsigniert, noch ungeprüft) |
 
 <a id="requirements"></a>
@@ -64,6 +64,8 @@ die Startadresse `/` und alle Adressen der früheren paperless-ngx-Oberfläche (
   (Docker: `/usr/src/paperless/light`) oder unter `PAPERRUST_LIGHT_UI_DIR`.
 - **Statische Dateien für Server-Seiten** (Login-Seite, Swagger-Ansicht der API): `bash
   scripts/build-static.sh` erzeugt `results/static/`; dann `PAPERRUST_STATICDIR=<repo>/results/static`.
+  Der Zielordner gehört dem Skript: Es leert ihn bei jedem Lauf und kennzeichnet ihn mit der Datei
+  `.paperrust-static`. Einen anderen, nicht leeren Ordner ohne diese Datei rührt es nicht an und bricht ab.
   Für die API-Ansicht vorher `bash scripts/fetch-extra-static.sh <ordner>` und
   `EXTRA_STATIC=<ordner>` setzen.
 - Die Angular-Oberfläche von paperless-ngx liefert PaperRust nicht mehr aus (abgelöst am
@@ -185,8 +187,21 @@ paperless-ngx werden danach nicht mehr gebraucht und können weg.
 
 ## Docker
 
-Ein Container-Image wird aus diesem Repository gebaut (`docker/Dockerfile`); veröffentlicht ist
-es **noch nicht** (geplant: `paperrust/paperrust`). Stand: für Linux arm64 gebaut und auf einem
+Das Container-Image ist veröffentlicht: `ghcr.io/paperrust/paperrust` für `linux/amd64` und
+`linux/arm64`. Der Tag ist die Version (z. B. `0.1.3`; dazu die Reihe `0.1` und `latest`). Welche
+Version die neueste ist und was sich geändert hat, steht in den Release-Notizen
+([0.1.3](../RELEASE-NOTES-0.1.3.md)). Für den Betrieb einen festen Versions-Tag eintragen.
+
+```sh
+cd docker && mkdir -p consume export
+# zuerst PAPERRUST_SECRET_KEY (und auf Wunsch PAPERRUST_ADMIN_USER/PASSWORD) in docker-compose.env setzen
+export PAPERRUST_IMAGE=ghcr.io/paperrust/paperrust:0.1.3
+docker compose -f docker-compose.postgres.yml pull
+docker compose -f docker-compose.postgres.yml up -d      # PaperRust + PostgreSQL 17, Port 8000
+```
+
+**Selbst bauen** (`docker/Dockerfile`) geht ebenso; ohne `PAPERRUST_IMAGE` nimmt die compose-Datei das
+lokal gebaute Image `paperrust/paperrust:local`. Stand der Prüfung: für Linux arm64 gebaut und auf einem
 arm64-Testgerät geprüft und gemessen; amd64 wird gleich gebaut und wurde eigens im Rauchtest geprüft (Start, Upload, Texterkennung, Suche, Export, Konsistenz; 2026-11-20).
 
 ```sh
@@ -284,14 +299,21 @@ Fertige Vorlagen liegen unter `docker/nas/` (Anleitung je Gerät: `docker/nas/RE
 | CasaOS / ZimaOS | `docker/nas/casaos/docker-compose.yml` | App Store → Benutzerdefinierte Installation → Import |
 
 - Zwei Container: PaperRust und PostgreSQL 17. Vor dem ersten Start `PAPERRUST_SECRET_KEY`, das
-  Datenbank-Passwort (an beiden Stellen gleich) und `PAPERRUST_ADMIN_PASSWORD` ändern.
+  Datenbank-Passwort (an beiden Stellen gleich) und `PAPERRUST_ADMIN_PASSWORD` **eintragen**. Die
+  Vorlagen liefern diese drei Werte absichtlich **leer** aus – es gibt kein Standardpasswort. Bleiben sie
+  leer, startet der Stack nicht (PostgreSQL lehnt ein leeres Passwort ab, PaperRust einen leeren
+  Schlüssel). Auch Platzhalter wie `change-me` lehnt das Docker-Image ab.
+- **CasaOS-App aus dem App-Store** (`packaging/stores/casaos`): kein Standard-Login. Benutzer `admin`;
+  das Passwort wird beim ersten Start für diese Installation erzeugt und steht in
+  `data/initial-admin-password.txt`. Wer es selbst festlegen will, setzt vor dem ersten Start
+  `PAPERRUST_ADMIN_PASSWORD`.
 - **Dateirechte:** Die Vorlagen starten den Container als root; er gibt die Ordner `PUID:PGID`
   (Benutzer des NAS, z. B. Synology `1026:100`, Unraid `99:100`) und läuft danach als dieser
   Benutzer. `USERMAP_UID`/`USERMAP_GID` wie bei paperless-ngx gehen ebenso (haben Vorrang).
 - **Eingangsordner** auf NAS-Freigaben: `PAPERRUST_CONSUMER_POLLING_INTERVAL=10` (in den Vorlagen gesetzt),
   weil Netzfreigaben Änderungen oft nicht melden.
-- Das Image ist **noch nicht veröffentlicht**; die Vorlagen zeigen auf den Platzhalter
-  `ghcr.io/paperrust/paperrust:latest`.
+- Die Vorlagen verwenden das veröffentlichte Image `ghcr.io/paperrust/paperrust:latest`. Für einen
+  festen Stand den Tag auf die Version setzen (z. B. `:0.1.3`).
 
 **Aktualisieren auf dem NAS:** Die Oberfläche zeigt wie paperless-ngx einen Hinweis, wenn es eine
 neuere PaperRust-Version gibt (Abfrage der PaperRust-Releases über `/api/remote_version/`,
@@ -312,9 +334,18 @@ Kindprozess, nur auf `127.0.0.1`, und öffnet die Oberfläche im Browser. Daten 
 
 Stand: Für **Windows (64 Bit)** gibt es einen Installer (`PaperRust-0.1.0-windows-x64-setup.exe`,
 rund 68 MB). Er bringt PostgreSQL 17, Tesseract 5 (Deutsch, Englisch) und PDFium mit; sonst muss
-nichts installiert werden. Beim ersten Start wählen Sie: neu anfangen oder
-[von paperless-ngx umsteigen](umstieg.md#fall-2-desktop-app-windows). Benutzername und Passwort
-brauchen Sie dafür nicht ([Anmeldung in der Desktop-App](#desktop-login)).
+nichts installiert werden.
+
+Beim ersten Start fragt die App, wie sie beginnen soll:
+
+- **Neu beginnen** – ein leeres Archiv auf diesem Computer. Die App legt das Konto selbst an und meldet
+  Sie automatisch an; Benutzername und Passwort brauchen Sie nicht, und `createsuperuser` ist nicht
+  nötig ([Anmeldung in der Desktop-App](#desktop-login)).
+- **paperless-ngx-Export importieren** oder (sofern angeboten) **Bestehende Datenbank übernehmen** –
+  der [Umstieg von paperless-ngx](umstieg.md#fall-2-desktop-app-windows). Die bisherigen Benutzer bleiben.
+- **Mit einem Server verbinden** – Sie geben die Adresse eines PaperRust- oder paperless-ngx-Servers
+  im Netz ein. Auf diesem Computer läuft dann keine Datenbank; Sie melden sich mit Ihrem Konto dieses
+  Servers an.
 
 > [!WARNING]
 > Der Installer ist **nicht digital signiert**. Windows SmartScreen warnt deshalb („Der Computer wurde

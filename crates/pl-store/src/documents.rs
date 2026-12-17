@@ -59,7 +59,8 @@ pub(crate) fn filter_err(e: pl_docfilter::FilterError) -> DomainError {
 /// Filtered, visible root documents (without sorting) from v1 parameters (L1: AST + one query).
 pub(crate) async fn filtered_query(store: &Store, user: &User, params: &[(String, String)]) -> DomainResult<SelectStatement> {
     let qp = pl_core::QueryParams::from_pairs(params.iter().cloned());
-    let fctx = FilterContext::new(store.cfg.tz);
+    // PR-342 / PR-106: with the caller, so folder and document link filters only see what they may see
+    let fctx = FilterContext::for_user(store.cfg.tz, user);
     let p = pl_docfilter::ast::parse_filters(&qp, &fctx, &store.db, false).await.map_err(filter_err)?;
     Ok(build_unordered(store, user, &p).await)
 }
@@ -103,7 +104,7 @@ fn cond_pred<'a>(
                     return Ok(Pred::True);
                 }
                 let qp = pl_core::QueryParams::from_pairs(params);
-                let fctx = FilterContext::new(store.cfg.tz);
+                let fctx = FilterContext::for_user(store.cfg.tz, user);
                 pl_docfilter::ast::parse_filters(&qp, &fctx, &store.db, false).await.map_err(filter_err)?
             }
         })
@@ -304,6 +305,37 @@ fn sort_col(field: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn invalid_cursor() -> DomainError {
+    DomainError::field("cursor", "Invalid cursor.")
+}
+
+/// Sort value of a keyset cursor as the text that is bound and cast to `ty` (see [`sort_col`]).
+///
+/// The cursor is client data: its structure is checked by `KeysetCursor`, its value has to be
+/// checked here, or PostgreSQL rejects the `CAST` and the request ends as an internal error
+/// (audit PR-154). Accepted is what the API itself puts into a cursor, the column `::text`:
+/// `YYYY-MM-DD` for dates, `YYYY-MM-DD HH:MM:SS[.ffffff]±TZ` for timestamps (RFC 3339 as well).
+fn cursor_value(ty: &str, v: &Value) -> DomainResult<String> {
+    let s = v.as_str().ok_or_else(invalid_cursor)?;
+    let ok = match ty {
+        "date" => NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok(),
+        "timestamptz" => DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z").is_ok() || DateTime::parse_from_rfc3339(s).is_ok(),
+        // text: PostgreSQL has no NUL in text values
+        _ => !s.contains('\0'),
+    };
+    if ok { Ok(s.to_string()) } else { Err(invalid_cursor()) }
+}
+
+/// Error of the page query. With a cursor, a value PostgreSQL cannot convert (class 22 "data
+/// exception": date/time out of range or in a format `cursor_value` let through) is still the
+/// client's cursor, not a server fault.
+fn page_err(e: sqlx::Error, has_cursor: bool) -> DomainError {
+    if has_cursor && e.as_database_error().and_then(|d| d.code()).is_some_and(|c| c.starts_with("22")) {
+        return invalid_cursor();
+    }
+    db_err(e)
+}
+
 pub(crate) async fn query(store: &Store, p: &Principal, dq: &DocQuery) -> DomainResult<Page<Document>> {
     let user = auth::user(p)?;
     perm::require(user, VIEW)?;
@@ -326,7 +358,7 @@ pub(crate) async fn query(store: &Store, p: &Principal, dq: &DocQuery) -> Domain
         let mut outer = Query::select();
         outer.expr(Expr::cust("count(*)::int8")).from_subquery(q.clone(), a("sub"));
         let (sql, values) = outer.build_sqlx(PostgresQueryBuilder);
-        Some(sqlx::query_scalar_with::<_, i64, _>(&sql, values).fetch_one(&store.db).await.map_err(db_err)?)
+        Some(sqlx::query_scalar_with::<_, i64, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&store.db).await.map_err(db_err)?)
     } else {
         None
     };
@@ -340,7 +372,8 @@ pub(crate) async fn query(store: &Store, p: &Principal, dq: &DocQuery) -> Domain
         if col == "id" {
             q.and_where(Expr::cust_with_values(format!("{doc_id} {op} $1"), [c.id]));
         } else {
-            let v = c.v.as_str().ok_or_else(|| DomainError::field("cursor", "Invalid cursor."))?.to_string();
+            // PR-154: checked here, so a damaged cursor is a 400 and not a failed CAST (500)
+            let v = cursor_value(ty, &c.v)?;
             q.and_where(Expr::cust_with_values(
                 format!("({doc_col}, {doc_id}) {op} (CAST($1 AS {ty}), $2)"),
                 [sea_query::Value::from(v), sea_query::Value::from(c.id)],
@@ -355,7 +388,8 @@ pub(crate) async fn query(store: &Store, p: &Principal, dq: &DocQuery) -> Domain
     q.order_by_expr(Expr::cust(doc_id), ord);
     q.limit((limit + 1) as u64);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let mut rows = sqlx::query_with(&sql, values).fetch_all(&store.db).await.map_err(db_err)?;
+    let has_cursor = dq.cursor.is_some();
+    let mut rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&store.db).await.map_err(|e| page_err(e, has_cursor))?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
     let ids: Vec<i64> = rows.iter().map(|r| r.try_get::<i32, _>("id").map(i64::from)).collect::<Result<_, _>>().map_err(db_err)?;
@@ -387,7 +421,7 @@ async fn visible_ids(store: &Store, user: &User, ids: &[i64]) -> DomainResult<Ve
     restrict(&mut q, user);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
     let found: HashSet<i64> =
-        sqlx::query_scalar_with::<_, i32, _>(&sql, values).fetch_all(&store.db).await.map_err(db_err)?.into_iter().map(i64::from).collect();
+        sqlx::query_scalar_with::<_, i32, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&store.db).await.map_err(db_err)?.into_iter().map(i64::from).collect();
     Ok(ids.iter().copied().filter(|i| found.contains(i)).collect())
 }
 
@@ -479,6 +513,12 @@ pub(crate) struct FileRow {
 
 /// Newest version per root document (or the document itself).
 pub(crate) async fn latest_files(store: &Store, ids: &[i64]) -> DomainResult<HashMap<i64, FileRow>> {
+    let mut conn = store.db.acquire().await.map_err(db_err)?;
+    latest_files_on(&mut conn, ids).await
+}
+
+/// [`latest_files`] on a given connection (inside the read snapshot of [`load`]).
+async fn latest_files_on(conn: &mut sqlx::PgConnection, ids: &[i64]) -> DomainResult<HashMap<i64, FileRow>> {
     let rows = sqlx::query(
         "SELECT DISTINCT ON (root) root, id::int8 AS id, mime_type, checksum, archive_checksum, filename, archive_filename
            FROM (SELECT coalesce(root_document_id, id)::int8 AS root, id, mime_type, checksum, archive_checksum,
@@ -489,7 +529,7 @@ pub(crate) async fn latest_files(store: &Store, ids: &[i64]) -> DomainResult<Has
           ORDER BY root, is_root, version_index DESC NULLS LAST, id DESC",
     )
     .bind(ids.iter().map(|i| *i as i32).collect::<Vec<_>>())
-    .fetch_all(&store.db)
+    .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
     let mut out = HashMap::new();
@@ -565,30 +605,59 @@ async fn files_info(store: &Store, f: Option<&FileRow>) -> DomainResult<Files> {
     Ok(Files { original: FileInfo { checksum: Some(f.checksum.clone()), size: os }, archive, thumbnail: ThumbInfo { etag: te } })
 }
 
-/// Build documents (already checked as visible) in the order of `ids`.
-pub(crate) async fn load(store: &Store, user: &User, ids: &[i64], include: DocInclude) -> DomainResult<Vec<Document>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let db = &store.db;
-    let ids32: Vec<i32> = ids.iter().map(|i| *i as i32).collect();
-    let content_col = if include.content { "content" } else { "NULL::text AS content" };
-    let rows = sqlx::query(&format!(
+/// Start of the read snapshot of [`load`]: every statement of the transaction sees the database
+/// as of its first statement.
+const SNAPSHOT_BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+
+/// SQL text of the main statement of [`load`]: the document rows among `$1`, restricted again to
+/// what `visible` (a one-column subquery of visible, live root documents) allows.
+fn load_rows_sql(include_content: bool, visible: &str) -> String {
+    let content_col = if include_content { "content" } else { "NULL::text AS content" };
+    format!(
         "SELECT id::int8 AS id, title, created, added, modified, correspondent_id::int8 AS correspondent_id,
                 document_type_id::int8 AS document_type_id, storage_path_id::int8 AS storage_path_id,
                 owner_id::int8 AS owner_id, archive_serial_number::int8 AS asn, page_count::int8 AS page_count,
                 mime_type, original_filename, {content_col}
-           FROM documents_document WHERE id = ANY($1::int4[])"
-    ))
-    .bind(&ids32)
-    .fetch_all(db)
-    .await
-    .map_err(db_err)?;
+           FROM documents_document WHERE id = ANY($1::int4[]) AND id IN ({visible})"
+    )
+}
+
+/// Build the documents among `ids` that `user` may see, in the order of `ids`.
+///
+/// Audit PR-151: the callers select the visible ids first, on another pool connection. Between
+/// that and the reads here a concurrent transaction can withdraw the share *and* change the
+/// content, and the answer would carry the new content under the old permission; likewise old
+/// content could be paired with a newer `rev` and count as current in an offline cache. Hence
+/// visibility, trash state, payload (title, content, tags, field values, notes, file columns)
+/// and `rev` are all read in **one** `REPEATABLE READ` transaction, and the visibility is
+/// evaluated again inside it: a document that is no longer visible there is left out (callers
+/// answer 404 / omit it); one that is visible is delivered exactly as of that snapshot.
+/// Cost: `BEGIN` and `COMMIT` on a connection that is then used for all of these statements.
+pub(crate) async fn load(store: &Store, user: &User, ids: &[i64], include: DocInclude) -> DomainResult<Vec<Document>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let requested = ids;
+    let visible = crate::sync::visible_sql(user, Kind::Document);
+    let mut tx = store.db.begin_with(SNAPSHOT_BEGIN).await.map_err(db_err)?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*load_rows_sql(include.content, &visible)))
+        .bind(requested.iter().map(|i| *i as i32).collect::<Vec<_>>())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    // From here on only the documents the snapshot shows as visible.
+    let ids: Vec<i64> = rows.iter().map(|r| r.try_get::<i64, _>("id")).collect::<Result<_, _>>().map_err(db_err)?;
+    let ids = ids.as_slice();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids32: Vec<i32> = ids.iter().map(|i| *i as i32).collect();
+    let db: &mut sqlx::PgConnection = &mut tx;
 
     let tag_rows: Vec<(i32, i32)> =
         sqlx::query_as("SELECT document_id, tag_id FROM documents_document_tags WHERE document_id = ANY($1::int4[]) ORDER BY tag_id")
             .bind(&ids32)
-            .fetch_all(db)
+            .fetch_all(&mut *db)
             .await
             .map_err(db_err)?;
     let cf_rows = sqlx::query(
@@ -599,18 +668,30 @@ pub(crate) async fn load(store: &Store, user: &User, ids: &[i64], include: DocIn
           WHERE i.document_id = ANY($1::int4[]) AND i.deleted_at IS NULL ORDER BY i.id",
     )
     .bind(&ids32)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await
     .map_err(db_err)?;
     let note_counts: Vec<(i32, i64)> = sqlx::query_as(
         "SELECT document_id, count(*)::int8 FROM documents_note WHERE document_id = ANY($1::int4[]) AND deleted_at IS NULL GROUP BY 1",
     )
     .bind(&ids32)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await
     .map_err(db_err)?;
     let note_counts: HashMap<i64, i64> = note_counts.into_iter().map(|(d, c)| (i64::from(d), c)).collect();
-    let files = latest_files(store, ids).await?;
+    let files = latest_files_on(db, ids).await?;
+    let notes = if include.notes && user.has_perm("documents.view_note") { Some(load_notes_on(db, ids, None).await?) } else { None };
+    // `rev` (and uuid) of the documents as of the same snapshot as their content
+    let snapshot_idents: Vec<(i64, Uuid, i64)> =
+        sqlx::query_as("SELECT local_id::int8, uuid, rev FROM paperrust_sync_object WHERE kind = $1 AND local_id = ANY($2::int8[])")
+            .bind(Kind::Document.code())
+            .bind(ids)
+            .fetch_all(&mut *db)
+            .await
+            .map_err(db_err)?;
+    // read-only: nothing to keep, the commit only ends the snapshot and frees the connection
+    tx.commit().await.map_err(db_err)?;
+    let db = &store.db;
 
     // identities of all references
     let fk = |col: &str| -> Vec<i64> { rows.iter().filter_map(|r| r.try_get::<Option<i64>, _>(col).ok().flatten()).collect() };
@@ -630,9 +711,13 @@ pub(crate) async fn load(store: &Store, user: &User, ids: &[i64], include: DocIn
     let cfi = ident::idents(db, Kind::CustomField, &cf_fields).await?;
     let mut doc_idents_for = ids.to_vec();
     doc_idents_for.extend(linked);
-    let docs_i = ident::idents(db, Kind::Document, &doc_idents_for).await?;
+    // identities of linked documents, and creation of identities that do not exist yet; for
+    // the documents themselves the snapshot values win
+    let mut docs_i = ident::idents(db, Kind::Document, &doc_idents_for).await?;
+    for (id, uuid, rev) in snapshot_idents {
+        docs_i.insert(id, Ident { uuid, rev });
+    }
 
-    let notes = if include.notes && user.has_perm("documents.view_note") { Some(load_notes(store, ids).await?) } else { None };
     let mut user_ids = owners.clone();
     if let Some(n) = &notes {
         user_ids.extend(n.values().flatten().filter_map(|(_, uid)| *uid));
@@ -698,7 +783,7 @@ pub(crate) async fn load(store: &Store, user: &User, ids: &[i64], include: DocIn
         };
         by_id.insert(id, doc);
     }
-    Ok(ids.iter().filter_map(|i| by_id.remove(i)).collect())
+    Ok(requested.iter().filter_map(|i| by_id.remove(i)).collect())
 }
 
 fn cf_value(r: &sqlx::postgres::PgRow, docs: &HashMap<i64, Ident>) -> DomainResult<Value> {
@@ -736,14 +821,22 @@ fn cf_value(r: &sqlx::postgres::PgRow, docs: &HashMap<i64, Ident>) -> DomainResu
 }
 
 /// Notes per document (newest first, like v1), user ID separate for the resolution.
-async fn load_notes(store: &Store, ids: &[i64]) -> DomainResult<HashMap<i64, Vec<(Note, Option<i64>)>>> {
+///
+/// `visible` (a subquery of visible document ids) repeats the visibility check in the statement
+/// that reads the notes, for callers outside the snapshot of [`load`] (audit PR-151).
+async fn load_notes_on(
+    conn: &mut sqlx::PgConnection,
+    ids: &[i64],
+    visible: Option<&str>,
+) -> DomainResult<HashMap<i64, Vec<(Note, Option<i64>)>>> {
     type Row = (i32, i32, String, DateTime<Utc>, Option<i32>, String);
-    let rows: Vec<Row> = sqlx::query_as(
+    let restrict = visible.map(|v| format!(" AND document_id IN ({v})")).unwrap_or_default();
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
         "SELECT document_id, id, note, created, user_id, format FROM documents_note
-          WHERE document_id = ANY($1::int4[]) AND deleted_at IS NULL ORDER BY created DESC, id DESC",
-    )
+          WHERE document_id = ANY($1::int4[]) AND deleted_at IS NULL{restrict} ORDER BY created DESC, id DESC",
+    )))
     .bind(ids.iter().map(|i| *i as i32).collect::<Vec<_>>())
-    .fetch_all(&store.db)
+    .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
     let mut out: HashMap<i64, Vec<(Note, Option<i64>)>> = HashMap::new();
@@ -759,11 +852,15 @@ pub(crate) async fn notes(store: &Store, p: &Principal, doc: Uuid) -> DomainResu
     let user = auth::user(p)?;
     perm::require(user, "documents.view_note")?;
     let (id, _) = visible_one(store, user, doc).await?;
-    notes_by_id(store, id).await
+    notes_by_id(store, user, id).await
 }
 
-pub(crate) async fn notes_by_id(store: &Store, id: i64) -> DomainResult<Vec<Note>> {
-    let mut n = load_notes(store, &[id]).await?.remove(&id).unwrap_or_default();
+/// Notes of a document `user` may see (the visibility is part of the reading statement).
+pub(crate) async fn notes_by_id(store: &Store, user: &User, id: i64) -> DomainResult<Vec<Note>> {
+    let visible = crate::sync::visible_sql(user, Kind::Document);
+    let mut conn = store.db.acquire().await.map_err(db_err)?;
+    let mut n = load_notes_on(&mut conn, &[id], Some(&visible)).await?.remove(&id).unwrap_or_default();
+    drop(conn);
     let uids: Vec<i64> = n.iter().filter_map(|(_, u)| *u).collect();
     let users = perm::user_refs(&store.db, &uids).await?;
     Ok(n.drain(..).map(|(note, uid)| Note { user: uid.and_then(|u| users.get(&u).cloned()), ..note }).collect())
@@ -772,6 +869,85 @@ pub(crate) async fn notes_by_id(store: &Store, id: i64) -> DomainResult<Vec<Note
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit PR-154: damaged cursor values are a field error before the query; everything the
+    /// API itself writes into a cursor (`column::text`) stays valid.
+    #[test]
+    fn cursor_values_are_validated() {
+        let ok = |ty: &str, v: &str| cursor_value(ty, &json!(v)).map(|s| s == v).unwrap_or(false);
+        let bad = |ty: &str, v: Value| match cursor_value(ty, &v) {
+            Err(DomainError::Invalid { fields, .. }) => fields.contains_key("cursor"),
+            _ => false,
+        };
+        // dates as PostgreSQL prints them
+        assert!(ok("date", "2024-01-31"));
+        assert!(ok("date", "0999-12-01"));
+        for v in ["2024-02-30", "2024-13-01", "31.01.2024", "", "tomorrow", "2024-01-31; DROP TABLE x", "2024-01-31T00:00:00Z"] {
+            assert!(bad("date", json!(v)), "{v:?}");
+        }
+        // timestamps as PostgreSQL prints them (any session time zone), full precision
+        for v in [
+            "2024-01-31 12:34:56.123456+00",
+            "2024-01-31 12:34:56+00",
+            "2024-01-31 13:34:56.1+01",
+            "2024-01-31 18:04:56.123456+05:30",
+            "2024-01-31 04:34:56.123456-08",
+            "2024-01-31T12:34:56.123456+00:00",
+            "2024-01-31T12:34:56Z",
+        ] {
+            assert!(ok("timestamptz", v), "{v:?}");
+        }
+        for v in ["2024-01-31", "2024-01-31 25:00:00+00", "2024-02-30 12:00:00+00", "yesterday", "", "2024-01-31 12:34:56"] {
+            assert!(bad("timestamptz", json!(v)), "{v:?}");
+        }
+        // titles: any text except NUL
+        assert!(ok("text", "Rechnung 2024 – ä\n'\"%_"));
+        assert!(ok("text", ""));
+        assert!(bad("text", json!("a\0b")));
+        // wrong JSON type for every kind
+        for ty in ["date", "timestamptz", "text"] {
+            for v in [Value::Null, json!(5), json!(["2024-01-31"]), json!({"a": 1})] {
+                assert!(bad(ty, v.clone()), "{ty} {v}");
+            }
+        }
+    }
+
+    /// Audit PR-151: the statement that reads title/content applies visibility and the trash /
+    /// root filter itself; it does not rely on an earlier check on another connection.
+    #[test]
+    fn load_statement_checks_visibility_itself() {
+        let visible = "SELECT \"documents_document\".\"id\" FROM \"documents_document\" WHERE visible_marker";
+        for content in [false, true] {
+            let sql = load_rows_sql(content, visible);
+            assert!(sql.contains("WHERE id = ANY($1::int4[]) AND id IN (SELECT \"documents_document\".\"id\""), "{sql}");
+            assert!(sql.contains("visible_marker"), "{sql}");
+            assert_eq!(sql.contains("NULL::text AS content"), !content);
+        }
+        assert!(SNAPSHOT_BEGIN.contains("REPEATABLE READ") && SNAPSHOT_BEGIN.contains("READ ONLY"));
+        // the subquery used in production restricts to live root documents
+        let user = test_user(false, &["documents.view_document"]);
+        let vis = crate::sync::visible_sql(&user, Kind::Document);
+        assert!(vis.contains("\"deleted_at\" IS NULL") && vis.contains("\"root_document_id\" IS NULL"), "{vis}");
+        assert!(vis.contains("owner_id"), "object permissions are part of it: {vis}");
+    }
+
+    fn test_user(superuser: bool, perms: &[&str]) -> User {
+        User {
+            id: 7,
+            username: "u".into(),
+            password: String::new(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: String::new(),
+            is_active: true,
+            is_staff: false,
+            is_superuser: superuser,
+            last_login: None,
+            date_joined: DateTime::<Utc>::default(),
+            groups: Vec::new(),
+            permissions: perms.iter().map(|p| (*p).to_string()).collect(),
+        }
+    }
 
     #[test]
     fn uuid_replacement_in_cf_query() {

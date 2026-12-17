@@ -120,6 +120,19 @@ impl NgxRemote {
         r.json().await.map_err(map_reqwest)
     }
 
+    /// GET (JSON) with an explicit token that is **not** yet adopted by this object (login: the
+    /// account identity is checked before local data is unlocked).
+    pub async fn get_json_as(&self, pq: &str, token: &str) -> Result<Value> {
+        let mut v = HeaderValue::from_str(&format!("Token {token}")).map_err(|_| Error::Protocol("token".into()))?;
+        v.set_sensitive(true);
+        let rb = self.client.get(self.url(pq)?).header("Accept", ACCEPT).timeout(TIMEOUT).header(reqwest::header::AUTHORIZATION, v);
+        let r = rb.send().await.map_err(map_reqwest)?;
+        if !r.status().is_success() {
+            return Err(v1_error(r).await);
+        }
+        r.json().await.map_err(map_reqwest)
+    }
+
     /// Fetch v1 token (`POST /api/token/`, user/password/`code` with MFA).
     pub async fn token(&self, username: &str, password: &str, code: Option<&str>) -> Result<Zeroizing<String>> {
         let mut body = json!({"username": username, "password": password});

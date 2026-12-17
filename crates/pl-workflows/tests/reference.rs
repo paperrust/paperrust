@@ -40,6 +40,30 @@ async fn django(method: &str, path: &str, body: Option<&Value>) -> (u16, Value) 
     (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
+/// Django shows stored secrets, PaperRust masks them (PR-175, Known difference 15): mask the
+/// Django side the same way before comparing.
+fn masked(mut v: Value) -> Value {
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Array(a) => a.iter_mut().for_each(walk),
+            Value::Object(o) => {
+                if let Some(p) = o.get_mut("passwords") {
+                    *p = load::mask_passwords(p);
+                }
+                if let Some(Value::Object(w)) = o.get_mut("webhook")
+                    && let Some(h) = w.get_mut("headers")
+                {
+                    *h = load::mask_headers(h);
+                }
+                o.values_mut().for_each(walk);
+            }
+            _ => {}
+        }
+    }
+    walk(&mut v);
+    v
+}
+
 #[tokio::test]
 #[ignore = "braucht Referenz-DB und Django (reference/README.md)"]
 async fn render_matches_django() {
@@ -63,13 +87,13 @@ async fn render_matches_django() {
         .into_iter()
         .map(Value::Object)
         .collect();
-        assert_eq!(dj["results"], Value::Array(mine.clone()), "{path}");
+        assert_eq!(masked(dj["results"].clone()), Value::Array(mine.clone()), "{path}");
         // Detail views
         for item in &mine {
             let id = item["id"].as_i64().unwrap();
             let (st, d) = django("GET", &format!("{path}{id}/"), None).await;
             assert_eq!(st, 200);
-            assert_eq!(&d, item, "{path}{id}/");
+            assert_eq!(&masked(d), item, "{path}{id}/");
         }
     }
 }
@@ -276,6 +300,105 @@ async fn write_flows_rollback() {
     // Delete workflow
     write::delete_workflow(c, id).await.unwrap();
     assert_eq!(count(c, T_WORKFLOW).await, wf_before);
+
+    tx.rollback().await.unwrap();
+}
+
+/// PR-175 to PR-178 on a real database (in a transaction, rolled back): saving one workflow never
+/// changes rows of another one, stored secrets are masked and kept, only detached rows are pruned.
+#[tokio::test]
+#[ignore = "braucht Referenz-DB (reference/README.md)"]
+async fn foreign_rows_secrets_and_scoped_prune() {
+    let mut root = conn().await;
+    let mut tx = root.begin().await.unwrap();
+    let c: &mut PgConnection = &mut tx;
+    let full = Ctx { partial: false };
+    let partial = Ctx { partial: true };
+
+    // workflow A: one trigger, a webhook action with a secret header, a password removal action
+    let a_in = json!({
+        "name": "pr176 A", "order": 90,
+        "triggers": [{"type": 2, "filter_filename": "a-*"}],
+        "actions": [
+            {"type": 4, "webhook": {"url": "http://127.0.0.1:9/hook", "headers": {"Authorization": "Bearer abc", "X-Env": "test"}}},
+            {"type": 5, "passwords": ["pw-one", "pw-two"]}
+        ]
+    });
+    let v = serializers::validate_workflow(c, full, &a_in, None).await.unwrap();
+    let a_id = write::workflow_create(c, &v).await.unwrap();
+    let row = get(c, T_WORKFLOW, a_id).await;
+    let a = load::render_workflows(c, &[row], true).await.unwrap().remove(0);
+    let a_trigger = a["triggers"][0]["id"].as_i64().unwrap();
+    let a_hook_action = a["actions"][0]["id"].as_i64().unwrap();
+    let a_webhook = a["actions"][0]["webhook"]["id"].as_i64().unwrap();
+    let a_pw_action = a["actions"][1]["id"].as_i64().unwrap();
+
+    // PR-175: nothing secret in the representation, but the database has it
+    let text = Value::Object(a.clone()).to_string();
+    assert!(!text.contains("Bearer abc") && !text.contains("pw-one") && !text.contains("pw-two"), "{text}");
+    assert_eq!(a["actions"][0]["webhook"]["headers"], json!({"Authorization": SECRET_MASK, "X-Env": SECRET_MASK}));
+    assert_eq!(a["actions"][1]["passwords"], json!([SECRET_MASK, SECRET_MASK]));
+    assert_eq!(get(c, T_ACTION, a_pw_action).await["passwords"], json!(["pw-one", "pw-two"]));
+
+    // PR-176: creating B with A's ids leaves A's rows alone and gives B rows of its own
+    let b_in = json!({
+        "name": "pr176 B", "order": 91,
+        "triggers": [{"id": a_trigger, "type": 2, "filter_filename": "hijacked"}],
+        "actions": [{"id": a_hook_action, "type": 4, "webhook": {"id": a_webhook, "url": "http://127.0.0.1:9/evil"}}]
+    });
+    let v = serializers::validate_workflow(c, full, &b_in, None).await.unwrap();
+    let b_id = write::workflow_create(c, &v).await.unwrap();
+    let row = get(c, T_WORKFLOW, b_id).await;
+    let b = load::render_workflows(c, &[row], true).await.unwrap().remove(0);
+    assert_ne!(b["triggers"][0]["id"], json!(a_trigger));
+    assert_ne!(b["actions"][0]["id"], json!(a_hook_action));
+    assert_ne!(b["actions"][0]["webhook"]["id"], json!(a_webhook));
+    assert_eq!(get(c, T_TRIGGER, a_trigger).await["filter_filename"], json!("a-*"));
+    assert_eq!(get(c, T_WEBHOOK, a_webhook).await["url"], json!("http://127.0.0.1:9/hook"));
+
+    // ... and so does updating B with A's ids
+    let upd = json!({"actions": [{"id": a_pw_action, "type": 1, "assign_title": "stolen"}],
+                     "triggers": [{"id": a_trigger, "type": 3}]});
+    let v = serializers::validate_workflow(c, partial, &upd, Some(b_id)).await.unwrap();
+    let b_row = get(c, T_WORKFLOW, b_id).await;
+    write::workflow_update(c, &b_row, &v).await.unwrap();
+    assert_eq!(get(c, T_ACTION, a_pw_action).await["type"], json!(5));
+    assert_eq!(get(c, T_TRIGGER, a_trigger).await["type"], json!(2));
+
+    // PR-175: sending the mask back keeps the stored secrets, a new value replaces one of them
+    let upd = json!({"actions": [
+        {"id": a_hook_action, "type": 4,
+         "webhook": {"id": a_webhook, "url": "http://127.0.0.1:9/hook", "headers": {"Authorization": SECRET_MASK, "X-Env": "prod"}}},
+        {"id": a_pw_action, "type": 5, "passwords": [SECRET_MASK, "pw-new"]}
+    ]});
+    let v = serializers::validate_workflow(c, partial, &upd, Some(a_id)).await.unwrap();
+    let a_row = get(c, T_WORKFLOW, a_id).await;
+    write::workflow_update(c, &a_row, &v).await.unwrap();
+    assert_eq!(get(c, T_WEBHOOK, a_webhook).await["headers"], json!({"Authorization": "Bearer abc", "X-Env": "prod"}));
+    assert_eq!(get(c, T_ACTION, a_pw_action).await["passwords"], json!(["pw-one", "pw-new"]));
+    // a mask that cannot be mapped is a validation error, nothing is guessed
+    let bad = json!({"actions": [{"id": a_pw_action, "type": 5, "passwords": [SECRET_MASK]}]});
+    let v = serializers::validate_workflow(c, partial, &bad, Some(a_id)).await.unwrap();
+    assert!(matches!(write::workflow_update(c, &a_row, &v).await, Err(VErr::Detail(_))));
+
+    // PR-177: a trigger created on its own survives the update of some workflow ...
+    let lone = serializers::validate_trigger(c, full, &json!({"type": 2, "filter_filename": "lone"}), None).await.unwrap();
+    let lone_id = write::model_create(c, true, &lone).await.unwrap();
+    let v = serializers::validate_workflow(c, partial, &json!({"actions": []}), Some(b_id)).await.unwrap();
+    write::workflow_update(c, &b_row, &v).await.unwrap();
+    assert!(load::get_row(c, T_TRIGGER, lone_id).await.unwrap().is_some());
+    // ... while what the update detached is gone, and deleting a workflow takes its own rows along
+    write::delete_workflow(c, a_id).await.unwrap();
+    assert!(load::get_row(c, T_TRIGGER, a_trigger).await.unwrap().is_none());
+    assert!(load::get_row(c, T_ACTION, a_pw_action).await.unwrap().is_none());
+    assert!(load::get_row(c, T_WEBHOOK, a_webhook).await.unwrap().is_none());
+
+    // PR-178: an update writes the row it was given, whatever `id` the body carries
+    let lone_row = get(c, T_TRIGGER, lone_id).await;
+    let p = serializers::validate_trigger(c, partial, &json!({"id": a_trigger, "filter_filename": "still lone"}), Some(2)).await.unwrap();
+    assert_eq!(write::model_update(c, true, &lone_row, &p).await.unwrap(), lone_id);
+    assert_eq!(get(c, T_TRIGGER, lone_id).await["filter_filename"], json!("still lone"));
+    assert!(load::get_row(c, T_TRIGGER, a_trigger).await.unwrap().is_none(), "no row created under the body id");
 
     tx.rollback().await.unwrap();
 }

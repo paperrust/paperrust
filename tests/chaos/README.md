@@ -11,7 +11,7 @@ Zugangsdaten sind lokale Testwerte.
 
 | Datei | Zweck |
 |---|---|
-| `pg.sh` | **eigene** Wegwerf-PostgreSQL (Binärdateien aus `reference/pg/pgsql/bin`, Daten in `%TEMP%/paperrust-chaos/pg`, Port 54400). Die geteilte Referenz-Instanz (54329) wird nie angefasst. `kill` = `pg_ctl stop -m immediate` (wie Absturz/Stromausfall). |
+| `pg.sh` | **eigene** Wegwerf-PostgreSQL (Binärdateien aus `reference/pg/pgsql/bin`, Daten in `%TEMP%/paperrust-chaos/pg`, Port 54400). Die geteilte Referenz-Instanz (54329) wird nie angefasst. `kill` = `pg_ctl stop -m immediate` (wie Absturz/Stromausfall). `createdb <name>` und `dropdb <name>` nehmen nur Namen der Form `pl_chaos_<name>` an (Kleinbuchstaben, Ziffern, `_`); alles andere wird abgelehnt, damit nie eine fremde Datenbank gelöscht wird. |
 | `server.sh` | PaperRust-Testserver gegen diese Instanz (Port 58460, DB `pl_chaos_a` aus `reference/snapshot/paperless.dump`, Medien aus `data.tar`, `serve --worker`, Binary nach `%TEMP%/paperrust-chaos/bin` kopiert). `reset-empty` = frisches System für Wiederherstellungen, `manage …` = `paperrust manage` mit derselben Umgebung. |
 | `chaos.py` | die Szenarien, Konsistenzprüfung, Bericht (`summary.json`, `summary.md`) |
 | `imap_stub.py` | kleiner IMAP-Server mit Fehlerinjektion (offline, Verbindung reißt bei FETCH/STORE ab) |

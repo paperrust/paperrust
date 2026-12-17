@@ -21,7 +21,7 @@ Tests: `documents/tests/search/*`, `documents/tests/test_api_search*.py`.
   analysierbar) und liest mit `ReloadPolicy::OnCommitWithDelay` (wie tantivy-py `index.reader()`):
   Commits des Workers werden ohne Neustart sichtbar. Kein `IndexWriter`, keine Lock-Datei, kein
   Löschen/Neuaufbau.
-- `.index_settings.json` wird geprüft (`schema_version == 4`, `language == SEARCH_LANGUAGE`),
+- `.index_settings.json` wird geprüft (`schema_version == 5`, upstream 4, siehe Ergänzung 2026-12-17; `language == SEARCH_LANGUAGE`),
   zusätzlich die geordnete Feldliste gegen `field_descriptors()`. Passt etwas nicht oder fehlt das
   Verzeichnis, sucht Rust in einem leeren RAM-Index mit gleichem Schema (= was upstream nach
   Wipe/Neuanlage sieht) und versucht alle 5 s erneut zu öffnen. `.rebuilding` wird wie upstream
@@ -172,7 +172,7 @@ Liste) + `"corrected_query": null` + bei `include_selection_data=true` `"selecti
     `name`, Custom Fields `created`; Users, Groups, Mail-Regeln, Mail-Konten, Workflows ohne
     `ORDER BY` (wie Django – PostgreSQL liefert für dieselbe Abfrage dieselbe Reihenfolge). `LIMIT 3`.
   - Serializer-Kontext upstream nur `{"request": request}` (kein `user=`, kein `full_perms`, keine
-    View): `user_can_change` = `owner is None` (für alle, auch Superuser), nie `permissions`;
+    View): `user_can_change` upstream = `owner is None` – **hier abweichend der Wert des Detail-Endpunkts** (Known difference 14), nie `permissions`;
     `document_count` fehlt auf oberster Ebene (nicht annotiert → `SkipField`), Tag-`children`
     mit `document_count` und Sortierung `Lower("name")` (`get_children` ohne View, `ordering`
     der Anfrage wird ignoriert); Saved Views mit `show_on_dashboard`/`show_in_sidebar` bei
@@ -188,7 +188,7 @@ Liste) + `"corrected_query": null` + bei `include_selection_data=true` `"selecti
 - Rechte: `IsAuthenticated` + `ViewDocumentsPermissions` (`documents.view_document`).
 - Parameter: `term` (Pflicht, `strip()`), `limit` (Standard 10).
 - Fehler: ohne `term` → 400 Klartext `Term required`; `limit <= 0` → 400 Klartext
-  `Invalid limit`; `limit` keine Ganzzahl → **500** (unbehandelter `ValueError` upstream).
+  `Invalid limit`; `limit` keine Ganzzahl → upstream **500** (unbehandelter `ValueError`), hier 400 `Invalid limit` (Known difference 16).
 - Antwort: JSON-Liste von Wörtern (siehe Autocomplete oben), Nicht-Superuser mit Index-Rechtefilter.
 
 ### Auswahl-Filter (bulk_edit u. a., `DocumentSelectionMixin._get_search_document_ids`)
@@ -276,7 +276,7 @@ ebenso). Nachführen: `pl-server` `search_sync` (im HTTP-Prozess, ruht bei `lega
 `PAPERRUST_INDEX_WRITER=off`, ohne Migration/Index) → `pl_indexer::dirty::drain_once`: bis 1 000
 Einträge entfernen + neu schreiben (lebende Wurzel bzw. Wurzel einer Version), Commit (Sperre wie
 der Python-Writer), Leser neu laden, erst dann genau die gesehenen `(doc_id, seq)` löschen.
-`document_index reindex` (Rust) löscht danach alles bis zur `seq` vom Start. Rückbau: siehe Kopf
+`document_index reindex` (Rust) löscht danach genau die `(doc_id, seq)`-Zeilen, die es vor dem Lesen der Dokumente gesehen hat (PR-032; früher „alles bis zur `seq` vom Start“ – das verlor Marken später committender Transaktionen). Rückbau: siehe Kopf
 der Migration.
 
 Grenze: Einträge, die am Index vorbei entstehen (Index aus einer Sicherung zurückgespielt, Datenbank
@@ -355,6 +355,15 @@ bleibt. Test `more_like_this_survives_deleted_docs`. Abweichung von upstream (gi
    Verhalten will, schreibt `wort1 OR wort2`. Das Verhalten von 3.1.3 (Whoosh) wurde nicht im Code
    nachgelesen, nur aus dem Vergleich und dem upstream-Testkommentar abgeleitet.
 
+13. **DoS audit 2026-12: bounded search work.** Every tantivy computation of a request (search ids,
+    highlights, more-like-this, autocomplete) runs on the blocking pool under one process-wide limit
+    of one slot per CPU thread (`views::search_slot`); a request that gets no slot within
+    `views::SEARCH_WAIT` (10 s) gets `ViewError::Busy` → **503** `{"detail": "The server is busy.
+    Please try again in a moment."}` with `Retry-After: 2`. The autocomplete limit (4) stays in front.
+    `routes::view_error`: `ViewError::Db` now goes through pl-core's `ApiError::from` (pool timeout →
+    503 busy, connection loss → 503 not reachable) instead of always the 500 page. upstream: bounded
+    only by the gunicorn workers.
+
 ## CORE-REQUEST
 
 1. `[workspace.dependencies]`: `tantivy = "=0.26.0"` (exakt, Index-Format), `unicode-normalization = "0.1"`;
@@ -382,3 +391,60 @@ abgebrochenen Neuaufbaus liegt oder Schemaversion/Sprache (`SEARCH_LANGUAGE`) ni
 (`SearchBackend`) wartet bis dahin („waiting for reindex“) und öffnet den neuen Index beim nächsten
 Versuch (alle 5 s). Unterschied: upstream baut synchron vor dem Start des Webservers; hier läuft der
 Worker schon, Suchanfragen liefern bis zum Ende des Neuaufbaus nichts.
+
+## Audit 2026-11 (package 18): changes and known differences
+
+Known differences 13–18 are deliberate deviations from upstream (security or robustness); tests in
+`src/tests_backend.rs`, `src/views.rs`, `src/db.rs`, `src/global.rs`, `src/schema.rs`, `src/routes.rs`.
+
+13. **Autocomplete decides visibility at request time (PR-231).** Upstream filters the words with the
+    owner/viewer columns stored in the index, which lag behind the database. Here, for non-superusers,
+    one query (`db::index_acl_state`) reads `paperrust_search_dirty` together with "visible now" for
+    each noted document: empty → index columns apply; rows → those documents are taken out of the
+    index filter and re-admitted only if visible per database (`backend::AclPatch::Patch`); table
+    missing, or the reader cannot be brought to the last commit → the exact set of visible root
+    documents from SQL (`AclPatch::Only`). The reader is refreshed after the database read
+    (`SearchBackend::ensure_fresh`). Cost: one extra database round trip and one read of `meta.json`
+    per autocomplete request of a non-superuser (before: no database access).
+14. **`user_can_change` in the global search (PR-235)** is the value of the detail endpoint for the
+    requesting user (no owner, own object, active superuser, `change_<model>` grant to the user or a
+    group), not upstream's context-less `owner is None`. One extra query per section with hits for
+    non-superusers (`global::granted_change_ids`, all ids at once).
+15. **Mail account secrets in the global search (PR-233)** are always masked with ten stars (as the
+    account endpoint of pl-mail); upstream prints one star per character (at least ten).
+16. **Autocomplete limits (PR-234, PR-315).** `limit` that is not a positive integer → 400
+    `Invalid limit` (upstream: 500 for a non-integer). `limit` is capped at 100
+    (`AUTOCOMPLETE_MAX_LIMIT`). The scan merges the sorted term streams of the segments and keeps a
+    heap of `limit` words (no full word vector, no full sort) and stops after 200 000 distinct terms or
+    5 000 000 posting entries (`ScanBudget::AUTOCOMPLETE`; the words found so far, in dictionary
+    order, are ranked). At most 4 autocomplete computations run at once per process
+    (`AUTOCOMPLETE_CONCURRENCY`), further requests wait. Results are unchanged below the bounds.
+17. **`more_like_id` of a document the user may not see (PR-236)** answers like a missing one:
+    403 `Invalid more_like_id` (list: text, selection filter: JSON `detail`). Upstream answers
+    `Insufficient permissions.`, which reveals that the id exists.
+18. **Schema check (PR-314).** `.index_settings.json` must carry the expected `schema_fingerprint`
+    (`schema::SCHEMA_FINGERPRINT`; replaces Known difference 1, where any value passed), and
+    `schema_matches` compares indexed/tokenizer/positions of every field in addition to name, type,
+    fast and stored. A mismatching index is not used (empty stand-in until the worker has rebuilt it;
+    pl-indexer `needs_rebuild`/`open_or_rebuild_index` now detect the same condition).
+
+L3 fast path (PR-232): the dirty list is read first, then the reader of the process is brought to the
+last index commit (`ensure_fresh`: bytes of `meta.json` compared with those of the last reload, reload on
+a difference), then the index is searched. Hit count, complete id list (`all`, selection data) and page
+therefore belong to one permission state. If the reader cannot be refreshed, the exact path applies.
+Cost: one read of the small `meta.json` per search on the fast path. `pl_indexer::dirty::drain_once_checked`
+keeps the dirty rows when the reader reload fails.
+
+Index location (PR-447): `SearchSettings::from_env` (used by `pl_indexer::IndexerConfig::from_env`)
+returns the settings registered from `pl_core::Config` (`routes::register_settings`, also done by
+`routes::backend`), otherwise derives them exactly like `pl_core::Config` (`<BASE_DIR>/data/index`,
+before: `../data/index`).
+
+## Known difference 2026-12-17: schema version 5 (tantivy 0.27 stemmer)
+
+tantivy 0.27 replaced the stemmer library rust-stemmers (an old Snowball release, also used by
+upstream's tantivy-py) with frostem (current Snowball). Some words now get other stems, so an index
+built with the old algorithm would miss documents for stemmed queries. `SCHEMA_VERSION` is therefore
+5 instead of upstream's 4: every existing index, including one taken over from paperless-ngx, is
+rebuilt once by the worker's start-up rebuild (section A2); search returns nothing until it is done.
+Switching back to paperless-ngx makes ngx rebuild its index the same way (it sees version 5 ≠ 4).

@@ -69,13 +69,14 @@ Garantie: Eine Transaktion, die vor einer anderen begonnen hat und später commi
 | Funktion | Zweck |
 |---|---|
 | `migrations::{ALL, NAME_0001, M0001_SYNC, apply}` | Migration; `ALL` ist in `pl_cli::migrate::paperrust_migrations()` registriert |
-| `installed`, `status`, `read_meta` | Zustand (`Status` serialisierbar) |
+| `installed`, `enabled`, `status`, `read_meta` | Zustand (`Status` serialisierbar); `enabled` = Erfassung eingeschaltet |
 | `sequence_once(pool, batch)` | Warteliste abarbeiten (Schleife über `paperrust_sync_sequence`) |
 | `sequencer::run(pool, SyncConfig, stop)` | Schleife: `LISTEN paperrust_sync_pending` + Intervall, stündlich Aufbewahrung |
 | `retention(pool, days)`, `rebuild`, `enable`, `disable(pool, purge)`, `reset_identity` | Verwaltung |
-| `changes(pool, after, limit, kinds) -> Page` | Feed-Seite ohne Rechtefilter (für `pl-api-v2`), REPEATABLE READ; `CursorExpired` bei `after < min_cursor` |
+| `changes(pool, after, limit, kinds) -> Page`, `changes_with_floor(pool, after, floor, limit, kinds)` | Feed-Seite ohne Rechtefilter (für `pl-api-v2`), REPEATABLE READ; `CursorExpired` bei `after < min_cursor` (außer mit gültigem Boden, `min_cursor ≤ floor ≤ obergrenze`, S-2) **oder** `after` über dem höchsten je vergebenen Wert von `paperrust_sync_seq` (Datenbank auf älteren Stand zurückgesetzt); `NotInstalled` auch bei abgeschalteter Erfassung (`manage sync disable`). `last_seq` und der `next_cursor` der **letzten** Seite (`has_more=false`) nie unter `min_cursor`; Seitenende und `has_more` richten sich nach den **gelesenen** Zeilen (`page_cut`), nicht nach den nach dem Aussortieren unbekannter Arten übrigen |
+| `last_seq(pool)` | Feed-Ende = `max(seq)`, mindestens `min_cursor` |
 | `Change::perm_changed_after(cursor)` | Regel „unsichtbar → delete“ (SYNC.md §3.2) |
-| `wait_for_changes(pool, after, timeout)` | Long-Poll-Hilfe (`LISTEN paperrust_sync`) |
+| `wait_for_changes(pool, after, timeout)` | Long-Poll-Hilfe (`LISTEN paperrust_sync`); `NotInstalled` bei abgeschalteter Erfassung |
 | `format_cursor`/`parse_cursor` | `c1.<seq>` |
 | `manage::command(pool, argv)` | `paperrust manage sync …` (eingebunden in pl-cli) |
 
@@ -116,3 +117,51 @@ Einstellungen (`SyncConfig::from_lookup`): `PAPERRUST_SYNC_SEQUENCER` (an), `PAP
 - Rechtefilter des Feeds, Einbettung der Objekte, `sync/ids`, `sync/resolve`, Long-Poll-Begrenzung
   (≤ 4 je Token) gehören zu `pl-api-v2`.
 - Arten 10/11 (share_link, workflow) noch nicht erfasst.
+- Prüfung 2026-11-29:
+  - PR-166: Bei abgeschalteter Erfassung liefern `changes`/`wait_for_changes` `NotInstalled` (über
+    `pl-server` → 503 `not_installed`); der Desktop-Client gleicht dann vollständig ab. `/server`
+    (`pl-api-v2`) lässt `sync` weg, sobald `ChangeFeed::meta()` `NotInstalled` liefert; dafür fehlt noch
+    die Prüfung `pl_sync::enabled` in `pl-server` `SyncFeed::meta()` (CROSS-REQUEST).
+  - PR-165: Feed-Ende und Bootstrap-Cursor sind nie kleiner als `min_cursor` (Zwischen-Cursor eines Bootstraps: siehe S-2, sie tragen einen Boden).
+- Lean-Prüfung 2026-12-11 (`verification/lean/PaperRustProof/Sync.lean`):
+  - S-1 (behoben): Eine Zeile unbekannter Art (von einer neueren Version geschrieben) unter den
+    `limit + 1` gelesenen ließ die Seite als letzte erscheinen; `next_cursor` sprang ans Feed-Ende,
+    die Einträge dazwischen gingen dem Client verloren. `page_cut` entscheidet jetzt über die
+    gelesenen Zeilen.
+  - S-2 (behoben 2026-12-11): PR-165 galt nur für die letzte Seite. Ein Bootstrap ohne Cursor
+    über mehrere Seiten erhielt als Zwischen-Cursor die `seq` der letzten Zeile der Seite; lag sie
+    unter `min_cursor` (lebende Einträge älter als der letzte entfernte Tombstone, oder alles nach
+    `reset_identity`), lehnte `Bounds::check` die Folgeanfrage mit `CursorExpired` ab – und ein
+    Client, der ohne Cursor neu begann, bekam denselben Cursor wieder: 410 ohne Ende.
+    **Lösung (kleinste korrekte Änderung):** Ein Seiten-Cursor unter `min_cursor` trägt den
+    `min_cursor` der ausgebenden Seite als *Boden*: `c3.<instanz>.<seq>.<boden>`
+    (`pl_domain::repo::format_feed_page_cursor`, aus derselben Momentaufnahme wie die Seite).
+    `Bounds::check(after, floor)` nimmt einen Cursor unter `min_cursor` an, solange
+    `min_cursor ≤ boden ≤ obergrenze` gilt, d. h. `min_cursor` seit der Ausgabe nicht gestiegen ist;
+    `c > obergrenze` bleibt immer 410. Neue Funktion `changes_with_floor(pool, after, floor, limit,
+    kinds)`, `changes(...)` = ohne Boden (unverändert). Keine zusätzliche Abfrage: `min_cursor` und
+    die Grenzen werden ohnehin gelesen.
+    *Warum nichts verloren geht* (Lean `Sync.lean` Abschnitt 4, `Boot.bootstrap_complete`,
+    `Boot.reach_complete`): Der Log hält eine Zeile je Objekt. Ändert sich ein Objekt, nachdem der
+    Client es erhalten hat, bekommt es eine neue Zeile mit `seq > obergrenze der damaligen Seite ≥
+    boden`; diese Zeile liegt über dem Cursor und kommt auf einer späteren Seite. Verloren ginge
+    sie nur, wenn die Retention sie (als Tombstone) vorher entfernt; die Retention setzt
+    `min_cursor` aber auf mindestens jede entfernte `seq`, also über den Boden – dann wird der
+    Cursor abgelehnt. Tombstones bis zum Boden, die die Retention ohne Anstieg von `min_cursor`
+    entfernt, gehören zu Objekten, die der Client nie (oder nur vor ihrer Löschung, dann mit
+    Tombstone über dem Boden) erhalten hat. Bewiesen: nach der letzten Seite hält der Client
+    genau den Stand des Servers.
+    *Keine Endlosschleife* (`Boot.continuation_accepted`, `Boot.refusal_needs_rise`): Ein vom
+    Server ausgegebener Cursor wird nur abgelehnt, wenn `min_cursor` seit seiner Ausgabe über den
+    Boden gestiegen ist; ein Neubeginn ohne Cursor wird immer angenommen und trägt den neuen Boden.
+    *Alte Cursor:* `c1.`/`c2.` werden genau wie bisher geprüft (Lean `checkFloor_plain`). Ein
+    bereits gespeicherter alter Zwischen-Cursor unter `min_cursor` bekommt weiterhin 410; der
+    Neubeginn ohne Cursor läuft jetzt durch. Der eigene Client behält seine Absicherung (SC-1,
+    `pl-sync-client.md`), sie greift nur noch nach einem echten Anstieg von `min_cursor`.
+  - PR-430: Obergrenze für Cursor ist der Stand der Sequenz `paperrust_sync_seq`. Erkannt wird ein
+    Rücksetzen nur, solange der Cursor des Clients über diesem Stand liegt; hat der Server nach dem
+    Rücksetzen schon wieder so viele Änderungen nummeriert, bleibt `manage sync reset-identity` nötig.
+  - PR-270: Die Begrenzung (≤ 4 wartende Aufrufe je Zugang) sitzt im Handler von `pl-api-v2`
+    (`sync.rs` `WaitPermit`): der fünfte Aufruf erhält 429 `throttled`.
+  - PR-007: Cursor tragen die Instanz (`c2.<instanz>.<seq>`, `pl_domain::repo::format_feed_cursor_for`);
+    `pl_sync::format_cursor`/`parse_cursor` (`c1.`) bleiben für die Sequenznummer allein bestehen.

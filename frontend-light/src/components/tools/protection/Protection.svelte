@@ -3,6 +3,7 @@
      Bottom: encrypted backups (target, last success, size, errors, runs, back up now).
      API: /api/x-guard/… (crates/pl-guard/src/api.rs). -->
 <script lang="ts">
+  import { withPrefix } from '../../../lib/script-prefix'
   import { onMount } from 'svelte'
   import { t } from '../../../lib/i18n'
   import { icon } from '../../common/bootstrap-icon/icon'
@@ -15,7 +16,7 @@
     type BackupOverview, type Finding, type GuardEvent, type GuardOverview,
   } from './guard-api'
 
-  const DOCS = '/rs/docs/ransomware.md'
+  const DOCS = withPrefix('/rs/docs/ransomware.md')
   const isSuperuser = $derived(!!session.data?.user?.is_superuser)
 
   let overview = $state<GuardOverview | null>(null)

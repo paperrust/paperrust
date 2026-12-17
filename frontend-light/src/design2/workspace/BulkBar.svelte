@@ -22,6 +22,7 @@
   import { bulkParameters, canBulkChangeVisibility, type VisibilityMode, type VisibilityValue } from '../lib/visibility'
   import { folders } from '../stores/folders.svelte'
   import { folderOptions } from '../api/folders'
+  import { requestBulk, type AssignMethod, type PendingBulk } from '../lib/bulk-confirm'
 
   let busy = $state(false)
   let confirmDelete = $state(false)
@@ -79,13 +80,29 @@
     run('set_permissions', bulkParameters(v, visMode === 'custom' && visMerge), t('m.visibility.bulk_done', { PH: n }))
   }
 
-  async function run(method: BulkMethod, parameters: Record<string, unknown>, done: string) {
+  // Tag / correspondent / type / storage path: ask before writing (same user setting as the classic bulk editor).
+  // Nothing is sent until "Confirm"; closing the sheet drops the change.
+  let pending = $state<PendingBulk | null>(null)
+  const askFirst = $derived(!!session.get(SETTINGS_KEYS.BULK_EDIT_CONFIRMATION_DIALOGS))
+  function assign(method: AssignMethod, parameters: Record<string, unknown>, name: string | null, done: string) {
+    pending = requestBulk(askFirst, { ids: [...ws.selected], method, parameters, done }, name, (c) => void run(c.method, c.parameters, c.done, c.ids))
+  }
+  function confirmPending() {
+    const p = pending
+    pending = null
+    if (p) void run(p.method, p.parameters, p.done, p.ids)
+  }
+  const nameOf = (m: Map<number, { name: string }>, id: number | null) => (id === null ? null : (m.get(id)?.name ?? String(id)))
+
+  async function run(method: BulkMethod, parameters: Record<string, unknown>, done: string, ids: number[] = [...ws.selected]) {
+    // The ids and the list they belong to are fixed here: selection and view can change while the request runs.
+    const list = ws.contextKey
     busy = true
     try {
-      await bulkEdit([...ws.selected], method, parameters)
+      await bulkEdit(ids, method, parameters)
       toastService.showSuccess(done)
-      if (method === 'delete') {
-        ws.removeLocal([...ws.selected])
+      if (method === 'delete' && list === ws.contextKey) {
+        ws.removeLocal(ids)
         if (ws.ctx.activeId && !ws.docs.some((d) => d.id === ws.ctx.activeId)) ws.open(null, true)
       } else await ws.reload()
     } catch (e) {
@@ -161,15 +178,15 @@
   <span class="grow"></span>
   {#if canEdit}
     <ObjectPicker variant="chip" label={t('m.workspace.add_tag')} icon="tag" options={opts(data.tags)} selected={[]} disabled={busy} id="d2-bulk-tag"
-      onchange={(_, id) => id !== null && run('add_tag', { tag: id }, t('m.workspace.tag_added_documents', { PH: n }))} />
+      onchange={(_, id) => id !== null && assign('add_tag', { tag: id }, nameOf(data.tags, id), t('m.workspace.tag_added_documents', { PH: n }))} />
     <ObjectPicker variant="chip" label={t('common.remove_tag')} icon="tag" options={opts(data.tags)} selected={[]} disabled={busy}
-      onchange={(_, id) => id !== null && run('remove_tag', { tag: id }, t('m.workspace.tag_removed_documents', { PH: n }))} />
+      onchange={(_, id) => id !== null && assign('remove_tag', { tag: id }, nameOf(data.tags, id), t('m.workspace.tag_removed_documents', { PH: n }))} />
     <ObjectPicker variant="chip" label={t('common.correspondent')} icon="person" allowNone options={opts(data.correspondents)} selected={[]} disabled={busy}
-      onchange={(_, id) => run('set_correspondent', { correspondent: id }, t('m.workspace.correspondent_set_documents', { PH: n }))} />
+      onchange={(_, id) => assign('set_correspondent', { correspondent: id }, nameOf(data.correspondents, id), t('m.workspace.correspondent_set_documents', { PH: n }))} />
     <ObjectPicker variant="chip" label={t('common.document_type')} icon="file-earmark-text" allowNone options={opts(data.documentTypes)} selected={[]} disabled={busy}
-      onchange={(_, id) => run('set_document_type', { document_type: id }, t('m.workspace.document_type_set_documents', { PH: n }))} />
+      onchange={(_, id) => assign('set_document_type', { document_type: id }, nameOf(data.documentTypes, id), t('m.workspace.document_type_set_documents', { PH: n }))} />
     <ObjectPicker variant="chip" label={t('common.storage_path')} icon="folder" allowNone options={opts(data.storagePaths)} selected={[]} disabled={busy} id="d2-bulk-path"
-      onchange={(_, id) => run('set_storage_path', { storage_path: id }, t('m.workspace.storage_path_set_documents', { PH: n }))} />
+      onchange={(_, id) => assign('set_storage_path', { storage_path: id }, nameOf(data.storagePaths, id), t('m.workspace.storage_path_set_documents', { PH: n }))} />
     {#if showFolders}
       <ObjectPicker variant="chip" label={t('m.folders.move_to')} icon="folder2" allowNone noneLabel={t('m.folders.unsorted')} options={folderOpts} selected={[]} disabled={busy} id="d2-bulk-folder"
         onchange={(_, id) => void moveTo(id)} />
@@ -251,6 +268,16 @@
     {#snippet footer()}
       <button class="d2-btn" onclick={() => (visSheet = false)}>{t('common.cancel')}</button>
       <button class="d2-btn primary" id="d2-bulk-vis-apply" disabled={!visDraft} onclick={applyVis}>{t('m.visibility.apply')}</button>
+    {/snippet}
+  </SideSheet>
+{/if}
+
+{#if pending}
+  <SideSheet title={pending.title} onclose={() => (pending = null)} width="420px">
+    <p id="d2-bulk-confirm-text">{pending.message}</p>
+    {#snippet footer()}
+      <button class="d2-btn" id="d2-bulk-confirm-cancel" onclick={() => (pending = null)}>{t('common.cancel')}</button>
+      <button class="d2-btn primary" id="d2-bulk-confirm-apply" onclick={confirmPending}>{t('common.confirm')}</button>
     {/snippet}
   </SideSheet>
 {/if}

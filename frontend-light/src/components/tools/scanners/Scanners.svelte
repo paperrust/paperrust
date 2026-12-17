@@ -3,6 +3,7 @@
      Bottom: devices for SMTP reception (create token – shown only once –, revoke, delete).
      API: /api/x-scan/… (crates/pl-scan/src/api.rs). -->
 <script lang="ts">
+  import { withPrefix } from '../../../lib/script-prefix'
   import { onMount } from 'svelte'
   import { t } from '../../../lib/i18n'
   import { icon } from '../../common/bootstrap-icon/icon'
@@ -13,11 +14,11 @@
   import ConfirmButton from '../../common/confirm-button/ConfirmButton.svelte'
   import { toastService } from '../../../stores/toasts.svelte'
   import {
-    addScanner, createDevice, deleteDevice, deleteScanner, discover, fieldMessage, listDevices, listScanners, renameScanner, revokeDevice, smtpHost,
+    acceptCertificate, addScanner, createDevice, deleteDevice, deleteScanner, discover, ERROR_KEYS, errorCode, fieldMessage, formatFingerprint, listDevices, listScanners, renameScanner, revokeDevice, smtpHost, usesHttps,
     type Device, type Found, type Scanner, type SmtpInfo,
   } from '../scan/scan-api'
 
-  const DOCS = '/rs/docs/scanner.md'
+  const DOCS = withPrefix('/rs/docs/scanner.md')
   const isSuperuser = $derived(!!session.data?.user?.is_superuser)
 
   let scanners = $state<Scanner[]>([])
@@ -118,6 +119,18 @@
     }
   }
 
+  /** Trust the certificate the device presents now (new device certificate, or a scanner added before certificates were bound). */
+  async function confirmCertificate(s: Scanner) {
+    try {
+      await acceptCertificate(s.id)
+      toastService.showSuccess(t('scanners.cert_confirmed', { PH: s.name }))
+      await loadScanners()
+    } catch (e) {
+      const code = errorCode(e)
+      toastService.showError(code in ERROR_KEYS ? t(ERROR_KEYS[code]) : fieldMessage(e), e)
+    }
+  }
+
   async function removeScanner(s: Scanner) {
     try {
       await deleteScanner(s.id)
@@ -199,7 +212,17 @@
             <div class="me-auto">
               <div class="fw-semibold">{s.name}</div>
               <div class="small text-muted">{s.model ?? ''} <code class="ms-1">{s.base_url}</code></div>
+              {#if usesHttps(s)}
+                {#if s.tls_fingerprint}
+                  <div class="small text-muted" data-testid="scanner-cert">{t('scanners.cert_fingerprint')} <code class="text-break">{formatFingerprint(s.tls_fingerprint)}</code></div>
+                {:else}
+                  <div class="small text-warning-emphasis" data-testid="scanner-cert-missing">{t('scanners.cert_unconfirmed')}</div>
+                {/if}
+              {/if}
             </div>
+            {#if usesHttps(s)}
+              <pngx-confirm-button title={t('scanners.confirm_certificate_help')}><ConfirmButton label={t('scanners.confirm_certificate')} buttonClasses="btn-sm btn-outline-secondary" onconfirm={() => confirmCertificate(s)} /></pngx-confirm-button>
+            {/if}
             <button class="btn btn-sm btn-outline-secondary" type="button" onclick={() => { editing = s.id; editName = s.name }}>{t('scanners.rename')}</button>
             <pngx-confirm-button><ConfirmButton label={t('scanners.remove')} buttonClasses="btn-sm btn-outline-danger" onconfirm={() => removeScanner(s)} /></pngx-confirm-button>
           {/if}
@@ -276,7 +299,7 @@
     {:else}
       <div class="alert alert-light border small">
         <div>{t('scanners.smtp_on', { PH: smtpHost(smtp, host) })}</div>
-        {#if !smtp.tls}<div class="text-warning-emphasis mt-1">{t('scanners.smtp_no_tls')}</div>{/if}
+        {#if !smtp.tls}<div class="text-warning-emphasis mt-1">{t('scanners.smtp_no_tls')}</div>{:else if smtp.allow_plaintext}<div class="text-warning-emphasis mt-1">{t('scanners.smtp_plaintext_allowed')}</div>{/if}
       </div>
     {/if}
   {/if}

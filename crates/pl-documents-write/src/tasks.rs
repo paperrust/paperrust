@@ -61,10 +61,14 @@ async fn bulk_delete_inner(state: &AppState, doc_ids: &[i64], log: LogCtx) -> Re
     delete_ids.sort_unstable();
     delete_ids.dedup();
 
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let ex = ExecCtx { log, media: MediaCfg::from_config(&state.live_config()) };
-    crate::bulk_edit::execute(&mut tx, doc_ids, &Params::Delete, &ex).await.map_err(|e| format!("{e:?}"))?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+    // `txscope::run`: files renamed by the cascade's saves follow this transaction (audit PR-215)
+    crate::txscope::run(&ex.media.media_lock, async {
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        crate::bulk_edit::execute(&mut tx, doc_ids, &Params::Delete, &ex).await.map_err(|e| format!("{e:?}"))?;
+        tx.commit().await.map_err(|e| e.to_string())
+    })
+    .await?;
     crate::index::remove(state, &delete_ids).await;
     if let Some(bus) = state.service::<pl_queue::EventBus>() {
         pl_queue::events::DocumentsStatusManager::new(bus).send_documents_deleted(delete_ids.clone());
@@ -123,11 +127,18 @@ async fn empty_trash_inner(state: &AppState, doc_ids: Option<&[i64]>) -> Result<
         .fetch_one(pool)
         .await
         .map_err(|e| e.to_string())?;
+    let media = MediaCfg::from_config(&state.live_config());
+    // Audit PR-216: file removals whose process died after the commit of an earlier run
+    if let Err(e) = crate::file_cleanup::replay_pending(pool, &media).await {
+        tracing::warn!(target: "paperless.tasks", "Pending file cleanup could not be finished: {e}");
+    }
+    // Audit PR-216: delete the rows, COMMIT, and only then remove the media files. A failed
+    // commit (or an error at a later document) rolls everything back with all files still in
+    // place, so the documents stay restorable from the trash.
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    crate::softdelete::empty_trash(&mut tx, &worker_log(state), &MediaCfg::from_config(&state.live_config()), &selected)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
+    let emptied = crate::softdelete::empty_trash_rows(&mut tx, &worker_log(state), &selected).await.map_err(|e| format!("{e:?}"))?;
     tx.commit().await.map_err(|e| e.to_string())?;
+    emptied.remove_files(pool, &media).await;
     let n = usize::try_from(count).unwrap_or(0);
     tracing::info!(target: "paperless.tasks", "Deleted {n} documents from trash");
     Ok(n)

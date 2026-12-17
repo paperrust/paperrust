@@ -115,7 +115,7 @@ async fn represent_one(db: &PgPool, user: &MailUser, info: &ReqInfo, r: &RuleRow
 
 async fn fetch(db: &PgPool, id: i32) -> ApiResult<Option<RuleRow>> {
     let sql = format!("SELECT {COLS} FROM paperless_mail_mailrule r WHERE r.id = $1");
-    Ok(sqlx::query_as(&sql).bind(id).fetch_optional(db).await?)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(id).fetch_optional(db).await?)
 }
 
 async fn get_object(db: &PgPool, user: &MailUser, method: &Method, raw_pk: &str) -> ApiResult<RuleRow> {
@@ -202,14 +202,14 @@ fn field<T>(
 }
 
 /// FK field against a table without restriction (`CorrespondentField`, `DocumentTypeField`).
-async fn fk_field(db: &PgPool, e: &mut Errors, data: &Map<String, Value>, name: &str, table: &str, partial: bool) -> Got<Option<i32>> {
+async fn fk_field(db: &mut sqlx::PgConnection, e: &mut Errors, data: &Map<String, Value>, name: &str, table: &str, partial: bool) -> Got<Option<i32>> {
     match drf::empty_values::<i32>(drf::raw_related(data, name), OPTIONAL_NULL, partial, None) {
         Err(fe) => {
             e.add(name, fe);
             Got::Skip
         }
         Ok(Err(g)) => g,
-        Ok(Ok(v)) => match perms::resolve_pk(db, table, v).await {
+        Ok(Ok(v)) => match perms::resolve_pk_on(db, table, v).await {
             Ok(id) => Got::Set(Some(id)),
             Err(fe) => {
                 e.add(name, fe);
@@ -219,7 +219,7 @@ async fn fk_field(db: &PgPool, e: &mut Errors, data: &Map<String, Value>, name: 
     }
 }
 
-async fn unowned_name_exists(db: &PgPool, name: &str, exclude: Option<i32>) -> ApiResult<bool> {
+async fn unowned_name_exists(db: &mut sqlx::PgConnection, name: &str, exclude: Option<i32>) -> ApiResult<bool> {
     let row: Option<(i32,)> = sqlx::query_as(
         "SELECT 1 FROM paperless_mail_mailrule WHERE owner_id IS NULL AND name = $1 \
          AND ($2::int IS NULL OR id <> $2) LIMIT 1",
@@ -231,7 +231,7 @@ async fn unowned_name_exists(db: &PgPool, name: &str, exclude: Option<i32>) -> A
     Ok(row.is_some())
 }
 
-async fn owner_name_exists(db: &PgPool, owner: Option<i32>, name: &str, exclude: Option<i32>) -> ApiResult<bool> {
+async fn owner_name_exists(db: &mut sqlx::PgConnection, owner: Option<i32>, name: &str, exclude: Option<i32>) -> ApiResult<bool> {
     let row: Option<(i32,)> = sqlx::query_as(
         "SELECT 1 FROM paperless_mail_mailrule WHERE owner_id IS NOT DISTINCT FROM $1 AND name = $2 \
          AND ($3::int IS NULL OR id <> $3) LIMIT 1",
@@ -244,9 +244,33 @@ async fn owner_name_exists(db: &PgPool, owner: Option<i32>, name: &str, exclude:
     Ok(row.is_some())
 }
 
+/// PaperRust: text that ends up in an IMAP command (folder, search filters, action parameter)
+/// must not carry control characters. A line break would end the command and start another one
+/// with the rights of the mail account (upstream passes the value on unchecked).
+fn imap_text(v: &Value, o: drf::CharOpts) -> Result<String, drf::FieldError> {
+    let s = drf::char_field(v, o)?;
+    if s.chars().any(char::is_control) {
+        return Err(drf::err("Control characters are not allowed."));
+    }
+    Ok(s)
+}
+
 /// `MailRuleSerializer(...).is_valid()` incl. object validation.
 pub async fn validate(
     db: &PgPool,
+    user: &MailUser,
+    data: &Map<String, Value>,
+    partial: bool,
+    instance: Option<&RuleRow>,
+) -> ApiResult<RuleInput> {
+    let mut conn = db.acquire().await?;
+    validate_on(&mut conn, user, data, partial, instance).await
+}
+
+/// [`validate`] with every lookup on `conn` (PR-009): a caller that already holds a transaction
+/// validates through it and needs no second pool connection.
+pub async fn validate_on(
+    conn: &mut sqlx::PgConnection,
     user: &MailUser,
     data: &Map<String, Value>,
     partial: bool,
@@ -270,7 +294,7 @@ pub async fn validate(
             Ok(CharConv::Blank) => Got::Set(String::new()),
             Ok(CharConv::Value(s)) => {
                 let mut errs = Vec::new();
-                if unowned_name_exists(db, &s, inst_id).await? {
+                if unowned_name_exists(&mut *conn, &s, inst_id).await? {
                     errs.push(json!("mail rule with this name already exists."));
                 }
                 errs.extend(drf::char_validators(&s, Some(256)));
@@ -301,16 +325,16 @@ pub async fn validate(
                 Got::Skip
             }
             Ok(drf::PkLookup::Id(id)) => {
-                let ok = perms::permitted_among(db, user, MAIL_ACCOUNT, "change_mailaccount", &[id]).await?;
+                let ok = perms::permitted_among_on(&mut *conn, user, MAIL_ACCOUNT, "change_mailaccount", &[id]).await?;
                 if !ok.contains(&id) {
                     e.add("account", drf::pk_does_not_exist(v));
                     Got::Skip
                 } else {
                     let owner: Option<(Option<i32>,)> =
-                        sqlx::query_as("SELECT owner_id FROM paperless_mail_mailaccount WHERE id = $1").bind(id).fetch_optional(db).await?;
-                    let ct = perms::content_type_id(db, MAIL_ACCOUNT).await?;
+                        sqlx::query_as("SELECT owner_id FROM paperless_mail_mailaccount WHERE id = $1").bind(id).fetch_optional(&mut *conn).await?;
+                    let ct = perms::content_type_id_on(&mut *conn, MAIL_ACCOUNT).await?;
                     let owner = owner.and_then(|o| o.0);
-                    if !perms::has_perms_owner_aware(db, user, "change_mailaccount", ct, id, owner).await? {
+                    if !perms::has_perms_owner_aware_on(&mut *conn, user, "change_mailaccount", ct, id, owner).await? {
                         return Err(ApiError::detail(StatusCode::FORBIDDEN, "Insufficient permissions."));
                     }
                     Got::Set(id)
@@ -320,11 +344,10 @@ pub async fn validate(
     };
 
     let enabled = nn(field(&mut e, data, "enabled", OPTIONAL, partial, None, drf::boolean_field));
-    let folder = nn(field(&mut e, data, "folder", OPTIONAL, partial, None, |v| {
-        drf::char_field(v, drf::CharOpts { allow_blank: false, max_length: Some(256) })
-    }));
+    let folder =
+        nn(field(&mut e, data, "folder", OPTIONAL, partial, None, |v| imap_text(v, drf::CharOpts { allow_blank: false, max_length: Some(256) })));
     let filter_opts = drf::CharOpts { allow_blank: true, max_length: Some(256) };
-    let filters = FILTER_FIELDS.map(|f| field(&mut e, data, f, OPTIONAL_NULL, partial, None, |v| drf::char_field(v, filter_opts)));
+    let filters = FILTER_FIELDS.map(|f| field(&mut e, data, f, OPTIONAL_NULL, partial, None, |v| imap_text(v, filter_opts)));
     let maximum_age = nn(field(&mut e, data, "maximum_age", OPTIONAL, partial, None, |v| {
         let n = drf::integer_field(v, Some(0), Some(32767))?;
         // validate_maximum_age
@@ -336,7 +359,7 @@ pub async fn validate(
     let action = nn(field(&mut e, data, "action", OPTIONAL, partial, None, |v| drf::choice_field(v, &[1, 2, 3, 4, 5])));
     // action_parameter: CharField(allow_null=True, required=False, default="")
     let action_parameter = field(&mut e, data, "action_parameter", OPTIONAL_NULL, partial, Some(String::new()), |v| {
-        drf::char_field(v, drf::CharOpts { allow_blank: false, max_length: None })
+        imap_text(v, drf::CharOpts { allow_blank: false, max_length: None })
     });
     let assign_title_from = nn(field(&mut e, data, "assign_title_from", OPTIONAL, partial, None, |v| drf::choice_field(v, &[1, 2, 3])));
     // assign_tags: ManyRelatedField(TagsField)
@@ -353,7 +376,7 @@ pub async fn validate(
             }
             Ok(items) => {
                 // Element null → PrimaryKeyRelatedField.to_internal_value(None) → queryset.get(pk=None)
-                match perms::resolve_pks(db, "documents_tag", &items).await {
+                match perms::resolve_pks_on(&mut *conn, "documents_tag", &items).await {
                     Err(fe) => {
                         e.add("assign_tags", fe);
                         Got::Skip
@@ -365,8 +388,8 @@ pub async fn validate(
     };
     let assign_correspondent_from =
         nn(field(&mut e, data, "assign_correspondent_from", OPTIONAL, partial, None, |v| drf::choice_field(v, &[1, 2, 3, 4])));
-    let assign_correspondent = fk_field(db, &mut e, data, "assign_correspondent", "documents_correspondent", partial).await;
-    let assign_document_type = fk_field(db, &mut e, data, "assign_document_type", "documents_documenttype", partial).await;
+    let assign_correspondent = fk_field(&mut *conn, &mut e, data, "assign_correspondent", "documents_correspondent", partial).await;
+    let assign_document_type = fk_field(&mut *conn, &mut e, data, "assign_document_type", "documents_documenttype", partial).await;
     let assign_owner_from_rule = nn(field(&mut e, data, "assign_owner_from_rule", OPTIONAL, partial, None, drf::boolean_field));
     let order = nn(field(&mut e, data, "order", OPTIONAL, partial, None, |v| drf::integer_field(v, None, None)));
     let attachment_type = nn(field(&mut e, data, "attachment_type", OPTIONAL, partial, None, |v| drf::choice_field(v, &[1, 2])));
@@ -386,7 +409,7 @@ pub async fn validate(
             }
         }
         Ok(Err(g)) => g,
-        Ok(Ok(v)) => match perms::resolve_user_pk(db, v).await {
+        Ok(Ok(v)) => match perms::resolve_user_pk_on(&mut *conn, v).await {
             Ok(id) => Got::Set(Some(id)),
             Err(fe) => {
                 e.add("owner", fe);
@@ -394,7 +417,7 @@ pub async fn validate(
             }
         },
     };
-    let set_permissions = crate::util::set_permissions_field(db, &mut e, data, partial).await;
+    let set_permissions = crate::util::set_permissions_field_on(&mut *conn, &mut e, data, partial).await;
     let stop_processing = nn(field(&mut e, data, "stop_processing", OPTIONAL, partial, None, drf::boolean_field));
 
     if !e.is_empty() {
@@ -440,7 +463,7 @@ pub async fn validate(
     if !checked.is_empty()
         && checked.iter().all(Option::is_some)
         && let Some(n) = &u_name
-        && owner_name_exists(db, u_owner, n, inst_id).await?
+        && owner_name_exists(&mut *conn, u_owner, n, inst_id).await?
     {
         return Err(ApiError::bad_request(json!({
             "non_field_errors": ["The fields name, owner must make a unique set."]
@@ -670,7 +693,9 @@ pub async fn render(db: &PgPool, user: &MailUser, full_perms: bool, r: &RuleRow)
 /// The caller checks the model permission ([`perms::require_model_perm`]).
 pub async fn save_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    db: &PgPool,
+    // PR-009: unused. Every read goes through `tx`, so the caller's transaction is the only
+    // connection this function needs. The parameter stays for the existing callers.
+    _db: &PgPool,
     user: &MailUser,
     data: &Map<String, Value>,
     existing: Option<RuleRow>,
@@ -678,7 +703,7 @@ pub async fn save_in(
 ) -> ApiResult<RuleRow> {
     match existing {
         None => {
-            let inp = validate(db, user, data, false, None).await?;
+            let inp = validate_on(tx, user, data, false, None).await?;
             let Got::Set(account_id) = inp.account else {
                 return Err(ApiError::internal("account missing after validation"));
             };
@@ -688,12 +713,12 @@ pub async fn save_in(
             if !data.contains_key("owner") {
                 row.owner_id = Some(user.id);
             }
-            if owner_name_exists(db, row.owner_id, &row.name, None).await? {
+            if owner_name_exists(tx, row.owner_id, &row.name, None).await? {
                 return Err(unique_together_error());
             }
             let placeholders = (1..=24).map(|i| format!("${i}")).collect::<Vec<_>>().join(", ");
             let sql = format!("INSERT INTO paperless_mail_mailrule ({WRITE_COLS}) VALUES ({placeholders}) RETURNING id");
-            let (id,): (i32,) = bind_row!(sqlx::query_as(&sql), row).fetch_one(&mut **tx).await?;
+            let (id,): (i32,) = bind_row!(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), row).fetch_one(&mut **tx).await?;
             row.id = id;
             if let Got::Set(sp) = &inp.set_permissions {
                 perms::apply_set_permissions(tx, MAIL_RULE, id, sp).await?;
@@ -706,7 +731,7 @@ pub async fn save_in(
             Ok(row)
         }
         Some(mut row) => {
-            let inp = validate(db, user, data, partial, Some(&row)).await?;
+            let inp = validate_on(tx, user, data, partial, Some(&row)).await?;
             // OwnedObjectSerializer.update
             let owner_changes = matches!(&inp.owner, Got::Set(o) if *o != row.owner_id);
             let has_sp = matches!(inp.set_permissions, Got::Set(_));
@@ -722,14 +747,14 @@ pub async fn save_in(
                     Got::Set(n) => n.clone(),
                     Got::Skip => row.name.clone(),
                 };
-                if owner_name_exists(db, *owner, &name, Some(row.id)).await? {
+                if owner_name_exists(tx, *owner, &name, Some(row.id)).await? {
                     return Err(unique_together_error());
                 }
             }
             apply(&mut row, &inp)?;
             let sets = WRITE_COLS.split(", ").enumerate().map(|(i, c)| format!("{} = ${}", c.trim(), i + 2)).collect::<Vec<_>>().join(", ");
             let sql = format!("UPDATE paperless_mail_mailrule SET {sets} WHERE id = $1");
-            bind_row!(sqlx::query(&sql).bind(row.id), row).execute(&mut **tx).await?;
+            bind_row!(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(row.id), row).execute(&mut **tx).await?;
             if let Got::Set(tags) = &inp.assign_tags {
                 set_tags_in(tx, row.id, tags).await?;
             }
@@ -747,17 +772,17 @@ async fn list(State(st): State<AppState>, info: ReqInfo, user: MailUser) -> ApiR
     let ct = perms::content_type_id(db, MAIL_RULE).await?;
     let (cond, binds) = crate::util::visible_where(&user, "r", MAIL_RULE, 1);
     let count_sql = format!("SELECT COUNT(*) FROM paperless_mail_mailrule r WHERE {cond}");
-    let count: (i64,) = crate::util::bind_vis(sqlx::query_as(&count_sql), &user, binds, MAIL_RULE, ct).fetch_one(db).await?;
+    let count: (i64,) = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*count_sql)), &user, binds, MAIL_RULE, ct).fetch_one(db).await?;
     let page = listing::paginate(&info, count.0)?;
     let sql = format!(
         "SELECT {COLS} FROM paperless_mail_mailrule r WHERE {cond} ORDER BY r.\"order\" ASC LIMIT {} OFFSET {}",
         page.size,
         page.offset()
     );
-    let rows: Vec<RuleRow> = crate::util::bind_vis(sqlx::query_as(&sql), &user, binds, MAIL_RULE, ct).fetch_all(db).await?;
+    let rows: Vec<RuleRow> = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_RULE, ct).fetch_all(db).await?;
     let all_ids = if info.api_version < 10 {
         let sql = format!("SELECT r.id FROM paperless_mail_mailrule r WHERE {cond} ORDER BY r.\"order\" ASC");
-        let ids: Vec<(i32,)> = crate::util::bind_vis(sqlx::query_as(&sql), &user, binds, MAIL_RULE, ct).fetch_all(db).await?;
+        let ids: Vec<(i32,)> = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_RULE, ct).fetch_all(db).await?;
         Some(ids.into_iter().map(|r| r.0).collect())
     } else {
         None
@@ -859,7 +884,7 @@ pub(crate) const RULE_DELETE_SQL: &[&str] = &[
 /// Runs [`RULE_DELETE_SQL`] in the caller's transaction.
 pub async fn delete_rule_cascade(conn: &mut sqlx::PgConnection, rule_id: i32) -> Result<(), sqlx::Error> {
     for sql in RULE_DELETE_SQL {
-        sqlx::query(sql).bind(rule_id).execute(&mut *conn).await?;
+        sqlx::query(*sql).bind(rule_id).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -929,5 +954,17 @@ mod tests {
         let del = RULE_DELETE_SQL.iter().position(|s| s.starts_with("DELETE FROM paperless_mail_mailrule WHERE")).expect("rule delete");
         assert!(upd < del);
         assert_eq!(del, RULE_DELETE_SQL.len() - 1);
+    }
+
+    /// PR-062: rule text that goes into IMAP commands is refused at the API when it carries
+    /// control characters (line breaks would start a second command).
+    #[test]
+    fn imap_text_refuses_control_characters() {
+        use serde_json::json;
+        let o = || super::drf::CharOpts { allow_blank: true, max_length: Some(256) };
+        assert_eq!(super::imap_text(&json!("INBOX/Rechnungen äö"), o()), Ok("INBOX/Rechnungen äö".to_string()));
+        for bad in ["a\r\nPLRS9 DELETE INBOX", "a\nb", "tab\there", "bell\u{7}", "nel\u{85}x"] {
+            assert_eq!(super::imap_text(&json!(bad), o()), Err(json!(["Control characters are not allowed."])), "{bad:?}");
+        }
     }
 }

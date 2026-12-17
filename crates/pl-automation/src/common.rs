@@ -122,7 +122,7 @@ pub async fn permitted_docs(conn: &mut PgConnection, user: &User, perm: &str, id
         .and_where(Expr::col(Alias::new("id")).is_in(ids.iter().filter_map(|i| i32::try_from(*i).ok())))
         .and_where(Expr::col(Alias::new("id")).in_subquery(sub))
         .build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(&mut *conn).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         out.push(i64::from(r.try_get::<i32, _>(0)?));
@@ -158,7 +158,7 @@ pub async fn latest_visible_docs(conn: &mut PgConnection, user: &User, limit: u6
         .order_by(Alias::new("id"), Order::Desc)
         .limit(limit)
         .build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(&mut *conn).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         out.push(i64::from(r.try_get::<i32, _>(0)?));
@@ -252,7 +252,7 @@ impl Names {
                 }
             }
             let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-            for r in sqlx::query_with(&sql, values).fetch_all(&mut *conn).await? {
+            for r in sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await? {
                 self.got.insert((k, i64::from(r.try_get::<i32, _>(0)?)), r.try_get(1)?);
             }
         }

@@ -74,6 +74,8 @@ die schon in der Oberfläche gepflegt werden (Abschnitt 1.18).
 | `DB_TIMEOUT` | Verbindungs-Timeout | int s | – | E | S | nein | C |
 | `PAPERRUST_DB_MAX_CONNECTIONS` | Poolgröße ohne `DB_POOLSIZE` | int | 10 | E | S | nein | C |
 | `PAPERRUST_DB_ACQUIRE_TIMEOUT` | Wartezeit auf eine freie DB-Verbindung (s), Vorrang vor `DB_TIMEOUT` (tests/stress/BEFUNDE.md B2) | int ≥ 1 | 30 (sqlx) | E | S | nein | C |
+| `PAPERRUST_DB_STATEMENT_TIMEOUT` | Höchstdauer einer SQL-Anweisung (s), 0 = aus; als `statement_timeout` beim Verbindungsaufbau gesetzt, gilt für alle Pool-Verbindungen inkl. Hintergrundarbeit (DoS-Audit 2026-12) | int ≥ 0 | 0 | E | S | nein | C |
+| `PAPERRUST_DB_IDLE_IN_TRANSACTION_TIMEOUT` | Höchstdauer einer untätigen offenen Transaktion (s), 0 = aus; `idle_in_transaction_session_timeout` (DoS-Audit 2026-12) | int ≥ 0 | 0 | E | S | nein | C |
 | `PAPERRUST_DB_LONGPOLL_CONNECTIONS` | eigene DB-Verbindungen (Nebenpool) für wartende Sync-Clients (Long-Poll, B2) | int ≥ 1 | 8 | E | S | nein | C |
 | `PAPERRUST_DB_REQUIRE_AUTH` | erlaubte DB-Anmeldeverfahren | z. B. `scram-sha-256` | keine Prüfung | E, DE | S | nein | D |
 | `SECRET_KEY` | Django-/Sitzungs-Schlüssel, Basis der Settings-Verschlüsselung | str ≠ `change-me` | – (Pflicht) | E, DT | S | ja | C |
@@ -89,7 +91,9 @@ die schon in der Oberfläche gepflegt werden (Abschnitt 1.18).
 | `DEBUG` | Debug-Modus (Django) | bool | no | E | S | nein | D |
 | `DB_READ_CACHE_ENABLED` | Django-Lesecache (cachalot) | bool | no | E | – | nein | X |
 | `READ_CACHE_TTL` | dessen TTL | int s | 3600 | E | – | nein | X |
-| `READ_CACHE_REDIS_URL` | dessen Redis | URL | = `REDIS` | E | – | nein | X |
+| `READ_CACHE_REDIS_URL` | dessen Redis | URL | = `REDIS` | E | – | ja¹ | X |
+| `PAPERRUST_SETTINGS_PASSPHRASE` | Passphrase für `manage settings export`/`import` (statt `--passphrase-file`; nur für den Aufruf der Kommandozeile, §2.7) | str | – | E | L | ja | D |
+| `PAPERRUST_OLD_SECRET_KEY` | früherer `SECRET_KEY` für `manage settings rekey` (statt `--old-secret-key-file`; nur für den Aufruf der Kommandozeile, §2.3) | str | – | E | L | ja | D |
 | `CACHE_BACKEND` | Django-Cache-Klasse; `…RedisCache`/`…DatabaseCache` → wie `PAPERRUST_CACHE=postgres` (Redis wird nie verbunden) | Python-Pfad | – | E, DE | – | nein | X |
 | `CHANNELS_BACKEND` | Django-Channels-Klasse | Python-Pfad | RedisPubSub | E | – | nein | X |
 | `APPS` | zusätzliche Django-Apps | Liste | – | E | – | nein | X |
@@ -128,12 +132,17 @@ die schon in der Oberfläche gepflegt werden (Abschnitt 1.18).
 | `WEBSERVER_WORKERS` | granian-Prozesse | int | 1 | DI | – | nein | X |
 | `PAPERRUST_DJANGO_URL` | entfernt: Weiterleitung an Django gibt es nicht mehr (gesetzt → Warnung beim Start) | – | – | E | – | nein | X |
 | `PAPERRUST_STOP_ON_STDIN_EOF` | Ende bei stdin-EOF (Supervisor) | bool | no | E (Supervisor) | S | nein | C |
+| `PAPERRUST_MAX_CONNECTIONS` | gleichzeitig offene Verbindungen (auch WebSockets und wartende Abfragen). Jede Verbindung wird angenommen und geprüft; über der Grenze bekommt sie kurz `503` (`Retry-After: 1`) und wird geschlossen. 8 Plätze bleiben lokalen Aufrufen (Loopback) vorbehalten, damit `/__rs/health` immer durchkommt. Werte unter 16 zählen als 16, ungültige als Standard; „unbegrenzt“ gibt es nicht | int ≥ 1 | 2048 | E | S | nein | B |
+| `PAPERRUST_MAX_CONNECTIONS_PER_IP` | offene Verbindungen je Client-Adresse (IPv6 je /64-Netz); darüber `503` und Schließen. Loopback und `TRUSTED_PROXIES` sind ausgenommen (ein Reverse-Proxy hält viele Verbindungen von einer Adresse). 0 = keine Grenze, ungültig → Standard | int ≥ 0 | 128 | E | S | nein | B |
+| `PAPERRUST_MAX_REQUESTS_IN_FLIGHT` | gleichzeitig bearbeitete Anfragen (HTTP/2 bündelt viele je Verbindung); darüber sofort `503` mit `Retry-After: 1`, keine Warteschlange. Schreibende Anfragen zählen, bis ihr Handler fertig ist, auch wenn der Client schon weg ist. Lokales `/__rs/health` zählt nicht. Werte unter 16 zählen als 16 | int ≥ 1 | 512 | E | S | nein | B |
+| `PAPERRUST_BODY_MIN_RATE` | Mindest-Durchschnittsrate eines Anfrage-Körpers in Bytes/s: jeder Körper hat mindestens 60 s, danach Größe ÷ Rate (gepufferte Körper: angegebene Länge; Uploads: ab dem ersten Lesen, nach empfangener Menge). Langsamere Clients bekommen 408 bzw. einen Lesefehler. 0 = nur die Pause-Grenze von 60 s je Stück | int Bytes/s ≥ 0 | 16384 | E | S | nein | B |
 | `FORCE_SCRIPT_NAME` | Unterpfad hinter Proxy | `/pfad` | – | E | S | nein | C |
 | `URL` | öffentliche Adresse (CSRF, Links, OAuth) | URL | – | E, DE | S | nein | B |
 | `ALLOWED_HOSTS` | erlaubte Host-Köpfe | Liste | `*` | E, DE | L | nein | B |
 | `CSRF_TRUSTED_ORIGINS` | vertrauenswürdige Origins | Liste URL | – | E | L | nein | B |
 | `CORS_ALLOWED_HOSTS` | CORS-Origins | Liste URL | http://localhost:8000 | E | L | nein | B |
 | `COOKIE_PREFIX` | Präfix Sitzungs-/CSRF-Cookie | str | "" | E | S | nein | B |
+| `PAPERRUST_COOKIE_SECURE` | Cookies der Anmelde- und Kontoseiten (Sitzung, CSRF, Meldungen) mit `Secure`-Attribut, also nur über HTTPS (pl-accounts) | bool | false | E | S | nein | D |
 | `SESSION_COOKIE_AGE` | Sitzungsdauer | s | 1 814 400 (3 Wochen) | E | L | nein | A |
 | `LOGOUT_REDIRECT_URL` | Ziel nach Abmeldung | URL | /accounts/login/?loggedout=1 | E | L | nein | A |
 | `STATIC_URL` | URL statischer Dateien | URL | BASE_URL+static/ | E | – | nein | X |
@@ -155,9 +164,10 @@ die schon in der Oberfläche gepflegt werden (Abschnitt 1.18).
 | `PAPERRUST_SMTP_INTAKE_MAX_MB` | SMTP-Empfang: größte Nachricht | MB 1–1024 | 50 | E | S | nein | B |
 | `PAPERRUST_SMTP_INTAKE_ALLOWED_IPS` | SMTP-Empfang: erlaubte Absender (IP/CIDR, Komma/Leerzeichen); leer = alle | Liste IP/CIDR | – | E | S | nein | B |
 | `PAPERRUST_SMTP_INTAKE_RATE_PER_MINUTE` | SMTP-Empfang: Nachrichten je Minute und Gerät | int 1–10000 | 30 | E | S | nein | B |
-| `PAPERRUST_SMTP_INTAKE_REQUIRE_TLS` | SMTP-Empfang: Anmeldung erst nach STARTTLS (braucht Zertifikat) | `on`/`off` | off | E | S | nein | B |
+| `PAPERRUST_SMTP_INTAKE_REQUIRE_TLS` | SMTP-Empfang: Anmeldung erst nach STARTTLS (braucht Zertifikat). An einer Netzadresse (alles außer Loopback) gilt das immer, außer mit `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT` | `on`/`off` | off | E | S | nein | B |
+| `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT` | SMTP-Empfang: an einer Netzadresse Geräte-Token und Dokumente auch unverschlüsselt annehmen (alte Geräte im vertrauenswürdigen LAN). Ohne diesen Schalter und ohne Zertifikat startet der Empfang dort nicht | `on`/`off` | off | E | S | nein | B |
 | `PAPERRUST_SMTP_INTAKE_IMPLICIT_TLS` | SMTP-Empfang: direktes TLS ab dem ersten Byte (SMTPS, üblich Port 465) statt STARTTLS (braucht Zertifikat) | `on`/`off` | off | E | S | nein | B |
-| `PAPERRUST_SMTP_INTAKE_TLS_CERT` / `_TLS_KEY` | SMTP-Empfang: Zertifikat und Schlüssel (PEM) für STARTTLS; ohne = nur im vertrauenswürdigen LAN | Pfad | – | E | S | nein | D |
+| `PAPERRUST_SMTP_INTAKE_TLS_CERT` / `_TLS_KEY` | SMTP-Empfang: Zertifikat und Schlüssel (PEM) für STARTTLS; ohne beide lauscht der Empfang nur auf Loopback oder mit `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT=on` | Pfad | – | E | S | nein | D |
 
 ### 1.4 Anmeldung, Konten, SSO/OIDC, Remote-User
 
@@ -171,6 +181,7 @@ die schon in der Oberfläche gepflegt werden (Abschnitt 1.18).
 | `ACCOUNT_SESSION_REMEMBER` | „angemeldet bleiben“ | bool | true | E | L | nein | A |
 | `SOCIALACCOUNT_PROVIDERS` | OIDC/OAuth-Anbieter inkl. Client-Secrets | JSON | {} | E | S | ja | B |
 | `SOCIALACCOUNT_ALLOW_SIGNUPS` | Registrierung über SSO | bool | yes | E | L | nein | A |
+| `PAPERRUST_SOCIALACCOUNT_ALLOW_INSECURE_HTTP` | SSO-Anbieter (Discovery, Token, Userinfo/Profil) auch über `http://` zulassen; sonst nur `https://` oder dieser Rechner (Loopback, `localhost`) | bool | false | E | S | nein | D |
 | `SOCIAL_AUTO_SIGNUP` | SSO-Konto ohne Formular anlegen | bool | no | E | L | nein | A |
 | `SOCIAL_ACCOUNT_DEFAULT_GROUPS` | Gruppen neuer SSO-Nutzer | Liste | – | E | L | nein | A |
 | `SOCIAL_ACCOUNT_SYNC_GROUPS` | Gruppen aus Claim abgleichen | bool | no | E | L | nein | A |
@@ -188,8 +199,11 @@ die schon in der Oberfläche gepflegt werden (Abschnitt 1.18).
 | *MFA* (`MFA_TOTP_ISSUER`) | Aussteller im TOTP | str | Paperless-ngx (PaperRust: „PaperRust“) | K | L | nein | A *(neu: `PAPERRUST_MFA_TOTP_ISSUER`)* |
 | *API-Token / Geräte-Token* | Token je Nutzer bzw. Gerät | – | – | DB-Objekt (Abschnitt 1.18) | – | – | – |
 
-² Schutz vor Aussperren: Speichern wird abgelehnt, solange `SOCIALACCOUNT_PROVIDERS` keinen Anbieter
-enthält bzw. der speichernde Superuser kein verknüpftes SSO-Konto hat.
+² Schutz vor Aussperren: geprüft wird der Zustand, der nach dem Speichern gelten würde, auf jedem
+Schreibweg (PATCH, Zurücksetzen, Übernehmen, Import). Ist danach die lokale Anmeldung abgeschaltet, muss
+`SOCIALACCOUNT_PROVIDERS` noch einen Anbieter enthalten und das Konto des Speichernden mit einem der
+verbleibenden Anbieter verknüpft sein; sonst wird abgelehnt. Änderungen, die an der Anmeldung nichts
+ändern, werden nie abgelehnt.
 
 ### 1.5 E-Mail-Versand (SMTP) und Benachrichtigungen
 
@@ -235,6 +249,7 @@ Konten und Regeln selbst: DB-Objekte (1.18).
 | `CONSUMER_IGNORE_PATTERNS` | Dateinamen-Muster ignorieren | JSON-Liste Regex | [] (+eingebaute) | E | L | nein | A |
 | `CONSUMER_IGNORE_DIRS` | Ordner ignorieren | JSON-Liste | [] | E | L | nein | A |
 | `CONSUMER_DELETE_DUPLICATES` | Duplikate löschen | bool | no | E | L | nein | A |
+| `PAPERRUST_CONSUMER_UNOWNED_PUBLIC_ONLY` | Dokumente ohne Besitzer (z. B. aus dem Eingangsordner) bekommen nur Posteingangs-, Abgleichs-, Barcode- und Unterordner-Tags bzw. Korrespondenten, Typen und Speicherpfade, die selbst keinen Besitzer haben (aus = wie upstream: die aller Nutzer) | bool | no | E | L | nein | A |
 | `CONSUMER_ENABLE_COLLATE_DOUBLE_SIDED` | Doppelseiten zusammenführen | bool | no | E | L | nein | A |
 | `CONSUMER_COLLATE_DOUBLE_SIDED_SUBDIR_NAME` | Unterordnername dafür | str | double-sided | E | L | nein | A |
 | `CONSUMER_COLLATE_DOUBLE_SIDED_TIFF_SUPPORT` | TIFF dabei zulassen | bool | no | E | L | nein | A |
@@ -246,6 +261,9 @@ Konten und Regeln selbst: DB-Objekte (1.18).
 | `PAPERRUST_SHRINK_PRESET` *(neu)* | Stufe beim Verkleinern: `lossless`, `standard` (150 dpi, JPEG 60), `strong` (96 dpi) | Auswahl | standard | E | L | nein | A |
 | `PAPERRUST_PDFTOOL_TIMEOUT` *(neu)* | Zeitgrenze je Lauf des PDF-Werkzeugs (Schwärzen, Verkleinern, Reparieren) | int s ≥ 1 | 120 | E | L | nein | A |
 | `PAPERRUST_PDFTOOL_MEMORY_MB` *(neu)* | Speichergrenze des PDF-Werkzeugs (Kindprozess) | int MB ≥ 0 | 1536 | E | L | nein | A |
+| `PAPERRUST_SCAN_MAX_JOB_MB` *(neu)* | Scanner (eSCL): Speichergrenze je Scanauftrag; darüber bricht der Auftrag mit `job_too_large` ab | int MB 1–65536 | 1024 | E | L | nein | A |
+| `PAPERRUST_SCAN_MAX_TOTAL_MB` | Scanner (eSCL): Arbeitsspeicher, den alle gleichzeitig laufenden Scanaufträge zusammen belegen dürfen; reicht er nicht, endet der Auftrag mit `server_busy` | int MB 1–1048576 | 2 × `PAPERRUST_SCAN_MAX_JOB_MB` | E | L | nein | A |
+| `PAPERRUST_PDFTOOL_MAX_PARALLEL` | gleichzeitige Läufe des PDF-Werkzeugs (Kindprozesse) je Server-Prozess; leer oder 0 = automatisch (Kerne und freier Speicher ÷ Speichergrenze, 1–8). Wird beim ersten Lauf festgelegt | int ≥ 0 | automatisch | E | S | nein | B |
 | `PAPERRUST_OFFICE_TO_PDF` *(neu)* | Office-Dateien (docx/doc, odt, rtf, xlsx/xls/ods, pptx/ppt/odp/odg) und Mails beim Einlesen mit WordCraft (Kindprozess `paperrust-pdftool`) in ein Archiv-PDF umwandeln; Vorschaubild dann von Seite 1 | bool | true | E | L | nein | A |
 | `PAPERRUST_OFFICE_TO_PDF_TIMEOUT` *(neu)* | Zeitgrenze je Office-Umwandlung (0 = wie `PAPERRUST_PDFTOOL_TIMEOUT`) | int s ≥ 0 | 0 | E | L | nein | A |
 | `PAPERRUST_PDFTOOL_BIN` *(neu)* | Pfad zu `paperrust-pdftool` | Pfad | neben dem Server-Programm | E | S | nein | C |
@@ -287,17 +305,26 @@ OCR-Felder mit AC-Feld: Vorrang AC (E3), wirksam L (nächstes Dokument).
 | `OCR_ROTATE_PAGES` | Seiten drehen | bool | true | E, AC:rotate_pages | L | nein | A |
 | `OCR_ROTATE_PAGES_THRESHOLD` | Drehschwelle | float | 12.0 | E, AC:rotate_pages_threshold | L | nein | A |
 | `OCR_MAX_IMAGE_PIXELS` | Pixelgrenze OCR | float | – | E, AC:max_image_pixels | L | nein | A |
+| `PAPERRUST_OCR_MAX_TIFF_DECODE_MB` | Speichergrenze für alle entpackten Seiten einer mehrseitigen TIFF-Datei zusammen; darüber wird die Datei abgelehnt (0 = ohne Grenze) | int MB ≥ 0 | 2048 | E | L | nein | A |
 | `OCR_COLOR_CONVERSION_STRATEGY` | Farbumwandlung PDF/A (Bilder + Vektorfarben; CMYK bei PDF/A → RGB) | LeaveColorUnchanged/RGB/UseDeviceIndependentColor/Gray/CMYK | RGB | E, AC:color_conversion_strategy | L | nein | A |
 | `OCR_USER_ARGS` | weitere OCRmyPDF-Optionen (u. a. optimize 0–3, jpeg/png_quality, title…, tesseract_*; Rest mit Warnung je Schlüssel) | JSON | – | E, AC:user_args | L | nein | A |
 | `OCR_SKIP_ARCHIVE_FILE` | alt, ohne Wirkung (upstream-Prüfung warnt) | – | – | E | – | nein | X |
 | `OCR_LANGUAGES` | Sprachpakete im upstream-Image installieren | Liste | – | DI | – | nein | X |
 | `PAPERRUST_OCR_LANGUAGE_AUTO` | OCR-Sprache automatisch: Textsprache bestimmen, bei fremder installierter Sprache noch einmal erkennen (pl-consumer, 2026-11-21) | bool | false | E | L | nein | A |
-| `PAPERRUST_OCR_ENGINE` | OCR-Engine | tesseract/windows/macos/auto | tesseract | E | L | nein | A |
+| `PAPERRUST_OCR_ENGINE` | OCR-Engine (`ppocr` = PP-OCRv6 über ONNX Runtime, opt-in; docs/OCR-PPOCR.md) | tesseract/ppocr/windows/macos/auto | tesseract | E | L | nein | A |
+| `PAPERRUST_OCR_ORIENTATION` | Seitendrehung vor der Erkennung: model (PP-LCNet) / engine (Tesseract-OSD) / off | Auswahl | leer (= model, wenn vorhanden) | E | L | nein | A |
+| `PAPERRUST_OCR_HANDWRITING` | Handschrift-Zweitlauf DE·HTR für unsichere Zeilen (nur mit `ppocr` und `deu`) | off/auto | off | E | L | nein | A |
+| `PAPERRUST_PPOCR_MODEL` | PP-OCR-Lesemodell: small / fast (kleine Geräte, ~3× schneller, Handschrift schwächer) / medium | Auswahl | small | E | L | nein | A |
+| `PAPERRUST_PPOCR_MAX_SIDE` | PP-OCR: längste Bildseite in Pixel | int 640–8192 | 1920 | E | L | nein | A |
+| `PAPERRUST_PPOCR_SESSIONS` | PP-OCR: Modell-Sitzungen je Prozess (mehr = mehr RAM, höchstens ~10 % schneller) | int 1–16 | 1 | E | L | nein | A |
+| `PAPERRUST_OCR_MODEL_DOWNLOAD` | fehlende OCR-Modelle aus der festen Liste herunterladen (Prüfsumme) | bool | false | E | L | nein | A |
+| `PAPERRUST_OCR_MODEL_DIR` | Ordner der OCR-Modelle (Docker: `/usr/local/share/paperrust/ocr-models`) | Pfad | Suche | E | L | nein | C |
+| `PAPERRUST_ONNXRUNTIME_PATH` | Pfad der ONNX-Runtime-Bibliothek (Docker gesetzt) | Pfad | Suche | E | L | nein | C |
 | `PAPERRUST_OCR_ENGINE_IDLE_SECS` | geladene Tesseract-Engines (Sprachmodelle) nach so vielen Sekunden Leerlauf entladen und Speicher zurückgeben (pl-ocr `tesslib`); 0 = nie (schnellste erste Erkennung, mehr RAM) | int ≥ 0 | 180 | E | L | nein | A |
 | `PAPERRUST_PDFA_FONT_DIR` | Ordner mit Ersatzschriften (Liberation) für Schriften, die im Original nicht eingebettet sind (PDF/A-Archiv, pl-ocr `pdfa_fonts`); sonst `/usr/share/fonts/liberation` u. a. | Pfad | Suche | E | L | nein | C |
 | `REMOTE_OCR_ENGINE` | Remote-OCR (Azure, REST in `pl-ocr::remote`) | azureai/– | – | E, AC:remote_ocr_engine | L | nein | A |
 | `REMOTE_OCR_API_KEY` | API-Schlüssel | str | – | E, AC:remote_ocr_api_key | L | ja (Klartext, E6) | A |
-| `REMOTE_OCR_ENDPOINT` | Endpunkt | URL | – | E, AC:remote_ocr_endpoint | L | nein | A |
+| `REMOTE_OCR_ENDPOINT` | Endpunkt (`https://`; `http://` nur für diesen Rechner) | URL | – | E, AC:remote_ocr_endpoint | L | nein | A |
 | `REMOTE_OCR_MODE` | always/workflow_only | Auswahl | always | E, AC:remote_ocr_mode | L | nein | A |
 | `REMOTE_OCR_ALLOW_INTERNAL_ENDPOINTS` | interne Adressen erlaubt | bool | true | E | L | nein | D |
 | `TIKA_ENABLED` | Tika/Gotenberg nutzen | bool | no | E | – | nein | X |
@@ -325,6 +352,11 @@ OCR-Felder mit AC-Feld: Vorrang AC (E3), wirksam L (nächstes Dokument).
 | `MATCH_REGEX_TIMEOUT_SECONDS` | Regex-Zeitlimit für Zuordnungsmuster (pl-matching `regex_compat`) | float | 0.1 | E | L | nein | A |
 | `TIME_ZONE` | Zeitzone | IANA | UTC | E, DT→DE | S | nein | B |
 | `EMPTY_TRASH_DELAY` | Tage im Papierkorb | int ≥ 1 | 30 | E | L | nein | A |
+| `PAPERRUST_UPLOAD_MAX_BYTES` | größter Upload eines Dokuments (`POST /api/documents/post_document/`) oder einer neuen Version eines Dokuments (Dateiinhalt einer Anfrage); darüber 413 (0 = ohne Grenze) | int Bytes ≥ 0 | 2 147 483 648 (2 GiB) | E | L | nein | A |
+| `PAPERRUST_UPLOAD_PARALLEL` | so viele Uploads werden gleichzeitig angenommen, getrennt gezählt für neue Dokumente und für neue Versionen; weitere warten (neue Dokumente: nach 60 s 503). Wird beim ersten Upload festgelegt | int ≥ 1 | 4 | E | S | nein | B |
+| `PAPERRUST_BULK_DOWNLOAD_MAX_BYTES` | Sammel-Download: größte Summe der Quelldateien eines Archivs; darüber 400 (0 = ohne Grenze) | int Bytes ≥ 0 | 8 589 934 592 (8 GiB) | E | L | nein | A |
+| `PAPERRUST_MIN_FREE_BYTES` | Speicherreserve: hat der Arbeitsordner (`SCRATCH_DIR`) oder der Medienordner weniger freien Platz, lehnt der Upload ab (507, eine Prüfung je Anfrage) und die Verarbeitung (`consume_file`) wartet und versucht es später erneut (0 = aus) | int Bytes ≥ 0 | 1 073 741 824 (1 GiB) | E | L | nein | A |
+| `PAPERRUST_BULK_DOWNLOAD_MAX_PARALLEL` | Sammel-Download: so viele Archive gleichzeitig; weitere warten bis zu 30 s, dann 503. Wird beim ersten Sammel-Download festgelegt | int 1–64 | 2 | E | S | nein | B |
 | `AUDIT_LOG_ENABLED` | Änderungsprotokoll | bool | true | E | S | nein | B |
 | `ENABLE_UPDATE_CHECK` | Versionsprüfung (veraltet → ui_settings `update-checking`) | bool/default | default | E | L | nein | A |
 | `PAPERRUST_REMOTE_VERSION_URL` | Quelle der Versionsprüfung | URL | GitHub-Releases | E | L | nein | B |
@@ -355,7 +387,7 @@ OCR-Felder mit AC-Feld: Vorrang AC (E3), wirksam L (nächstes Dokument).
 | `PAPERRUST_AI_TRIGGER_TAG_CRON` | KI-Auslöser-Tag | Crontab | – | E | W | nein | A |
 | `PAPERRUST_QUEUE` (alt `PAPERRUST_QUEUE_BACKEND`) | wirkungslos: Warteschlange ist immer PostgreSQL (`celery`/`redis` → Warnung) | – | – | E | – | nein | X |
 | `PAPERRUST_QUEUE_NAMES` | abgearbeitete Warteschlangen | Liste | celery | E | W | nein | B |
-| `PAPERRUST_QUEUE_VISIBILITY_TIMEOUT` | Lease-Dauer | s | 60 | E | W | nein | A |
+| `PAPERRUST_QUEUE_VISIBILITY_TIMEOUT` | Lease-Dauer (mindestens 1) | s | 60 | E | W | nein | A |
 | `PAPERRUST_QUEUE_MAX_DELIVERIES` | Zustellungen je Versuch | int | 3 | E | L | nein | A |
 | `PAPERRUST_QUEUE_POLL_INTERVAL` | Abfrage ohne NOTIFY | s | 1 | E | W | nein | A |
 | `PAPERRUST_QUEUE_SHUTDOWN_GRACE` | Wartezeit beim Beenden | s | 30 | E | L | nein | A |
@@ -390,7 +422,7 @@ OCR-Felder mit AC-Feld: Vorrang AC (E3), wirksam L (nächstes Dokument).
 | `PAPERRUST_BACKUP_S3_ENDPOINT` / `_S3_REGION` / `_S3_ACCESS_KEY` | S3-Zugang | URL/str | – / us-east-1 / – | E | L | nein | A |
 | `PAPERRUST_BACKUP_S3_SECRET_KEY` | S3-Geheimschlüssel | str | – | E | L | ja | A |
 | `PAPERRUST_BACKUP_S3_OBJECT_LOCK` | Object Lock | off/governance/compliance | off | E | L | nein | A |
-| `PAPERRUST_BACKUP_S3_LOCK_DAYS` | Sperrfrist | int Tage | 30 | E | L | nein | A |
+| `PAPERRUST_BACKUP_S3_LOCK_DAYS` | Sperrfrist; mit eingeschaltetem Object Lock führt ein Wert außerhalb 1–36500 zu einem Konfigurationsfehler (keine Sicherung) | int Tage 1–36500 | 30 | E | L | nein | A |
 | `PAPERRUST_BACKUP_PASSPHRASE` | Passphrase für `backup init`/`restore` | str | – | E | – | ja | D |
 | `PAPERRUST_SYNC_SEQUENCER` | Sync-Sequenzer im Worker | bool | on | E | W | nein | B |
 | `PAPERRUST_SYNC_TOMBSTONE_DAYS` | Aufbewahrung Löschmarken | int Tage | 180 | E | L | nein | A |
@@ -438,7 +470,7 @@ AI_*-Felder mit AC-Feld: Vorrang AC (E3), wirksam L.
 | `AI_LLM_REQUEST_TIMEOUT` | Zeitlimit | int s ≥ 1 | 120 | E, AC:llm_request_timeout | L | nein | A |
 | `AI_LLM_EMBEDDING_BACKEND` | huggingface/openai-like/ollama | Auswahl | – | E, AC:llm_embedding_backend | L+I | nein | A |
 | `AI_LLM_EMBEDDING_MODEL` | Embedding-Modell | str | – | E, AC:llm_embedding_model | L+I | nein | A |
-| `AI_LLM_EMBEDDING_API_KEY` | API-Schlüssel | str | – | E, AC:llm_embedding_api_key | L | ja (Klartext, E6) | A |
+| `AI_LLM_EMBEDDING_API_KEY` | API-Schlüssel des Embedding-Endpunkts. Ohne ihn wird der Schlüssel `AI_LLM_API_KEY` nur mitgeschickt, wenn Embedding- und Chat-Endpunkt denselben Ursprung haben (Schema, Host, Port); bei zwei Anbietern hier setzen | str | – | E, AC:llm_embedding_api_key | L | ja (Klartext, E6) | A |
 | `AI_LLM_EMBEDDING_ENDPOINT` | Endpunkt | URL | – | E, AC:llm_embedding_endpoint | L | nein | A |
 | `AI_LLM_EMBEDDING_CHUNK_SIZE` | Chunk-Größe | int ≥ 1 | 1024 | E, AC:llm_embedding_chunk_size | L+I | nein | A |
 | `AI_LLM_EXTRA_PARAMS` | zusätzliche Anfrage-Parameter | JSON-Objekt | {} | E | L | nein | A |
@@ -450,7 +482,7 @@ AI_*-Felder mit AC-Feld: Vorrang AC (E3), wirksam L.
 | `PAPERRUST_AI_MCP_ALLOWED_ORIGINS` | erlaubte Origins | Liste | – | E | L | nein | A |
 | `PAPERRUST_AI_MCP_TOOL_GROUPS` | freigeschaltete Werkzeuggruppen | Liste `read,write,ingest` | read,write | E | L | nein | A |
 | `PAPERRUST_AI_MCP_ALLOW_URL_FETCH` | `add_document` darf URLs abrufen (SSRF) | bool | no | E | L | nein | D |
-| `PAPERRUST_AI_MCP_MAX_UPLOAD_BYTES` | größte Datei für `add_document` | int Bytes | 1 572 864 | E | L | nein | A |
+| `PAPERRUST_AI_MCP_MAX_UPLOAD_BYTES` | größte Datei für `add_document`. Im Aufruf mitgeschickte Inhalte (`file_base64`, `text`) sind zusätzlich auf 1 769 472 Bytes begrenzt (mehr passt nicht in eine MCP-Anfrage); ein größerer Wert wird angenommen, gilt aber nur für Abrufe per URL | int Bytes | 1 572 864 | E | L | nein | A |
 | `PAPERRUST_AI_MCP_MAX_INGESTS_PER_HOUR` | `add_document` je Token und Stunde | int | 30 | E | L | nein | A |
 | `PAPERRUST_AI_MATCH_THRESHOLD` | Namensabgleich | float | 0.8 | E | L | nein | A |
 | `PAPERRUST_AI_AUTO_MODE` | off/suggest/apply | Auswahl | off | E | L | nein | A |
@@ -462,7 +494,10 @@ AI_*-Felder mit AC-Feld: Vorrang AC (E3), wirksam L.
 | `PAPERRUST_AI_RUN_MAX_DOCUMENTS_PER_HOUR` | manuelle Läufe/h | int | 100 | E | L | nein | A |
 | `PAPERRUST_AI_VISION_ENABLED` | KI-Texterkennung verfügbar (Vorgabe; Oberfläche „KI → Texterkennung“ speichert in `paperrust_ai_option`) | bool | no | E | L | nein | A |
 | `PAPERRUST_AI_VISION_MODEL` | Bildmodell (leer = Textmodell) | Text | – | E | L | nein | A |
-| `PAPERRUST_AI_VISION_WHEN` | wann: off (nur auf Wunsch je Dokument, `ai_ocr`) / difficult (wenig Text) / always | Auswahl | difficult | E | L | nein | A |
+| `PAPERRUST_AI_VISION_WHEN` | alt (bis 0.1.3): off / difficult / always; gilt nur, solange `PAPERRUST_AI_VISION_MODE` leer ist (off→off, always→always, difficult→uncertain_pages) | Auswahl | difficult | E | L | nein | A |
+| `PAPERRUST_AI_VISION_MODE` | KI-Abschrift: off (Aus, nur „Mit KI neu lesen“) / uncertain_lines (Nur unsichere Stellen) / uncertain_pages (Ganze Seite, wenn unsicher) / always (Immer) | Auswahl | leer (= aus `VISION_WHEN`) | E | L | nein | A |
+| `PAPERRUST_AI_VISION_SENSITIVITY` | Empfindlichkeit der „unsicher“-Modi: sparing / normal / thorough | Auswahl | normal | E | L | nein | A |
+| `PAPERRUST_AI_VISION_MAX_SIDE` | längste Bildseite ganzer Seiten in Pixel | int 512–4096 | 1540 | E | L | nein | A |
 | `PAPERRUST_AI_VISION_MAX_PAGES` | Seiten je Dokument | int ≥ 1 (≤ 200) | 10 | E | L | nein | A |
 | `PAPERRUST_AI_VISION_MAX_PAGES_PER_DAY` | Seiten je Tag und Prozess | int (0 = unbegrenzt) | 500 | E | L | nein | A |
 | `PAPERRUST_AI_CUSTOM_FIELDS_ENABLED` | Benutzerfelder per KI ausfüllen (Vorgabe; Felder je Feld in der Oberfläche) | bool | no | E | L | nein | A |
@@ -565,12 +600,12 @@ ohne pro-Nutzer-Werte, ohne DB-Objekte).
 
 | Klasse | Anzahl | davon ApplicationConfiguration |
 |---|---|---|
-| A – GUI live | 189 | 45 |
-| B – GUI mit Neustart | 43 | – |
-| C – Bootstrap / Installation | 94 | – (großteils Desktop-, Docker- und Installationsschlüssel) |
-| D – nur Umgebung | 27 | – |
+| A – GUI live | 205 | 45 |
+| B – GUI mit Neustart | 51 | – |
+| C – Bootstrap / Installation | 98 | – (großteils Desktop-, Docker- und Installationsschlüssel) |
+| D – nur Umgebung | 31 | – |
 | X – wirkungslos in PaperRust / intern | 32 | – |
-| **Summe System** | **385** | |
+| **Summe System** | **417** | |
 | pro Nutzer (ui_settings, 1.17) | 44 | |
 | DB-Objekte bereits in der GUI (1.18) | 10 Arten | |
 
@@ -651,13 +686,23 @@ AC-Änderungen über v2 schreiben ebenfalls einen Verlaufseintrag (`key='AC:llm_
   salt = `"paperrust-settings-v1"`, info = `"settings"`); AAD = `key`; `secret_kid` = erste 8 Byte
   SHA-256 des abgeleiteten Schlüssels (erkennt einen geänderten SECRET_KEY).
 - Passt `secret_kid` nicht: Wert gilt als nicht gesetzt, Warnung im Log, GUI-Abzeichen „Geheimnis
-  nicht lesbar – bitte neu eingeben“. `paperrust manage settings rekey --old-secret-key …` verschlüsselt um.
+  nicht lesbar – bitte neu eingeben“. `paperrust manage settings rekey --old-secret-key-file DATEI` (`-` = Standardeingabe; oder Variable
+  `PAPERRUST_OLD_SECRET_KEY`) verschlüsselt um. `--old-secret-key ALT` geht weiter, steht aber sichtbar in
+  der Prozessliste (Warnung).
 - API: nie Klartext zurück, nur `is_set` und `updated_at`. PATCH mit Wert setzt, mit `null` löscht;
   Feld leer lassen = unverändert.
 - **AC-Spalten und Mail-Konten bleiben Klartext** (Django/v1 lesen sie, upstream-Export enthält sie).
   Dokumentiert als bekannte Schwäche; GUI-Hinweis „wird wie bei paperless-ngx unverschlüsselt in der
   Datenbank gespeichert – alternativ über Umgebung setzen“.
 - Logs/Verlauf/Export: Geheimnisse immer `***`.
+- Umzugshilfe `POST /settings/check-file` (seit 2026-11-27): Geheimnisse aus der hochgeladenen Datei
+  kommen nie im Klartext zurück. `items[].value` = `null` mit `secret: true` für Schema-Geheimnisse
+  und für veraltete/unbekannte Namen, die nach Geheimnis aussehen (`PASS`, `PWD`, `SECRET`, `TOKEN`,
+  `KEY`, `CREDENTIAL`, `PRIVATE`; bei bekannten Namen zählt nur das Schema-Kennzeichen). `slim_env`
+  wird maskiert erzeugt: solche Zeilen (auch fremde wie `POSTGRES_PASSWORD`) nur als Kommentar
+  `# NAME=<secret – copy the value from your current configuration>`. Die lokale CLI
+  `manage settings slim-env FILE` gibt weiter unmaskiert aus (kein Netzweg). Einzelheiten:
+  `docs/contract/pl-api-v2.md`, Abschnitt „Umzugshilfe: `POST /settings/check-file` – Geheimnisse“.
 
 ### 2.4 Validierung
 
@@ -707,6 +752,13 @@ AC-Änderungen über v2 schreiben ebenfalls einen Verlaufseintrag (`key='AC:llm_
   `desktop.toml`, startet den Server neu (bei S), schreibt `run/settings.result.json`. Muster wie
   `stop.request`/`backup.request`. **Nur von Loopback-Anfragen** (LAN-Freigabe darf nicht aus dem LAN
   umgestellt werden).
+- Absicherung des Anfrage-Protokolls (seit 2026-11-27, `crates/pl-settings/src/desktop.rs`): Es gibt
+  nur eine Anfrage- und eine Ergebnisdatei, deshalb laufen Anfragen eines Server-Prozesses
+  **nacheinander** (prozessweite Sperre `REQUEST_LOCK`; die Wartezeit zählt erst ab Ende der
+  laufenden Anfrage). Temporäre Dateien von `write_atomic` haben eindeutige Namen
+  (`<pid>-<zufall>.tmp`), gleichzeitige Schreiber teilen sich keine. Bei Zeitüberschreitung wird
+  `settings.request.json` nur gelöscht, wenn sie noch die eigene Anfrage (`id`) enthält – eine
+  fremde Anfrage bleibt liegen.
 - `time_zone` und `ocr_language` werden einmalig umgezogen: beim ersten Start nach dem Update schreibt
   der Supervisor sie per `paperrust manage settings set --if-unset` nach `paperrust_setting`
   (`TIME_ZONE`) bzw. AC `language` und setzt sie **nicht mehr** als Umgebung (sonst wären sie gesperrt).
@@ -725,6 +777,12 @@ AC-Änderungen über v2 schreiben ebenfalls einen Verlaufseintrag (`key='AC:llm_
   daher `POST`), dann im JSON verschlüsselt mit Passphrase (wie upstream `document_exporter --passphrase`).
 - `POST /rs/api/v2/settings/import?dry_run=true` – zeigt Unterschiede; ohne `dry_run` atomar.
 - CLI: `paperrust manage settings list|get|set|reset|export|import|adopt|slim-env|rekey`.
+  Geheime Eingaben ohne Kommandozeile: `export --include-secrets` und `import` nehmen die Passphrase aus
+  `--passphrase-file DATEI` (`-` = Standardeingabe) oder `PAPERRUST_SETTINGS_PASSPHRASE`; `set KEY
+  --value-file DATEI` (`-` = Standardeingabe) liest den Wert aus einer Datei. `--passphrase P` geht weiter, mit
+  Warnung (sichtbar in der Prozessliste). `export --format env` lässt sich nicht verschlüsseln und wird
+  zusammen mit einer Passphrase abgelehnt, bevor etwas ausgegeben wird; ohne Passphrase warnt
+  `--include-secrets` vor Klartext.
 - Dokument-Export (`document_exporter`): AC ist wie upstream im Manifest; `paperrust_setting` kommt als
   eigene Datei `paperrust-settings.json` daneben (paperless-ngx ignoriert sie → Rückweg offen).
 

@@ -14,6 +14,7 @@ pub mod error;
 pub mod fetch;
 pub mod imap;
 pub mod listing;
+pub mod loopguard;
 pub mod oauth;
 pub mod oauth_callback;
 pub mod perms;

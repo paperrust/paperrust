@@ -48,6 +48,13 @@ fn user_can_change(ctx: &SerCtx, row: &ObjectRow) -> bool {
 
 /// Serialize one object (and, for tags, its children recursively).
 pub fn serialize(kind: Kind, row: &ObjectRow, ctx: &SerCtx) -> Value {
+    serialize_at(kind, row, ctx, &mut Vec::new())
+}
+
+/// `path`: ids from the top-level object down to the parent of `row`. A child that is already on
+/// the path (cycle in the stored parent edges, e.g. imported or concurrently damaged data) is left
+/// out, so the output stays finite (PR-188).
+fn serialize_at(kind: Kind, row: &ObjectRow, ctx: &SerCtx, path: &mut Vec<i64>) -> Value {
     let mut m = Map::new();
     m.insert("id".into(), json!(row.id));
     m.insert("slug".into(), json!(slugify(&row.name)));
@@ -88,11 +95,14 @@ pub fn serialize(kind: Kind, row: &ObjectRow, ctx: &SerCtx) -> Value {
     }
     if let (Kind::Tag, Some(t)) = (kind, &row.tag) {
         m.insert("parent".into(), json!(t.tn_parent_id));
-        let children: Vec<Value> = ctx
-            .children
-            .and_then(|c| c.get(&row.id))
-            .map(|kids| kids.iter().map(|k| serialize(kind, k, ctx)).collect())
-            .unwrap_or_default();
+        path.push(row.id);
+        let mut children: Vec<Value> = Vec::new();
+        for k in ctx.children.and_then(|c| c.get(&row.id)).map(Vec::as_slice).unwrap_or(&[]) {
+            if !path.contains(&k.id) {
+                children.push(serialize_at(kind, k, ctx, path));
+            }
+        }
+        path.pop();
         m.insert("children".into(), Value::Array(children));
     }
     Value::Object(m)
@@ -217,5 +227,54 @@ mod tests {
         assert_eq!(v["children"][0]["id"], 2);
         assert_eq!(v["children"][0]["permissions"]["view"]["users"], json!([3]));
         assert_eq!(v["text_color"], "#ffffff");
+    }
+
+    fn tag(id: i64, parent: Option<i64>, owner: Option<i64>) -> ObjectRow {
+        ObjectRow {
+            id,
+            name: format!("t{id}"),
+            owner_id: owner,
+            tag: Some(TagExtra { color: "#000000".into(), tn_parent_id: parent, ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    /// PR-188: parent edges that form a cycle (1 -> 2 -> 1) give a finite answer.
+    #[test]
+    fn cyclic_children_end() {
+        let children: HashMap<i64, Vec<ObjectRow>> =
+            [(1, vec![tag(2, Some(1), None)]), (2, vec![tag(1, Some(2), None), tag(3, Some(2), None)])].into();
+        let g = HashMap::new();
+        let u = user();
+        let ctx = SerCtx { user: &u, full_perms: false, change: ChangeSource::Batch(&g), grantees: &g, children: Some(&children) };
+        let v = serialize(Kind::Tag, &tag(1, Some(2), None), &ctx);
+        let kids = v["children"].as_array().unwrap();
+        assert_eq!(kids.len(), 1);
+        assert_eq!(kids[0]["id"], 2);
+        // below 2: tag 1 is already on the path and left out, tag 3 stays
+        assert_eq!(kids[0]["children"].as_array().unwrap().iter().map(|k| k["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(all_pks(&[tag(1, Some(2), None)], Some(&children)).len(), 3);
+    }
+
+    /// PR-193: a nested child shared with the user's group reports `user_can_change` from the same
+    /// batch as the page rows (the list handler loads it for every pk of [`all_pks`]).
+    #[test]
+    fn nested_child_uses_the_batch() {
+        let children: HashMap<i64, Vec<ObjectRow>> = [(1, vec![tag(2, Some(1), Some(5)), tag(3, Some(1), Some(5))])].into();
+        let batch: HashMap<i64, Grantees> = [
+            (1, Grantees::default()),
+            (2, Grantees { change: pl_authz::owned::Grantees { users: vec![], groups: vec![7] }, ..Default::default() }),
+            (3, Grantees::default()),
+        ]
+        .into();
+        let u = user();
+        let root = tag(1, None, None);
+        let mut pks = all_pks(std::slice::from_ref(&root), Some(&children));
+        pks.sort_unstable();
+        assert_eq!(pks, vec![1, 2, 3], "children are part of the batch lookup");
+        let ctx = SerCtx { user: &u, full_perms: false, change: ChangeSource::Batch(&batch), grantees: &batch, children: Some(&children) };
+        let v = serialize(Kind::Tag, &root, &ctx);
+        assert_eq!(v["children"][0]["user_can_change"], true, "shared with group 7");
+        assert_eq!(v["children"][1]["user_can_change"], false, "foreign owner, no grant");
     }
 }

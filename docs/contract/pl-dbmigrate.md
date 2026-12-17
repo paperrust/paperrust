@@ -128,7 +128,9 @@ JSON: `tool`, `tool_version`, `mode`, `result` (`migrated|verified|dry-run-ok|dr
 `finished`, `duration_s`, `policies`, `migrations_replaced_rows`, `skipped_tables`, `totals{…}`,
 `problems[]`, `warnings[]`, `tables[]{table, source_rows, source_bytes_approx, copied_rows,
 target_rows, source_checksum, target_checksum, verified, conversion_errors, values_changed_by_policy,
-issues[]{pk,column,fatal,message}, differing_rows[]}`. Text: Tabelle je DB-Tabelle + Befunde + Ergebnis.
+issues[]{pk,column,fatal,message}, differing_rows[]}`, `target.state_after_failure` (nach Fehler/Abbruch).
+Text: Tabelle je DB-Tabelle + Befunde + Ergebnis. `pk` ist bei `django_session`/`authtoken_token` eine
+Ersatzkennung (Known differences 10).
 
 ## Umstieg mit Prüfbericht: `switch` / `verify` / `detect` (Paket Z1)
 
@@ -140,14 +142,21 @@ Dokumentzeilen-Abgleich, Prüfsumme jeder Original-/Archivdatei – 32 Zeichen M
 Vorschaubilder, verwaiste Dateien, Urteil, JSON/Text/HTML), `api.rs` (Stichprobe über API v1:
 Titel, Inhalts-Hash, Tags, Download des Originals; Wurzel-Dokumente, Inhalt/Datei der neuesten
 Version wie upstream `versions_newest_first`; `--api-temp-token` legt höchstens einen Token an und
-löscht ihn), `switch.rs` (Ablauf, Export-Weg über `paperrust manage migrate` + `document_importer`
+löscht ihn – nur für einen Superuser ohne Token, bestehende Tokens werden nie gelesen; Token nur über
+https oder an diesen Rechner, siehe Known differences 9), `switch.rs` (Ablauf, Export-Weg über `paperrust manage migrate` + `document_importer`
 mit `PAPERLESS_DB*` aus der Ziel-URL). Urteil: FAIL bei abweichender Anzahl/Dokumentzeile/Datei
 nur im Ziel/Stichprobe/Schema ≠ 3.4.2; WARN bei Dateifehlern, die schon in der Quelle bestehen,
 fehlenden Vorschaubildern, verwaisten Dateien, Export anderer Version, Stichprobe nicht möglich.
 Exit 0/3/1. JSON: `verdict`, `source{kind,label,location,paperless_version,media}`, `target`,
 `steps[]`, `counts[]{object,label,source,target,level}`, `documents_compared`,
 `files{source,target}{…,problem_list[]{document,kind,path,issue,expected,actual}}`,
-`spot_check{status,api_url,documents[]}`, `findings[]{level,area,message}`.
+`spot_check{status,api_url,message,reason,documents[]}`, `findings[]{level,area,message}`.
+`spot_check.reason` (nur bei `status = "error"`, sonst `null`) ist ein fester Code für Programme – der
+Text in `message` darf sich ändern: `no_temp_token` (jeder aktive Superuser hat schon einen Token, keiner
+wird geliehen), `no_superuser`, `token_error` (Token konnte aus anderem Grund nicht angelegt werden),
+`api_url_refused` (Adresse nicht erlaubt), `api_unreachable`, `api_status` (erste Anfrage mit
+Fehlerstatus), `client_error`. Konstanten `api::REASON_*`; die Desktop-App wertet `no_temp_token` aus
+(`apps/desktop/src/supervisor.rs` `only_sample_skipped`).
 E2E: `bash tests/dbmigrate/run_switch.sh`.
 
 ## Ältere Quellen nachholen (v3.0.0 … v3.4.1, `catchup.rs`, 2026-11-10)
@@ -318,8 +327,14 @@ KI-Vektorindex.
 
 1. **jsonb normalisiert JSON**: Schlüsselreihenfolge, doppelte Schlüssel (letzter gewinnt),
    Zahlen als numeric (`1e2` → `100`, `-0.0` → `0.0`). Die Prüfsumme vergleicht deshalb eine
-   kanonische Form (sortierte Schlüssel, Zahlen über f64, ±0 gleich). Inhaltlich gleich; das
+   kanonische Form (sortierte Schlüssel, ±0 gleich). Inhaltlich gleich; das
    Vorzeichen einer negativen Null in JSON geht verloren (gilt für jede paperless-ngx-PostgreSQL-DB).
+   **Zahlen exakt** (Audit PR-303, 2026-11-29): JSON-Zahlen laufen nicht mehr über f64. Geschrieben und
+   geprüft wird der exakte Dezimalwert ohne Exponent (`value::canon_json_number`: `1.5e3` → `1500`,
+   nachgestellte Nullen entfallen wie bisher: `1.50` → `1.5`); lange Dezimalzahlen und Ganzzahlen jenseits
+   von 2^53 bleiben Ziffer für Ziffer erhalten. Eine Zahl, deren Ausschreibung mehr als 16000 Stellen
+   bräuchte (absurder Exponent), ist ein Umwandlungsfehler mit Meldung (Abbruch, Ziel leer) statt einer
+   gerundeten Übernahme. Test `value::tests::json_numbers_are_exact`.
 2. **Backend-Verhalten nach dem Umzug** (kein Datenverlust; paperless-ngx verhält sich auf
    PostgreSQL genauso): Textsortierung nach PostgreSQL-Kollation; `NULL` bei ASC zuletzt (SQLite/
    MariaDB zuerst) → andere Seiteninhalte bei `ordering=archive_serial_number`; `icontains` mit
@@ -332,15 +347,122 @@ KI-Vektorindex.
 4. SQLite: Auch ein rein lesender Zugriff aktualisiert bei WAL-Datenbanken `db.sqlite3-shm`
    (WAL-Index im gemeinsamen Speicher, keine Daten). `db.sqlite3` und `db.sqlite3-wal` bleiben
    byte-gleich (geprüft). Bewusst kein `immutable=1`: das würde Sperren und WAL ignorieren.
+   **Nicht leere WAL-Datei → Ablehnung** (PR-212, 2026-11-29): liegt neben der SQLite-Datei eine
+   `-wal`-Datei mit Inhalt, bricht `Source::connect` vor dem Öffnen ab (paperless-ngx anhalten bzw.
+   `PRAGMA wal_checkpoint(TRUNCATE)` selbst ausführen). Das Werkzeug arbeitet die WAL nie selbst ein
+   (das wäre ein Schreibzugriff auf die Quelle). Test `source::tests::refuses_sqlite_source_with_pending_wal`.
 5. Berechnete Spalten werden von PostgreSQL neu berechnet statt kopiert (SQLite/MariaDB könnten
    bei `value_monetary_amount` wegen anderer Regex-/Cast-Semantik abweichende Werte gespeichert
    haben – auf PostgreSQL gilt dann der PostgreSQL-Wert, wie bei upstream).
 
-6. **Suchindex nach dem Umstieg neu aufbauen** (2026-11-21): nach erfolgreichem `switch` (Ergebnis nicht FAIL) legt das Werkzeug die Rebuild-Markierung `.rebuilding` in den Indexordner (`PAPERRUST_/PAPERLESS_INDEX_DIR`, sonst `<DATA_DIR>/index`, sonst Docker-Standard), sofern er auf diesem Rechner existiert; der nächste Start baut den Index aus der neuen Datenbank auf.
+6. **Suchindex nach dem Umstieg neu aufbauen** (2026-11-21, geändert 2026-11-29, Audit PR-449): nach
+   erfolgreichem `switch` (Ergebnis nicht FAIL) legt das Werkzeug die Rebuild-Markierung `.rebuilding` in den
+   Indexordner, den auch der Server liest: `<DATA_DIR>/index` mit `DATA_DIR` = `PAPERRUST_/PAPERLESS_DATA_DIR`,
+   sonst `<PAPERRUST_BASE_DIR>/data`, sonst `./data` (wie pl-core `Config::index_dir`). `PAPERLESS_INDEX_DIR`
+   und der feste Docker-Pfad werden nicht mehr benutzt (der Server kennt beides nicht). Das Ergebnis steht
+   immer im Bericht (Schritt „Suchindex“): INFO „markiert“; INFO, wenn der Datenordner bekannt ist und es
+   dort noch keinen Index gibt; **WARN „Neuaufbau steht aus“**, wenn kein Datenordner in der Umgebung des
+   Werkzeugs steht und `./data/index` fehlt (Zuordnung nicht feststellbar) oder die Markierung sich nicht
+   schreiben lässt (Review-Befund 9) – jeweils mit Hinweis auf `paperrust manage document_index reindex`;
+   das Urteil wird neu berechnet. Tests `switch::tests::index_marker_failure_is_reported`,
+   `index_marker_follows_the_server_and_reports_unknown_folder`.
+
+7. **Medienordner kopieren** (2026-11-27, Review-Befunde 3/4): Ziel innerhalb der Quelle (kanonisch
+   geprüft, auch noch nicht existierende Ziele und `..`) wird abgelehnt – im Schritt „Platz“ als FAIL
+   vor jeder Änderung und zusätzlich in `assist::copy_tree_progress` selbst (sonst kopierte sich das Ziel
+   in sich selbst). Jede Datei wird erst als `.<name>.paperrust-part` im Zielordner geschrieben und dann
+   umbenannt; ein abgebrochener Lauf hinterlässt also keine halbe Datei unter dem echten Namen. Beim
+   erneuten Lauf bleibt eine vorhandene Zieldatei nur stehen, wenn sie **inhaltsgleich** ist (gleiche
+   Größe und Byte-für-Byte-Vergleich mit der Quelle; Audit PR-434, 2026-11-29 – vorher genügte die
+   gleiche Größe, sodass z. B. ein fremdes, gleich großes Vorschaubild liegen blieb); sonst wird sie
+   ersetzt und als „ersetzt“ gezählt. Der Vergleich liest bei einem Wiederholungslauf jede schon
+   vorhandene Datei einmal (langsamer als der reine Größenvergleich, dafür repariert ein Wiederholungslauf
+   falsche Inhalte). Audit PR-304: die Zwischendatei heißt `.<16 Hex-Zeichen Zufall>.paperrust-part` und
+   wird exklusiv neu angelegt (ein vorhandener Name wird nie geöffnet, verfolgt oder überschrieben; liegen
+   gebliebene Zwischendateien eines abgebrochenen Laufs werden nicht angefasst und können gelöscht
+   werden); unterhalb der gewählten Zielwurzel werden nur echte Ordner benutzt – ein Link (Symlink,
+   Windows-Junction) oder eine Datei an der Stelle eines Unterordners bricht die Kopie mit Meldung ab.
+   Tests `assist::tests::copy_refuses_target_inside_source`, `copy_repairs_partial_file_on_retry`,
+   `copy_replaces_same_size_foreign_file`, `copy_refuses_linked_target_subfolder_and_keeps_foreign_temp_files`.
+8. **Urteil strenger** (2026-11-27, Review-Befunde 5–7): (a) Datei fehlt im Ziel → immer FAIL, auch
+   wenn sie in der Quelle schon eine falsche Prüfsumme hatte; „bereits in der Quelle so“ (WARN) gilt
+   nur noch, wenn das Ziel nicht schlechter ist (fehlte die Datei schon in der Quelle, bleibt es WARN).
+   (b) Das Urteil zählt alle Befunde (`findings_total`), nicht nur die höchstens 2000 gespeicherten
+   Detailzeilen. (c) Tabelle fehlt im Ziel, Quelle hat Zeilen → FAIL in Anzahl-Vergleich und Schritt
+   „Vergleich“ (vorher INFO); im Probelauf (Ziel nicht gelesen) wie bisher ohne Urteil. Tests
+   `verify::tests::source_mismatch_but_missing_in_target_is_fail`,
+   `verdict_counts_findings_beyond_the_detail_limit`, `missing_target_table_with_source_rows_is_fail`.
+
+9. **API-Stichprobe: Token und Transport** (Audit PR-026/PR-370/PR-371, 2026-11-29): `--api-temp-token`
+   liest keinen bestehenden Token mehr aus `authtoken_token`. Es legt einen Token für den ersten aktiven
+   Superuser **ohne** Token an und löscht ihn nach der Stichprobe – auch bei Strg+C (der Token lebt beim
+   Aufrufer von `run_into`). Haben alle aktiven Superuser schon einen Token, endet die Stichprobe mit
+   „nicht möglich“ (WARN) und dem Hinweis auf `--api-token`; betroffen ist auch der Abgleich im
+   Desktop-Erst-Start, wenn der einzige Administrator aus paperless-ngx einen API-Token mitbringt. Der
+   angelegte Token ist weiterhin ein gewöhnlicher, unbefristeter DRF-Token mit vollen Rechten (ein
+   lesender, serverseitig befristeter Zugang braucht Unterstützung in pl-authz, siehe CORE-REQUEST).
+   `--api-url` wird beim Aufruf geprüft: `https://…` oder `http://` nur an 127.0.0.0/8, `[::1]`,
+   `localhost`; alles andere ist ein falscher Aufruf (Exit 2), z. B. `http://webserver:8000` im
+   Docker-Netz. Weiterleitungen folgt der Client nicht. Originale werden beim Lesen gehasht (kein
+   Zwischenspeichern), Obergrenzen: 128 MiB je Dokument-JSON, 16 GiB je Original – darüber Befund am
+   Dokument. Tests `api::tests::token_only_over_tls_or_loopback`, `spot_check_against_mock_api`.
+10. **Keine Geheimnisse in Berichten und Prozessargumenten** (Audit PR-022/PR-418, 2026-11-29):
+    `source::redact` maskiert auch passworttragende URL-Parameter (`password`, `sslpassword`, alles mit
+    `pass`/`secret`/`token`) und gibt eine nicht lesbare URL gar nicht mehr aus. `pg_dump` bekommt die
+    Verbindung nur über `PG*`-Umgebungsvariablen (`assist::pg_dump_env`), nichts aus der URL steht in den
+    Argumenten; unbekannte URL-Parameter lehnt die pg_dump-Sicherung ab (dann greift die Kopie auf dem
+    Server). In `django_session` und `authtoken_token` ist der Primärschlüssel selbst das Geheimnis:
+    `issues[].pk` und `differing_rows[]` zeigen dort `vertraulich#<12 Hex>` (gekürztes SHA-256 über
+    Tabelle + Schlüssel, gleichbleibend je Zeile); für diese Schlüsselspalten und Spalten mit
+    `password`/`secret`/`token`/`api_key`/`session` im Namen sowie `key`, `slug`, `mfa_authenticator.data`
+    entfällt in Umwandlungsmeldungen die Wertvorschau. Tests `source::tests::redacts_password_in_query_and_unparsable_urls`,
+    `assist::tests::pg_dump_settings_only_via_environment`, `migrate::secret_tests::issues_of_credential_tables_carry_no_keys`.
+11. **Dateien nur unterhalb der vorgesehenen Ordner** (Audit PR-023, 2026-11-29): Pfade aus Datenbank
+    und Manifest werden nur unter `documents/originals|archive|thumbnails` bzw. dem Export-Ordner gelesen
+    (`assist::Root::locate`: keine absoluten Pfade, kein `..`, aufgelöster Pfad muss unter der aufgelösten
+    Wurzel liegen und eine reguläre Datei sein). Sonst Befund `outside-root` (nicht gelesen); beim
+    2.x-Umbau bleibt die Prüfsumme solcher Zeilen stehen und der Bericht nennt sie. upstream liest solche
+    Pfade. Tests `assist::tests::root_locate_stays_inside`, `verify::tests::media_paths_outside_the_root_are_not_read`,
+    `export::tests::export_paths_stay_inside_the_folder`.
+12. **Prüfbericht strenger** (Audit PR-432/PR-433/PR-435, 2026-11-29): (a) MD5 in der Quelle gegen
+    SHA-256 im Ziel gilt nicht mehr allein wegen der Länge als gleich: verglichen wird das SHA-256 der
+    Quelldatei (im selben Lesedurchgang wie das MD5 berechnet) mit der Prüfsumme des Ziels; ist die
+    Quelldatei nicht lesbar (kein `--media`), meldet der Bericht „NICHT bestätigt“ (WARN, ein Sammelbefund).
+    (b) „bereits in der Quelle so“ nur noch bei gleichartigem Schaden mit denselben Bytes oder wenn die
+    Quelle gar keine brauchbare Datei hatte; neu unlesbar oder andere Bytes im Ziel → FAIL.
+    (c) Vorschaubild nur als `.png` → Befund `png-only` (WARN) mit Schritt `paperrust manage
+    document_thumbnails`, weil der Server nur `{id:07}.webp` öffnet (vorher als vorhanden gezählt).
+    Tests `verify::tests::md5_to_sha256_switch_compares_the_files`, `new_target_damage_is_not_preexisting`,
+    `png_only_thumbnail_is_reported_with_recovery_step`.
+13. **Abbruch- und Fehlermeldungen ohne pauschale Rücknahme** (Audit PR-376, 2026-11-29): der Bericht
+    führt `durable_changes[]` (Schema angelegt, Import, Datenbank festgeschrieben, Dateien kopiert,
+    Nachholen an Ort und Stelle) und `interrupted`. Bei Strg+C in `switch` wird der Bericht trotzdem
+    geschrieben (Schritt „Abbruch“: zuletzt abgeschlossener Schritt, dauerhafte Änderungen, für die
+    laufende Operation der nachgesehene Stand), Exit 130. „Zurückgerollt“ steht nur noch da, wenn das
+    Ziel mit einer neuen Verbindung leer vorgefunden wurde (`migrate::target_state_after_failure`) bzw.
+    die letzte Migration des Nachholens fehlt (`catchup::committed`); ein COMMIT mit Fehlermeldung, der
+    doch angekommen ist, wird als solcher gemeldet. JSON des Datenbank-Umzugs: `target.state_after_failure`.
+    Tests `switch::tests::abort_note_names_durable_changes_and_open_operations`,
+    `verify::tests::failed_result_names_durable_changes`, `report::tests::failed_result_states_what_is_known_about_the_target`.
+14. **Export-Import mit denselben TLS-Angaben** (Audit PR-377, 2026-11-29): `manage_env` gibt
+    `sslmode` (immer, Standard `prefer` wie der Treiber), `sslrootcert`, `sslcert`, `sslkey` und ein
+    Passwort aus dem URL-Parameter `password` an `paperrust manage …` weiter (aus der URL, sonst aus
+    `PGSSL*`/`PGPASSWORD`, auf die der Treiber bei der Vorprüfung zurückfällt); geerbte `PAPERLESS_DB*`,
+    `PAPERRUST_DB*`, `PAPERLESS_RS_DB*` (auch `…DB_OPTIONS`) werden vorher entfernt. Test
+    `switch::tests::manage_env_carries_tls_parameters`.
+15. **Beschädigte/übergroße Exportteile** (Audit PR-024/PR-025, 2026-11-29): ein ZIP64-Extrafeld, das
+    über sein Feldende reicht, zu kurz oder abgeschnitten ist, ist ein Fehler „Extrafeld … beschädigt“
+    (vorher Panic bzw. stilles Weiterlesen). `metadata.json` wird höchstens bis 1 MiB gelesen/entpackt;
+    größer → Abbruch mit Meldung. Tests `zipread::tests::damaged_zip64_extra_field_is_an_error`,
+    `export::tests::oversized_metadata_is_refused`.
 
 ## CORE-REQUEST
 
-- Keine Änderung an pl-core/pl-authz/pl-server nötig.
+- **pl-authz (offen, Audit PR-026):** befristeter, nur lesender Zugang für die API-Stichprobe, z. B.
+  Tabelle `paperrust_temp_token (key_hash, user_id, expires_at, read_only)` und Annahme in der
+  Token-Anmeldung (`Authorization: Token …`) nur bis `expires_at` und nur für GET. Bis dahin legt
+  `--api-temp-token` einen gewöhnlichen DRF-Token an und löscht ihn wieder.
+- Keine Änderung an pl-core/pl-server nötig.
 - Abhängigkeiten: nur Workspace-Dependencies (`tokio`, `sqlx`, `serde_json`, `anyhow`, `futures`,
   `sha2`, `chrono`, `url`), dazu in `crates/pl-dbmigrate/Cargo.toml` die **sqlx-Features
   `sqlite` (gebündeltes libsqlite3) und `mysql`** zusätzlich zum Workspace. `Cargo.lock` erhält

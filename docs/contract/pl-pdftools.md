@@ -64,10 +64,26 @@ Windows: `CREATE_NO_WINDOW`. Keine `unwrap`/`expect` in Handlern.
   `sanitize::remove_hidden(&[Hidden::Metadata])` (meldet PdfCraft `NothingToApply`, weil keine
   Metadaten mehr da sind – `apply` entfernt das XMP schon –, ist das kein Fehler, C-066b); **voll** neu schreiben (`write_full`, nie
   inkrementell – sonst blieben die alten Objekte in der Datei). Danach eigene Nachprüfung: das
-  geschriebene Ergebnis neu öffnen und nach den Begriffen suchen; ein Treffer → Fehler, nichts wird
-  geschrieben. Seiten außerhalb, ungültige Rechtecke, nichts zu tun → Fehler.
+  geschriebene Ergebnis neu öffnen und nach den Begriffen suchen (seitenweise, auch über
+  Zeilenumbrüche); ein Treffer → Fehler, nichts wird geschrieben. Seiten außerhalb, ungültige
+  Rechtecke, nichts zu tun → Fehler.
+- **OCR-Textebene (`ocr_input`, Review 2026-11-27):** Redact und Search bekommen optional das
+  Archiv-PDF. Begriffe werden **je Seite in beiden** Textebenen gesucht (früher beendete ein Treffer im
+  Original die Suche – bei gemischten Dokumenten blieb der Name auf Scan-Seiten lesbar). Archiv-Treffer
+  werden über die Seitengeometrie (`view_matrix`/`display_size`, Skalierung bei anderer Größe) auf das
+  Original abgebildet; andere Seitenzahl oder anderes Seitenverhältnis (> 2 %) → Fehler „The OCR text
+  layer (archive PDF) does not match the pages of the original; nothing was changed.“ Alle Rechtecke
+  beider Ebenen werden markiert (auf Scan-Seiten = Bildbereich unter den OCR-Wortboxen); `term_hits`
+  zählt Archiv-Duplikate (gleiche Seite, gleicher Begriff, überlappend) einmal. **Nachprüfung 2:** die
+  gleichen Marken, auf das Archiv zurückgerechnet, auf eine Kopie der OCR-Textebene anwenden und dort
+  erneut suchen; ein Rest → Fehler, nichts wird geschrieben. Search-Antwort: `Hit.from_ocr` (nur im
+  Archiv gefunden).
 - **Search:** `pdfcraft_edit::text_lines` je Seite (Zeilen mit Wortrechtecken `ink`), Begriffe ohne
-  Groß-/Kleinschreibung (zeichenweise `to_lowercase`), Treffer → Rechtecke der berührten Wörter
+  Groß-/Kleinschreibung (zeichenweise `to_lowercase`). Seit 2026-11-27 je Seite als ein Textstrom
+  (`matching::page_matches`): Leerraum zusammengefasst (auch im Begriff), Zeilen mit einem Leerzeichen
+  verbunden, endet eine Zeile auf Bindestrich nach einem Buchstaben, zusätzlich „mit Bindestrich ohne
+  Leerzeichen“ (Meier-Schmidt) und „ohne Bindestrich“ (Muster-/mann → Mustermann); gleiche Fundstellen
+  mehrerer Varianten einmal. Treffer → Rechtecke der berührten Wörter **jeder** beteiligten Zeile
   (+0,5 pt), passt die Wortzahl nicht zu den Rechtecken → Zeilenrechteck. Höchstens `max_hits`
   (API 500, Redact intern 10 000 → darüber Fehler).
 - **Shrink:** `pdfcraft_optimize::optimize` mit `lossless` (Bilder `Retain`, kein Herunterrechnen),
@@ -89,15 +105,48 @@ Absturz/Protokoll → 422; Body `{"detail": "<Nutzertext ohne Pfade>"}`.
 
 | id | Methode, Pfad | Request (JSON) | Antwort 200 | Nebenwirkung |
 |---|---|---|---|---|
-| `documents.redact_search` | POST `/api/documents/{id}/redact/search/` | `terms` (Pflicht, Liste ≤ 50, je ≤ 200 Zeichen, getrimmt, doppelte/leere entfernt) | `document`, `version`, `source` (`original`/`archive`), `truncated`, `hits[]` (`page` 1-basiert, `term`, `context` ≤ 200 Zeichen, `rects`) | keine |
-| `documents.redact` | POST `/api/documents/{id}/redact/` | `areas` (≤ 2000, `{"page" ≥ 1, "rect": [4 Zahlen]}` mit Fläche), `terms`, `remove_metadata` (bool), `version_label` (≤ 64, Standard `Redacted`) | `task_id`, `document`, `source_version`, `report` | Datei in SCRATCH_DIR, `consume_file` mit `root_document_id` (PaperRust-Warteschlange, sonst 503), `owner_id`/`actor_id` = Nutzer, Auslöser Web-UI |
+| `documents.redact_search` | POST `/api/documents/{id}/redact/search/` | `terms` (Pflicht, Liste ≤ 50, je ≤ 200 Zeichen, getrimmt, doppelte/leere entfernt) | `document`, `version`, `source` (`archive`, sobald ein Treffer nur aus der OCR-Textebene stammt, sonst `original`), `truncated`, `hits[]` (`page` 1-basiert, `term`, `context` ≤ 200 Zeichen, `rects`, `from_ocr`) | keine |
+| `documents.redact` | POST `/api/documents/{id}/redact/` | `areas` (≤ 2000, `{"page" ≥ 1, "rect": [4 Zahlen]}` mit Fläche), `terms`, `remove_metadata` (bool), `verify_terms` (Liste wie `terms`, optional), `source_version` (Ganzzahl ≥ 1 oder `null`, optional), `version_label` (≤ 64, Standard `Redacted`, ohne `areas`/`terms` `Metadata removed`) | `task_id`, `document`, `source_version`, `content_redacted`, `report` | Datei in SCRATCH_DIR, `consume_file` mit `root_document_id` (PaperRust-Warteschlange, sonst 503), `owner_id`/`actor_id` = Nutzer, Auslöser Web-UI |
 | `documents.shrink` | POST `/api/documents/{id}/shrink/` | `preset` (`lossless`/`standard`/`strong`, Alias `mobile`; Standard `standard`), `version_label` (Standard `Shrunk`) | `task_id` (oder `null`), `document`, `new_version`, `report` | nur wenn `size_after < size_before`: wie oben; sonst Datei verworfen |
 
 Validierungsfehler: 400 DRF-Form (`{"areas": ["…"]}`, `{"terms": ["This field is required."]}`,
-`non_field_errors` bei nichts zu tun). Begriffe nur im Archiv-PDF (Scan): Suche im Original leer und
-Archiv vorhanden → Suche im Archiv, Treffer werden als `areas` auf das Original angewandt (gleiche
-Seitengeometrie wie OCRmyPDF-Ausgabe); dann prüft die Nachprüfung im Kind keine Begriffe (das
-Original hat keine Textebene), die neue Version wird neu erkannt (OCR).
+`non_field_errors` bei nichts zu tun). Archiv-PDF vorhanden und Begriffe gegeben → es geht als
+`ocr_input` an das Kind (Suche und Schwärzen je Seite in Original **und** Archiv, Nachprüfung beider
+Textebenen, siehe §3); keine Treffer in beiden → 400 „There is nothing to redact (no areas and no
+matches).“ (früher „The search terms were not found; nothing was changed.“). Die neue Version wird neu
+erkannt (OCR).
+
+Felder und Antworten von `documents.redact` im Einzelnen (Audit PR-388/389/390/276, 2026-11-29;
+`crates/pl-documents-write/src/pdftools.rs` `redact`):
+
+- `source_version` (Request): id der Version, auf der die Markierungen gesetzt wurden (`version` der
+  Suchantwort). Fehlt das Feld oder ist es `null`, wird nicht geprüft. Kein Ganzzahlwert oder < 1 → 400
+  `{"source_version": […]}`. Ist inzwischen eine neuere Version die Quelle → **409** `{"detail": "The
+  document has a newer version than the one the marks were made on. Reload the document and check the
+  marks again."}`; nichts wurde erzeugt.
+- `verify_terms` (Request): Begriffe, deren bestätigte Treffer der Dialog als `areas` schickt. Nach dem
+  Schwärzen wird das Ergebnis nach ihnen durchsucht; liegt noch ein Treffer unter einer geschwärzten
+  Fläche → **422** `{"detail": "The redaction could not be verified: confirmed text is still readable
+  under the marks. No version was created."}`; die Ergebnisdatei wird gelöscht. Treffer außerhalb der
+  Flächen (vom Nutzer nicht markiert) zählen nicht. 422 kommt auch bei Absturz/Protokollfehler des
+  Werkzeugs (oben) – nur mit gesendeten `verify_terms` bedeutet es „nicht bestätigt“.
+- `content_redacted` (Antwort): `true`, wenn Inhalt entfernt wurde (`report.marks > 0`). `false` bei
+  reiner Metadaten-Bereinigung: die Version gilt nicht als geschwärzt und kommt nicht auf die Merkliste
+  (§4.1).
+- `source_version` (Antwort): id der Version, die tatsächlich geschwärzt wurde.
+- **503**, drei Ursachen, in allen Fällen wurde keine Version angelegt und nichts eingereiht:
+  Werkzeug nicht installiert (`NotInstalled`, Text nennt `paperrust-pdftool`); keine
+  PaperRust-Warteschlange (`New versions need the PaperRust task queue.`); der Vermerk der Schwärzung
+  (Merkliste §4.1) konnte nicht gespeichert werden – `{"detail": "The redaction could not be recorded,
+  so no version was created. Nothing was changed; please try again."}` (`MSG_REDACTION_NOT_RECORDED`),
+  die Ergebnisdatei wird gelöscht, erneut versuchen ist gefahrlos. Die Antwort hat keinen
+  maschinenlesbaren Code; das Web-UI erkennt den dritten Fall am Text (`redactFailure` in
+  `frontend-light/src/components/document-detail/pdf-tools/pdf-tools-api.ts`) und zeigt
+  `pdftools.error_not_recorded`.
+
+**Known difference / Grenze (2026-11-27):** die Nachprüfung erkennt die Ausgabe nicht selbst neu (kein
+OCR im Kindprozess); für Scan-Seiten prüft sie gegen die OCR-Textebene des Archivs (Marken auf eine
+Kopie angewandt). Was die ursprüngliche OCR nicht erkannt hat, findet auch die Nachprüfung nicht.
 
 ### 4.1 Geschwärzte Versionen beim Teilen (Stand 2026-11-19)
 
@@ -339,8 +388,30 @@ Verkleinern. Jetzt Sperre auf `paperrust_document`, wenn vorhanden (gleiche Rege
 - Kein upstream-Gegenstück; die Routen sind PaperRust-Erweiterungen (nicht in der upstream-OpenAPI).
 - Suche findet Begriffe nur innerhalb einer Textzeile; geschwärzt werden ganze Wörter (lieber mehr).
 - Schwärzen in JPEG-Scans: das geschwärzte Bild wird neu als JPEG gespeichert (einmal mehr verlustbehaftet
-  komprimiert, Qualität 90); CMYK-JPEG, JPEG 2000 und Bilder mit Masken entfernt PdfCraft unter einer
-  Marke weiterhin ganz.
+  komprimiert, Qualität 90). CMYK-JPEG, JPEG 2000, Inline-Bilder und Bilder mit Masken kann PdfCraft nur
+  ganz entfernen. Das geschieht nur noch, wenn eine Marke das Bild **ganz** überdeckt; liegt die Marke nur
+  auf einem Teil, wird die Schwärzung abgelehnt („… cannot be redacted in part … Nothing was changed“) statt
+  eine Fassung ohne das Seitenbild als geschwärzt zu melden (Audit PR-308, `scanimages::partly_marked_images`
+  / `lost_images`: Bildlage vor und nach `apply` verglichen). Eine Option „Bild trotzdem ganz entfernen“ gibt
+  es nicht (offen, bräuchte ein Feld im Auftrag und in der Oberfläche).
+- Schwärzen nach Suchbegriff auf Scan-Seiten nutzt die Lage der OCR-Wörter im Archiv. Hat die OCR die Seite
+  begradigt, steht der Winkel im Archiv (`/PaperRustDeskew`, pl-ocr Known difference 29) und die Rechtecke
+  werden um die Seitenmitte zurückgedreht (`matching::map_rect`, Audit PR-103); ein unlesbarer oder
+  unsinniger Winkel (> 45°) gilt als „Archiv passt nicht“ (nichts wird geändert). **Grenze:** Archive ohne
+  diesen Schlüssel (vor dieser Änderung erzeugt oder von OCRmyPDF/paperless-ngx übernommen), deren Bild
+  trotzdem begradigt oder verschoben wurde, erkennt das Werkzeug nicht – geprüft werden dort nur
+  Seitenzahl und Seitenverhältnis, und die Nachprüfung läuft auf der OCR-Ebene, nicht auf den Pixeln des
+  Originals. Abhilfe für solche Dokumente: OCR neu erzeugen (redo) oder Flächen von Hand markieren.
+- Gleichzeitige Läufe (Audit PR-360): höchstens `PAPERRUST_PDFTOOL_MAX_PARALLEL` Kindprozesse je
+  Serverprozess (Standard automatisch: so viele wie Kerne und wie bei voller Speichergrenze in den freien
+  Arbeitsspeicher passen, 1–8; beim ersten Lauf festgelegt, Änderung braucht Neustart). Weitere Läufe
+  warten auf einen freien Platz, höchstens ihre eigene Zeitgrenze, dann `RunError::Timeout`.
+- Suche: je Seite werden höchstens so viele Treffer gebildet, wie noch gefragt sind, plus einer als Nachweis
+  für `truncated` (Audit PR-104).
+- Tabellen → PDF: ist die Zellengrenze (200 000) erreicht, werden weitere Blätter nicht mehr gelesen; die
+  Ausgabe nennt die Zahl der ausgelassenen Blätter (Audit PR-105). Ein einzelnes Blatt liest WordCraft
+  unter seinen eigenen Grenzen (2 Mio. Zellen, 64 MiB Text) vollständig – einen zeilenweisen Leser gibt es
+  dort nicht.
 - Senkrechter Text unter einer Marke → PdfCraft lehnt ab (`VerticalText`), statt unsicher zu schwärzen.
 - Die alte Version bleibt im Versionsverlauf (gewollt: Original bewahren). Der Nutzer muss sie selbst
   löschen, wenn auch sie weg muss (Doku und Dialog sagen das).

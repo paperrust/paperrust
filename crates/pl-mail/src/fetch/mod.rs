@@ -43,6 +43,9 @@ pub struct MailWorkerConfig {
     pub audit_log_enabled: bool,
     /// M1: `EMAIL_ENABLE_GPG_DECRYPTOR` / `EMAIL_GNUPG_HOME` (MailMessageDecryptor).
     pub gpg: gpg::GpgConfig,
+    /// Loop protection (audit 2026-12 B): mails carrying this marker were sent by this instance
+    /// and are skipped ([`crate::loopguard`]). Empty = no check.
+    pub instance_marker: String,
 }
 
 impl MailWorkerConfig {
@@ -60,6 +63,7 @@ impl MailWorkerConfig {
             mail,
             audit_log_enabled: core.audit_log_enabled,
             gpg: gpg::GpgConfig::from_core(core),
+            instance_marker: crate::loopguard::marker_from_core(core),
         }
     }
 }

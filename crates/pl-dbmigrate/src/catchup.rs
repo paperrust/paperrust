@@ -441,7 +441,7 @@ pub async fn apply_in_place(conn: &mut sqlx::PgConnection, plan: &Plan, media: O
         for part in &step.parts {
             match part {
                 Part::Sql(sql) => {
-                    sqlx::raw_sql(sql.as_str())
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
                         .execute(&mut *tx)
                         .await
                         .with_context(|| format!("Nachholen {app}.{name} fehlgeschlagen"))?;
@@ -469,8 +469,27 @@ pub async fn apply_in_place(conn: &mut sqlx::PgConnection, plan: &Plan, media: O
         out.done.push(format!("{app}.{name}"));
     }
     sqlx::raw_sql("SET CONSTRAINTS ALL DEFERRED").execute(&mut *tx).await?;
-    tx.commit().await.context("COMMIT des Nachholens fehlgeschlagen – Datenbank unverändert")?;
+    // a failed COMMIT has an unknown outcome: no claim here, the caller looks it up with
+    // [`committed`] (audit PR-376)
+    tx.commit().await.context("COMMIT des Nachholens fehlgeschlagen – Ausgang unbekannt")?;
     Ok(out)
+}
+
+/// The migration the catch-up of `plan` records last (same order as [`apply_in_place`]).
+pub fn last_recorded(plan: &Plan) -> Option<(String, String)> {
+    plan.marks.last().or(plan.steps.last()).cloned()
+}
+
+/// Has a catch-up been committed in the database `url`? All steps run in one transaction and
+/// the last statement records the migration `app.name` ([`last_recorded`]), so that row tells the
+/// outcome. Used after a failure or interruption instead of assuming a rollback (audit PR-376).
+pub async fn committed(url: &str, app: &str, name: &str) -> Result<bool> {
+    use sqlx::Connection;
+    let mut c = crate::migrate::connect_target(url).await?;
+    let n: Result<i64, sqlx::Error> =
+        sqlx::query_scalar("SELECT count(*) FROM django_migrations WHERE app = $1 AND name = $2").bind(app).bind(name).fetch_one(&mut c).await;
+    let _ = c.close().await;
+    Ok(n? > 0)
 }
 
 /// Data migrations that cannot be written as SQL.
@@ -518,32 +537,42 @@ async fn sha256_checksums(tx: &mut sqlx::PgConnection, media: Option<&std::path:
         ));
         return Ok(());
     };
-    let orig = media.join("documents").join("originals");
-    let arch = media.join("documents").join("archive");
+    // files are only read below these two folders: a path from the database that leaves them
+    // (absolute, `..`, link) would put the hash of a foreign file into the database (audit PR-023)
+    use crate::assist::{Located, Root};
+    let orig = Root::new(&media.join("documents").join("originals"));
+    let arch = Root::new(&media.join("documents").join("archive"));
     let mut missing: Vec<String> = Vec::new();
+    let mut outside: Vec<String> = Vec::new();
     let mut updated = 0usize;
     for r in rows {
         let id: i32 = r.try_get(0)?;
         let filename: Option<String> = r.try_get(1)?;
         let archive: Option<String> = r.try_get(2)?;
         let fname = filename.filter(|f| !f.is_empty()).unwrap_or_else(|| format!("{id:07}.pdf"));
-        let p = orig.join(&fname);
-        let ck = if p.is_file() {
-            Some(sha256_file(&p).with_context(|| format!("{} lesen", p.display()))?)
-        } else {
-            missing.push(format!("Dokument {id}: Original {fname}"));
-            None
+        let ck = match orig.locate(&fname) {
+            Located::File(p) => Some(sha256_file(&p).with_context(|| format!("{} lesen", p.display()))?),
+            Located::Missing => {
+                missing.push(format!("Dokument {id}: Original {fname}"));
+                None
+            }
+            Located::Outside => {
+                outside.push(format!("Dokument {id}: Original {fname}"));
+                None
+            }
         };
         let ack = match &archive {
-            Some(a) => {
-                let p = arch.join(a);
-                if p.is_file() {
-                    Some(sha256_file(&p).with_context(|| format!("{} lesen", p.display()))?)
-                } else {
+            Some(a) => match arch.locate(a) {
+                Located::File(p) => Some(sha256_file(&p).with_context(|| format!("{} lesen", p.display()))?),
+                Located::Missing => {
                     missing.push(format!("Dokument {id}: Archiv {a}"));
                     None
                 }
-            }
+                Located::Outside => {
+                    outside.push(format!("Dokument {id}: Archiv {a}"));
+                    None
+                }
+            },
             None => None,
         };
         if ck.is_some() || ack.is_some() {
@@ -563,6 +592,14 @@ async fn sha256_checksums(tx: &mut sqlx::PgConnection, media: Option<&std::path:
             "SHA-256: {updated} Dokument(e) neu berechnet; {} Datei(en) fehlen, deren Prüfsumme bleibt (wie bei paperless-ngx): {}",
             missing.len(),
             missing.iter().take(10).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    if !outside.is_empty() {
+        notes.push(format!(
+            "SHA-256: {} Dateipfad(e) aus der Datenbank führen aus dem Medienordner hinaus und wurden NICHT gelesen, deren \
+             Prüfsumme bleibt: {}",
+            outside.len(),
+            outside.iter().take(10).cloned().collect::<Vec<_>>().join("; ")
         ));
     }
     Ok(())

@@ -48,7 +48,7 @@ pub async fn ensure_pool(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut c = pool.acquire().await?;
     let exists: bool = sqlx::query_scalar(EXISTS_SQL).fetch_one(&mut *c).await?;
     if !exists {
-        sqlx::query(&create_script()).execute(&mut *c).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*create_script())).execute(&mut *c).await?;
     }
     READY.store(true, Ordering::Relaxed);
     Ok(())
@@ -62,7 +62,7 @@ pub async fn ensure_conn(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     }
     let exists: bool = sqlx::query_scalar(EXISTS_SQL).fetch_one(&mut *conn).await?;
     if !exists {
-        sqlx::query(&create_script()).execute(&mut *conn).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*create_script())).execute(&mut *conn).await?;
     }
     Ok(())
 }

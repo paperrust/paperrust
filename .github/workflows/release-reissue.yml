@@ -1,6 +1,12 @@
 # Re-creates an existing release as github-actions[bot]: same tag, same files, same notes.
 # Used once for 0.1.0/0.1.1, which were created with a personal token (author shown on GitHub).
-# Download counts start again at 0. The tag itself is kept.
+# Download counts start again at 0. The tag itself is kept, and so is the pre-release state; a
+# pre-release is never marked as latest. Drafts are refused (they have no tag to keep).
+#
+# Recovery if the run stops between delete and create: the artifact "reissue-<tag>" of that run (kept
+# 30 days) holds all files, notes.md, title.txt and state.env (tag object, pre-release flag). Unpack it
+# and run, with the values from state.env:
+#   gh release create <tag> out/* --verify-tag --title "$(cat title.txt)" --notes-file notes.md --latest=false [--prerelease]
 name: Release reissue
 
 on:
@@ -28,6 +34,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
+      WANT_LATEST: ${{ inputs.latest }}
     steps:
       - name: Save files, notes and title of the existing release
         run: |
@@ -36,6 +43,16 @@ jobs:
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body >notes.md
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json name --jq .name >title.txt
+          # State that has to survive: draft/pre-release flag and the commit of the tag.
+          state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')
+          read -r is_draft is_pre <<<"$state"
+          [ "$is_draft" = false ] || { echo "$TAG is a draft: nothing to reissue"; exit 1; }
+          [ "$is_pre" = true ] || [ "$is_pre" = false ] || { echo "cannot read the pre-release state of $TAG: '$state'"; exit 1; }
+          # A tag name with a suffix is a pre-release even if the flag was forgotten on the old release.
+          case "$TAG" in *-*) is_pre=true ;; esac
+          if [ "$is_pre" = true ] && [ "$WANT_LATEST" = true ]; then echo "$TAG is a pre-release and cannot be marked as latest"; exit 1; fi
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
+          { echo "TAG=$TAG"; echo "TAG_OBJECT=$sha"; echo "PRERELEASE=$is_pre"; } | tee state.env
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"' | sort >expected.txt
           (cd out && for f in *; do echo "$f $(stat -c %s "$f")"; done) | sort >got.txt
           diff expected.txt got.txt
@@ -50,14 +67,22 @@ jobs:
             out/
             notes.md
             title.txt
+            state.env
           retention-days: 30
       - name: Re-create as github-actions[bot] (tag kept)
         run: |
-          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
-          echo "tag $TAG -> $sha"
+          . ./state.env
+          echo "tag $TAG -> $TAG_OBJECT, pre-release: $PRERELEASE"
+          flags=(--latest=false)
+          if [ "$WANT_LATEST" = true ]; then flags=(--latest); fi
+          if [ "$PRERELEASE" = true ]; then flags=(--prerelease --latest=false); fi
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
-          latest=--latest=false
-          if [ "${{ inputs.latest }}" = true ]; then latest=--latest; fi
           gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$(cat title.txt)" --notes-file notes.md "$latest"
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json author,assets --jq '"author: \(.author.login), files: \(.assets | length)"'
+            --title "$(cat title.txt)" --notes-file notes.md "${flags[@]}"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json author,assets,isPrerelease --jq '"author: \(.author.login), files: \(.assets | length), pre-release: \(.isPrerelease)"'
+          # Same tag object, same files, same pre-release state as before.
+          now=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
+          [ "$now" = "$TAG_OBJECT" ] || { echo "tag $TAG moved: $TAG_OBJECT -> $now"; exit 1; }
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"' | sort >after.txt
+          diff expected.txt after.txt
+          [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)" = "$PRERELEASE" ]

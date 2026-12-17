@@ -380,16 +380,24 @@ pub fn pk_missing_msg(v: &Value) -> String {
     format!("Invalid pk \"{}\" - object does not exist.", py_str(v))
 }
 
-/// DRF `DateTimeField` (allow_null=True, required=False).
-pub fn datetime_field(data: &Map<String, Value>, name: &str, partial: bool, errs: &mut Errors) -> F<Option<chrono::DateTime<chrono::Utc>>> {
+/// DRF `DateTimeField` (allow_null=True, required=False). `html_input`: the body was form data
+/// (`shim::is_html_input`). Only there does DRF read an empty field as null (`Field.get_value`);
+/// in JSON `""` is a format error and `null` is the way to say "no value" (audit PR-313).
+pub fn datetime_field(
+    data: &Map<String, Value>,
+    name: &str,
+    partial: bool,
+    html_input: bool,
+    errs: &mut Errors,
+) -> F<Option<chrono::DateTime<chrono::Utc>>> {
     let v = get(data, name);
     if let Some(r) = empty_values(v, name, false, partial, true, errs) {
         return r;
     }
     let Some(v) = v else { return F::Absent };
     match v {
-        // DRF: empty string with allow_null → None
-        Value::String(s) if s.is_empty() => F::Val(None),
+        // DRF form input: empty field with allow_null → None
+        Value::String(s) if s.is_empty() && html_input => F::Val(None),
         Value::String(s) => match parse_dt(s) {
             Ok(d) => F::Val(Some(d)),
             Err(msg) => {
@@ -420,6 +428,25 @@ mod tests {
 
     fn m(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap_or_default()
+    }
+
+    /// Audit PR-313: `""` in JSON must not silently become "no expiration".
+    #[test]
+    fn empty_datetime_is_null_only_in_forms() {
+        let d = m(json!({"expiration": ""}));
+        let mut e = Errors::default();
+        assert_eq!(datetime_field(&d, "expiration", false, true, &mut e), F::Val(None));
+        assert!(e.0.is_empty());
+        let mut e = Errors::default();
+        assert_eq!(datetime_field(&d, "expiration", false, false, &mut e), F::Err);
+        assert!(e.0["expiration"][0].as_str().is_some_and(|t| t.starts_with("Datetime has wrong format.")), "{:?}", e.0);
+        // explicit null and a missing field stay "no expiration" in both formats
+        for html in [true, false] {
+            let mut e = Errors::default();
+            assert_eq!(datetime_field(&m(json!({"expiration": null})), "expiration", false, html, &mut e), F::Val(None));
+            assert_eq!(datetime_field(&m(json!({})), "expiration", false, html, &mut e), F::Absent);
+            assert!(e.0.is_empty());
+        }
     }
 
     #[test]

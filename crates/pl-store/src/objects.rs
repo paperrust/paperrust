@@ -57,7 +57,7 @@ fn base(spec: &Spec, user: &User) -> SelectStatement {
 
 async fn fetch(store: &Store, q: &SelectStatement) -> DomainResult<Vec<PgRow>> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).fetch_all(&store.db).await.map_err(db_err)
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&store.db).await.map_err(db_err)
 }
 
 fn parse_sort(s: Option<&str>) -> DomainResult<(&'static str, bool)> {
@@ -96,7 +96,7 @@ pub(crate) async fn list(store: &Store, p: &Principal, kind: Kind, req: &ListReq
         let mut outer = Query::select();
         outer.expr(Expr::cust("count(*)::int8")).from_subquery(cq, a("sub"));
         let (sql, values) = outer.build_sqlx(PostgresQueryBuilder);
-        Some(sqlx::query_scalar_with::<_, i64, _>(&sql, values).fetch_one(&store.db).await.map_err(db_err)?)
+        Some(sqlx::query_scalar_with::<_, i64, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&store.db).await.map_err(db_err)?)
     } else {
         None
     };
@@ -104,7 +104,8 @@ pub(crate) async fn list(store: &Store, p: &Principal, kind: Kind, req: &ListReq
         let c = KeysetCursor::decode_for(c, &sort_key)?;
         let op = if desc { "<" } else { ">" };
         if sort == "name" {
-            let v = c.v.as_str().unwrap_or_default().to_string();
+            // a name is any text, but PostgreSQL has no NUL in text values (PR-154: 400, not 500)
+            let v = c.v.as_str().filter(|s| !s.contains('\0')).ok_or_else(|| DomainError::field("cursor", "Invalid cursor."))?.to_string();
             q.and_where(Expr::cust_with_values(
                 format!("({col}, o.id) {op} ($1, $2)"),
                 [sea_query::Value::from(v), sea_query::Value::from(c.id)],
@@ -234,6 +235,8 @@ async fn build(
         }
         _ => HashMap::new(),
     };
+    // PR-153: without the model permission for documents no count at all (`None`, not `0`)
+    let document_count = document_count && may_count_documents(user);
     let counts = if document_count && matches!(spec.kind, Kind::Tag | Kind::Correspondent | Kind::DocumentType | Kind::StoragePath) {
         document_counts(store, user, spec.kind, &ids).await?
     } else {
@@ -386,6 +389,17 @@ pub(crate) async fn filter_rules(store: &Store, ids: &[i64]) -> DomainResult<Has
     Ok(out)
 }
 
+/// May `user` learn how many documents an object is assigned to?
+///
+/// The counts only cover documents the user has object access to (own, ownerless, shared), but
+/// that predicate knows nothing of the model permission: an account with `view_tag` and without
+/// `documents.view_document` cannot list documents and still read how many there are per tag,
+/// correspondent, type or storage path (audit PR-153). Without `documents.view_document`
+/// lists and details therefore carry no document count.
+fn may_count_documents(user: &User) -> bool {
+    user.is_active && user.has_perm("documents.view_document")
+}
+
 /// Number of documents visible to the user per object (like v1 `document_count`).
 async fn document_counts(store: &Store, user: &User, kind: Kind, ids: &[i64]) -> DomainResult<HashMap<i64, i64>> {
     if ids.is_empty() {
@@ -411,7 +425,7 @@ async fn document_counts(store: &Store, user: &User, kind: Kind, ids: &[i64]) ->
         }
     };
     let rows: Vec<(i64, i64)> =
-        sqlx::query_as(&sql).bind(ids.iter().map(|i| *i as i32).collect::<Vec<_>>()).fetch_all(&store.db).await.map_err(db_err)?;
+        sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ids.iter().map(|i| *i as i32).collect::<Vec<_>>()).fetch_all(&store.db).await.map_err(db_err)?;
     Ok(rows.into_iter().collect())
 }
 
@@ -467,6 +481,30 @@ mod tests {
         assert_eq!(text_color("#a6cee3"), "#000000");
         assert_eq!(text_color("#1f78b4"), "#ffffff");
         assert_eq!(text_color("zz"), "#000000");
+    }
+
+    /// Audit PR-153: document counts only with the model permission to view documents.
+    #[test]
+    fn document_counts_need_the_document_model_permission() {
+        let user = |active: bool, perms: &[&str]| User {
+            id: 7,
+            username: "u".into(),
+            password: String::new(),
+            first_name: String::new(),
+            last_name: String::new(),
+            email: String::new(),
+            is_active: active,
+            is_staff: false,
+            is_superuser: false,
+            last_login: None,
+            date_joined: chrono::DateTime::<chrono::Utc>::default(),
+            groups: Vec::new(),
+            permissions: perms.iter().map(|p| (*p).to_string()).collect(),
+        };
+        // may read tags, may not view documents: no counts
+        assert!(!may_count_documents(&user(true, &["documents.view_tag", "documents.view_correspondent"])));
+        assert!(may_count_documents(&user(true, &["documents.view_tag", "documents.view_document"])));
+        assert!(!may_count_documents(&user(false, &["documents.view_tag", "documents.view_document"])));
     }
 
     #[test]

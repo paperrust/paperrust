@@ -8,6 +8,9 @@
 #   "django"        = alter Wert, wird mit Warnung als "an" gelesen
 # Unbekannte ids sind ein Startfehler. PAPERRUST_ROUTES zeigt auf die Datei; fehlt sie, laufen alle
 # Routen (Fehler nur, wenn PAPERRUST_ROUTES sie ausdruecklich nennt).
+# Exception: the "ai.*" entries belong to the optional AI module. A server built without the
+# feature `ai` ignores them with a warning, so this file works for both builds; any other unknown
+# id (a typo) still stops the start.
 #
 # Die Eintraege unten sind Geschichte (Freigabeliste aus dem Abgleich gegen Django v3.4.2) und harmlos:
 #   Lesen  1787/1797 identisch, 0 Fehler (results/parity/full/2026-11-08_163716.md + Fixes W19)

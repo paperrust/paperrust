@@ -135,7 +135,14 @@ impl AuthCache {
         (t.elapsed() < self.ttl && a.credential.expose() == token).then(|| a.clone())
     }
 
-    fn put(&self, token: &str, actor: &Actor) {
+    /// Forgets a login (PR-318: the token turned out to be revoked).
+    pub(crate) fn invalidate(&self, token: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.remove(&Self::key(token));
+        }
+    }
+
+    pub(crate) fn put(&self, token: &str, actor: &Actor) {
         if self.ttl.is_zero() {
             return;
         }

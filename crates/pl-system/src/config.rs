@@ -301,7 +301,7 @@ pub fn model_field_names() -> impl Iterator<Item = &'static str> {
 /// `serializer.data` of the row `id` (after an update).
 pub async fn serialize_by_id(state: &AppState, ctx: &RequestContext, id: i32) -> Result<Value> {
     let (sql, values) = select(Some(id)).build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_optional(state.db()).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(state.db()).await?;
     let Some(row) = row else { return Err(ApiError::not_found_model("ApplicationConfiguration").into()) };
     serialize_row(&row, ctx, &script_prefix(state), &env_names(state))
 }
@@ -319,7 +319,7 @@ fn require_view(auth: &AuthUser) -> Result<()> {
 pub async fn list(State(state): State<AppState>, ctx: RequestContext, auth: AuthUser) -> Result<Response> {
     require_view(&auth)?;
     let (sql, values) = select(None).build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(state.db()).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(state.db()).await?;
     let prefix = script_prefix(&state);
     let env = env_names(&state);
     let data: Result<Vec<Value>> = rows.iter().map(|r| serialize_row(r, &ctx, &prefix, &env)).collect();
@@ -341,7 +341,7 @@ pub async fn retrieve(
         return Err(ApiError::not_found_model("ApplicationConfiguration").into());
     };
     let (sql, values) = select(Some(id)).build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_optional(state.db()).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(state.db()).await?;
     let Some(row) = row else { return Err(ApiError::not_found_model("ApplicationConfiguration").into()) };
     let v = serialize_row(&row, &ctx, &script_prefix(&state), &env_names(&state))?;
     Ok(Drf::ok(v).into_response())

@@ -91,7 +91,7 @@ pub async fn record(conn: &mut PgConnection, task: &Task) -> Result<(), ApiError
     .map_err(|e| ApiError::Uncaught(format!("sea-query: {e}")))?;
     q.on_conflict(OnConflict::column(Alias::new("task_id")).do_nothing().to_owned());
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
     Ok(())
 }
 

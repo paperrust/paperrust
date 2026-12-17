@@ -167,6 +167,7 @@
                 {#if secs >= 60}<p class="d2-muted small">{t('m.assistant.still_working')}</p>{/if}
               {/if}
               {#if m.error}<p class="err" role="alert"><Icon name="exclamation-triangle" /> {m.error}</p>{/if}
+              {#if m.withheld}<p class="hint" role="note" data-testid="d2-answer-withheld"><Icon name="info-circle" /> {t('m.assistant.answer_withheld')}</p>{/if}
               {#if m.sourcesOnly && !m.citations.length}
                 <p class="hint" role="note" id="d2-no-hits"><Icon name="info-circle" /> {t('m.assistant.no_matching_passages_found')}</p>
               {:else if m.sourcesOnly}

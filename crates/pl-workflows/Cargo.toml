@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 pl-core.workspace = true
 pl-authz.workspace = true
+# shared relative date parser of the custom field query (PR-180)
+pl-docfilter.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

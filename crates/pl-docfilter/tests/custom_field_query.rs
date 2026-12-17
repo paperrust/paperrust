@@ -135,14 +135,25 @@ fn nested_error_paths() {
     assert_eq!(err(r#"["string_field", 5, "x"]"#), json!({"custom_field_query": {"1": ["string does not support query expr 5."]}}));
 }
 
+/// PR-109: queries a client can get wrong are validation errors (upstream: unhandled exception, 500).
 #[test]
-fn unhandled_upstream_exceptions_are_internal() {
-    // op.lower() on non-string → AttributeError
-    assert!(is_internal(&filter_sql(&cfq(r#"[5, [["string_field", "exists", true]]]"#))));
-    // unhashable field key
-    assert!(is_internal(&filter_sql(&cfq(r#"[["a"], "exact", "x"]"#))));
-    // year__exists → FieldError
-    assert!(is_internal(&filter_sql(&cfq(r#"["date_field", "year__exists", true]"#))));
+fn upstream_exceptions_from_client_input_are_validation_errors() {
+    // op.lower() on non-string → upstream AttributeError
+    assert_eq!(
+        err(r#"[5, [["string_field", "exists", true]]]"#),
+        json!({"custom_field_query": {"0": ["Invalid logical operator 5"]}})
+    );
+    // unhashable field key → upstream TypeError
+    assert_eq!(err(r#"[["a"], "exact", "x"]"#), json!({"custom_field_query": {"0": ["['a'] is not a valid custom field."]}}));
+    assert_eq!(err(r#"[{"a": 1}, "exact", "x"]"#), json!({"custom_field_query": {"0": ["{'a': 1} is not a valid custom field."]}}));
+    // year__exists → upstream FieldError
+    assert_eq!(
+        err(r#"["date_field", "year__exists", true]"#),
+        json!({"custom_field_query": {"1": ["date does not support query expr 'year__exists'."]}})
+    );
+    // int too large for float() → upstream OverflowError
+    let huge = format!(r#"["float_field", "gt", {}]"#, "9".repeat(400));
+    assert_eq!(err(&huge), json!({"custom_field_query": {"2": ["A valid number is required."]}}));
     // Year outside 1..9999 → upstream ValueError (500); PaperRust 400
     assert_eq!(
         validation(filter_sql(&cfq(r#"["date_field", "year__exact", 0]"#))),
@@ -213,7 +224,14 @@ fn atom_sql_shapes() {
     ends(&ok(r#"["monetary_field", "gt", "USD99.00"]"#), r#""cq"."value_monetary_amount" > (CAST('9900e-2' AS numeric)))"#);
     ends(&ok(r#"["monetary_field", "exact", "100"]"#), r#""cq"."value_monetary_amount" = (CAST('100e0' AS numeric)))"#);
     has(&ok(r#"["monetary_field", "icontains", "USD"]"#), r#""cq"."value_monetary""#);
-    assert!(is_internal(&filter_sql(&cfq(r#"["monetary_field", "gt", "-inf"]"#))));
+    // non-finite amount: upstream 500 (django ValidationError unhandled), here the field error (PR-109)
+    for bad in ["-inf", "Infinity", "NaN"] {
+        assert_eq!(
+            err(&format!(r#"["monetary_field", "gt", "{bad}"]"#)),
+            json!({"custom_field_query": {"2": ["A valid number is required."]}}),
+            "{bad}"
+        );
+    }
     // Float/Bool/Int
     ends(&ok(r#"["float_field", "range", [-0.05, 0.05]]"#), r#"("cq"."value_float" BETWEEN -0.05 AND 0.05))"#);
     ends(&ok(r#"["boolean_field", "exact", "yes"]"#), r#""cq"."value_bool" = TRUE)"#);
@@ -250,6 +268,73 @@ fn document_link_contains() {
     );
     // NOT(empty) → no filter
     assert_eq!(run(r#"["NOT", ["documentlink_field", "contains", [7]]]"#), "");
+}
+
+/// PR-106: back references of a document the caller cannot see count as little as those of a
+/// document that does not exist.
+#[test]
+fn document_link_contains_respects_source_visibility() {
+    let mut db = upstream_fields();
+    db.links = vec![(1, 8, json!([10, 11])), (2, 8, json!([10, 11, 12]))];
+    db.hidden_docs = vec![2];
+    let mut restricted = ctx();
+    restricted.viewer = pl_docfilter::Viewer::of(&regular_user());
+    assert!(restricted.viewer.is_some());
+    let run = |q: &str, c: &pl_docfilter::FilterContext| filter_sql_with(&cfq(q), &regular_user(), c, &db).unwrap();
+    // visible source: unchanged
+    assert_eq!(run(r#"["documentlink_field", "contains", [1]]"#, &restricted), r#"WHERE "documents_document"."id" IN (10, 11)"#);
+    // hidden source 2: same answer as for the missing document 7
+    assert_eq!(run(r#"["documentlink_field", "contains", [2]]"#, &restricted), "WHERE FALSE");
+    assert_eq!(run(r#"["documentlink_field", "contains", [7]]"#, &restricted), "WHERE FALSE");
+    assert_eq!(run(r#"["documentlink_field", "contains", [1, 2]]"#, &restricted), "WHERE FALSE");
+    // without a caller (superuser, system context) the back references stay usable
+    assert_eq!(run(r#"["documentlink_field", "contains", [2]]"#, &ctx()), r#"WHERE "documents_document"."id" IN (10, 11, 12)"#);
+    // AST path
+    let p = futures::executor::block_on(pl_docfilter::cfquery::custom_field_query_pred(
+        r#"["documentlink_field", "contains", [2]]"#,
+        "custom_field_query",
+        &restricted,
+        &db,
+    ))
+    .unwrap();
+    assert_eq!(p, pl_domain::filter::Pred::False);
+}
+
+/// PR-107: bounded id lists and back references, set based intersection.
+#[test]
+fn document_link_contains_is_bounded() {
+    use pl_docfilter::cfquery::{DOC_LINK_MAX_BACKREFS, DOC_LINK_MAX_IDS};
+    let mut db = upstream_fields();
+    // 400 sources that each link to the same 300 documents: 120 000 linked ids > budget
+    let targets: Vec<i64> = (1000..1300).collect();
+    db.links = (1..=400).map(|d| (d, 8, json!(targets))).collect();
+    let list = |n: i64| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    // within both budgets: 100 sources × 300 = 30 000
+    let ok_sql = filter_sql_with(&cfq(&format!(r#"["documentlink_field", "contains", [{}]]"#, list(100))), &superuser(), &ctx(), &db).unwrap();
+    assert!(ok_sql.starts_with(r#"WHERE "documents_document"."id" IN (1000, 1001, "#), "{}", &ok_sql[..80]);
+    // duplicates are counted once
+    let dup = filter_sql_with(&cfq(r#"["documentlink_field", "contains", [1, 1, 1, 2]]"#), &superuser(), &ctx(), &db).unwrap();
+    assert!(dup.starts_with(r#"WHERE "documents_document"."id" IN (1000, "#));
+    // too many linked ids
+    const { assert!(400 * 300 > DOC_LINK_MAX_BACKREFS) };
+    let v = validation(filter_sql_with(
+        &cfq(&format!(r#"["documentlink_field", "contains", [{}]]"#, list(400))),
+        &superuser(),
+        &ctx(),
+        &db,
+    ));
+    assert_eq!(
+        v,
+        json!({"custom_field_query": [format!("Too many linked documents for a document link query (more than {DOC_LINK_MAX_BACKREFS}).")]})
+    );
+    // too many ids in one value
+    let v = validation(filter_sql_with(
+        &cfq(&format!(r#"["documentlink_field", "contains", [{}]]"#, list(DOC_LINK_MAX_IDS as i64 + 1))),
+        &superuser(),
+        &ctx(),
+        &db,
+    ));
+    assert_eq!(v, json!({"custom_field_query": {"2": [format!("Ensure this field has no more than {DOC_LINK_MAX_IDS} elements.")]}}));
 }
 
 #[test]

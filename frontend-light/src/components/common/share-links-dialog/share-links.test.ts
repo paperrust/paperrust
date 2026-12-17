@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { daysRemainingLabel, defaultShareVersion, redactionNotice, shareMode, shareUrl, shareVersions } from './share-links'
+import { daysRemainingLabel, defaultShareVersion, needsVersionChoice, redactionNotice, shareMode, shareUrl, shareVersions } from './share-links'
 import { bundleIds, redactedVersionMap } from '../share-link-bundle-dialog/share-link-bundle'
 
 /** Minimal Document with <meta> values like pl-server (frontend/patches/09) */
@@ -50,10 +50,19 @@ describe('Teilen und Schwärzen (pl-pdftools §4.1)', () => {
     expect(l.map((v) => [v.id, v.number, v.redacted, v.isRoot])).toEqual([[10, 1, false, true], [11, 2, false, false], [12, 3, true, false]])
   })
 
-  it('Vorauswahl: neueste geschwärzte Version, sonst Root', () => {
+  it('Vorauswahl: neueste geschwärzte Version; ohne Versionen Root', () => {
     expect(defaultShareVersion(shareVersions(api, 10), 10)).toBe(12)
-    expect(defaultShareVersion(shareVersions([{ id: 11 }, { id: 10 }], 10), 10)).toBe(10)
     expect(defaultShareVersion(shareVersions(undefined, 10), 10)).toBe(10)
+    expect(needsVersionChoice(shareVersions(api, 10))).toBe(false)
+    expect(needsVersionChoice(shareVersions(undefined, 10))).toBe(false)
+  })
+
+  // Audit PR-276: the redaction mark of version 11 was not recorded – the readable original (root)
+  // must not be preselected, the user has to choose
+  it('mehrere Versionen ohne Schwärzungsmerkmal: keine Vorauswahl, ausdrückliche Wahl nötig', () => {
+    const unmarked = shareVersions([{ id: 11, version_label: 'Redacted' }, { id: 10 }], 10)
+    expect(needsVersionChoice(unmarked)).toBe(true)
+    expect(defaultShareVersion(unmarked, 10)).toBeUndefined()
   })
 
   it('Hinweis nennt geschwärzte und lesbare Versionen, ohne Schwärzung keiner', () => {

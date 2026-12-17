@@ -30,6 +30,10 @@ pub struct Fake {
     pub adf_empty: bool,
     /// foreign host in Location
     pub evil_location: bool,
+    /// wait this long before the final `404` (no more pages) – window for a late cancel
+    pub done_delay_ms: u64,
+    /// every `NextDocument` answer is this (multi-page) PDF instead of a JPEG page
+    pub pdf_bundle: Option<Vec<u8>>,
     // State
     pub duplex: AtomicBool,
     pub feeder: AtomicBool,
@@ -111,10 +115,16 @@ async fn next(State(f): S, Path(_job): Path<String>) -> Response {
         f.sheets
     };
     if delivered >= total {
+        if f.done_delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(f.done_delay_ms)).await;
+        }
         return StatusCode::NOT_FOUND.into_response();
     }
     f.delivered.fetch_add(1, Ordering::SeqCst);
     f.not_ready_left.store(f.not_ready_each, Ordering::SeqCst);
+    if let Some(pdf) = &f.pdf_bundle {
+        return ([(header::CONTENT_TYPE, "application/pdf")], pdf.clone()).into_response();
+    }
     ([(header::CONTENT_TYPE, "image/jpeg")], page_jpeg(delivered)).into_response()
 }
 
@@ -123,15 +133,30 @@ async fn cancel(State(f): S, Path(_job): Path<String>) -> Response {
     StatusCode::OK.into_response()
 }
 
-pub async fn start_fake(f: Fake) -> (Arc<Fake>, Client) {
-    let f = Arc::new(f);
-    let app = Router::new()
+/// The routes of the test scanner.
+pub fn router(f: Arc<Fake>) -> Router {
+    Router::new()
         .route("/eSCL/ScannerCapabilities", get(caps))
         .route("/eSCL/ScannerStatus", get(status))
         .route("/eSCL/ScanJobs", post(create))
         .route("/eSCL/ScanJobs/{job}/NextDocument", get(next))
         .route("/eSCL/ScanJobs/{job}", delete(cancel))
-        .with_state(f.clone());
+        .with_state(f)
+}
+
+/// A PDF with `pages` pages (as a device delivers it that only speaks PDF).
+pub fn pdf_with_pages(pages: usize) -> Vec<u8> {
+    let t = tempfile::tempdir().unwrap();
+    let dst = t.path().join("bundle.pdf");
+    let pages: Vec<pl_scan::escl::Page> =
+        (0..pages).map(|n| pl_scan::escl::Page { content_type: "image/jpeg".into(), data: page_jpeg(n) }).collect();
+    pl_scan::pdf::write_pdf(&pages, 100, &dst).unwrap();
+    std::fs::read(&dst).unwrap()
+}
+
+pub async fn start_fake(f: Fake) -> (Arc<Fake>, Client) {
+    let f = Arc::new(f);
+    let app = router(f.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     tokio::spawn(async move {

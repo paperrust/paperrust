@@ -234,18 +234,21 @@ DELETE: `?id=` fehlt → 400 `{"id":"This field is required."}`, nicht ganzzahli
   → 403 Klartext `Insufficient permissions`.
 - Einträge: `auditlog_logentry` mit `content_type = documents.document` und `object_id = id`
   (`ORDER BY timestamp DESC`) → `{"id","timestamp","action","changes","actor":{id,username}/null}`;
-  danach für alle nicht gelöschten CustomFieldInstances des Dokuments (`content_type =
-  documents.customfieldinstance`, `object_id IN (...)`) →
-  `changes = {"custom_fields":{"type":"custom_field","field": repr.split(":")[0].strip(),
-  "value": repr.split(":")[1].strip()}}`. Gesamt stabil nach `timestamp` absteigend sortiert.
+  danach für alle CustomFieldInstances des Dokuments, auch entfernte (upstream: nur nicht gelöschte;
+  Known differences 15, PR-346) (`content_type = documents.customfieldinstance`, `object_id IN (...)`) →
+  `changes = {"custom_fields":{"type":"custom_field","field": …, "value": …}}` aus `object_repr`
+  (`"<Feldname> : <Wert>"`; upstream `repr.split(":")[0]`/`[1]`, hier ohne Abschneiden am Doppelpunkt,
+  Known differences 15, PR-347). Gesamt stabil nach `timestamp` absteigend sortiert.
   `action`: 0 `create`, 1 `update`, 2 `delete`, 3 `access` (übersetzt nach Sprache der Anfrage).
 
 ### documents.next_asn — GET /api/documents/next_asn/
 
 - Rechte: `IsAuthenticated` + Modellrecht `view_document`.
 - `MAX(archive_serial_number)` über alle Dokumente **inkl. Papierkorb** (upstream `Document.objects`
-  ohne Papierkorb, Known differences 11), alle inkl. Versionen, **ohne** Rechtefilter, `default=0`,
-  Antwort `max + 1` als nackte Zahl.
+  ohne Papierkorb, Known differences 11), alle inkl. Versionen, `default=0`,
+  Antwort `max + 1` als nackte Zahl. **Ohne** Rechtefilter nur für Aufrufer mit Modellrecht
+  `change_document`; reine Lesekonten: Maximum über die für sie sichtbaren Dokumente (Known differences 15,
+  PR-348).
 
 ### documents.selection_data — POST /api/documents/selection_data/
 
@@ -269,8 +272,9 @@ Körper → `{}`.
   (Existenz über `Document.objects`).
 - `all=true`: ids = permitted ∩ Roots ∩ `DocumentFilterSet(filters)` (pl-docfilter) ∩ Volltext
   (pl-search, falls Suchparameter) − `excluded_documents`.
-- Danach: `Document.objects.filter(pk__in=ids).count() != len(ids)` oder nicht alle permitted →
-  403 Klartext `Insufficient permissions`.
+- upstream danach: `Document.objects.filter(pk__in=ids).count() != len(ids)` oder nicht alle permitted →
+  403 Klartext `Insufficient permissions`. PaperRust: schon die Feldprüfung zählt nur vorhandene **und**
+  sichtbare Dokumente → 400 wie bei fehlenden ids, kein 403 mehr (Known differences 15, PR-101).
 - Antwort: `{"selected_correspondents":[{id,document_count}], "selected_tags", "selected_document_types",
   "selected_storage_paths", "selected_custom_fields"}` – **alle** Objekte (ohne Rechtefilter).
   Abfrage je Beziehung `Model.objects.annotate(document_count=Count(Case(When(<rel>__id__in=ids,
@@ -348,7 +352,8 @@ Quelle: `DocumentViewSet.metadata`, `get_metadata`, `get_filesize`, `_resolve_re
    (`pl_files::conditional`).
 4. View: `Document.objects.get(id=pk)` (ohne Papierkorb) → 404 `{"detail":"Not found."}`; Root-Recht
    `view_document` (owner-aware) sonst **zurückgegebenes** `403 Insufficient permissions`
-   (text/html, mit ETag/Last-Modified/Cache-Control wie upstream). Effektives Dokument: Version
+   (text/html, mit Cache-Control, **ohne** ETag/Last-Modified). Seit Audit PR-097 laufen diese beiden
+   Prüfungen **vor** Schritt 3 (Known differences 15): 404/403 unabhängig von Cache-Headern. Effektives Dokument: Version
    direkt, sonst neueste bzw. `?version=` (ungültig → 404 `Invalid version parameter`).
 5. Antwort (Reihenfolge): `original_checksum, original_size, original_mime_type, media_filename,
    has_archive_version, original_metadata, archive_checksum, archive_media_filename,
@@ -365,10 +370,11 @@ Quelle: `DocumentViewSet.metadata`, `get_metadata`, `get_filesize`, `_resolve_re
 Quelle: `DocumentViewSet.suggestions`, `matching.match_*` (mit `user=request.user`),
 `classifier.load_classifier`, `get_date_parser`, `NUMBER_OF_SUGGESTED_DATES`.
 
-1. `initial()` wie oben; `condition()` ohne ETag/Last-Modified (siehe Known differences 8).
+1. `initial()` wie oben; `condition()` erst **nach** Schritt 2 und dem Laden der Kandidaten, ETag siehe
+   Known differences 15 (PR-100).
 2. `get_object_or_404(Document.objects, pk=pk)`: Nicht-Zahl → 500, fehlt/Papierkorb → 404
    `{"detail":"No Document matches the given query."}`.
-   `has_perms_owner_aware(user, "change_document", doc)` (Dokument selbst) sonst 403
+   `has_perms_owner_aware(user, "change_document", root)` (Wurzeldokument, PR-098) sonst 403
    `Insufficient permissions`.
 3. Klassifikator: PaperRust-Modell (`PAPERRUST_CLASSIFIER_MODEL_FILE` bzw.
    `DATA_DIR/paperrust_classifier.model`, Schwelle `PAPERLESS_CLASSIFIER_MATCH_THRESHOLD`), wie der
@@ -407,16 +413,19 @@ Quelle: `DocumentViewSet.suggestions`, `matching.match_*` (mit `user=request.use
    deterministisch – beide Seiten sortieren gleich, die Reihenfolge bei Gleichstand kann abweichen.
 4. `selection_data` mit Multipart: Dateiteile werden übersprungen; Werte kommen als Strings in dieselbe
    Validierung wie JSON (DRF wandelt sie ebenso über die Felder).
-5. `PAPERLESS_DATE_PARSER_LANGUAGES` steht nicht in `pl_core::Config` → `FilterContext` mit `None`
-   (= alle Sprachen, Standard von upstream). Gesetzte Variable wird ignoriert (CORE-REQUEST).
+5. `PAPERLESS_DATE_PARSER_LANGUAGES` (erledigt, Audit PR-108, 2026-11-29): `pl_docfilter::FilterContext::new`
+   liest den Wert über `pl_core::config::var` (auch in der Oberfläche gespeicherte Werte), damit gilt er für
+   Liste, Auswahl (`all=true`), v2-Abfragen und Workflow-Trigger wie `settings.DATE_PARSER_LANGUAGES` upstream.
+   Unbekannte Sprachcodes werden ignoriert (upstream startet damit nicht).
 6. Fehlertexte nur Englisch (DRF/Django übersetzen nach `Accept-Language`) – wie alle Crates.
 7. Fehlende Dokumente eines Suchtreffers (Index ≠ DB, schon durch die ORM-Schnittmenge praktisch
    ausgeschlossen) → 500 wie upstream (`KeyError`).
 
 8. **metadata/suggestions ohne Django-Cache** (W23): `get/set/refresh_metadata_cache` und
    `get/set/refresh_suggestions_cache` werden nicht gelesen/geschrieben (nur Performance; Django
-   prüft beim Lesen ohnehin die Prüfsummen bzw. die Klassifikator-Version). `suggestions` liefert
-   daher kein ETag/Last-Modified: upstream nimmt dafür `classifier_hash`/`classifier_modified` aus
+   prüft beim Lesen ohnehin die Prüfsummen bzw. die Klassifikator-Version). Stand 2026-11-29: `suggestions`
+   liefert ein eigenes ETag aus dem geladenen PaperRust-Modell, siehe 15 (PR-100). Ursprünglich
+   kein ETag/Last-Modified: upstream nimmt dafür `classifier_hash`/`classifier_modified` aus
    dem Django-Cache, die nur Djangos Pickle-Klassifikator setzt (ohne `MODEL_FILE` – wie in der
    Referenz – auch upstream keins).
 9. **Klassifikator** = PaperRust-Modell (pl-classifier), nicht Djangos `classification_model.pickle`.
@@ -425,7 +434,8 @@ Quelle: `DocumentViewSet.suggestions`, `matching.match_*` (mit `user=request.use
 10. **`lang`** (metadata): langdetect zieht upstream bei jedem Aufruf einen zufälligen Seed; der
     Port ist fest geseedet (deterministisch). Bei eindeutigen Texten gleich, bei sehr kurzen /
     gemischten Texten kann upstream selbst zwischen Aufrufen wechseln.
-11. **`next_asn` zählt den Papierkorb mit** (A-109, 2026-11-16, bewusst): `MAX(archive_serial_number)`
+11. **`next_asn` zählt den Papierkorb mit** (A-109, 2026-11-16, bewusst; Einschränkung für reine
+    Lesekonten siehe 15, PR-348): `MAX(archive_serial_number)`
     über alle Dokumente inkl. gelöschter (`Document.global_objects`). upstream nimmt `Document.objects`
     und schlägt dann eine ASN vor, die ein Papierkorb-Dokument noch belegt; Speichern scheitert mit
     „Document with this Archive Serial Number already exists in the trash.“
@@ -442,6 +452,82 @@ Quelle: `DocumentViewSet.suggestions`, `matching.match_*` (mit `user=request.use
     ausdrücklich angefragt wird; ohne Ordner (und ohne Tabelle) bleiben die Antworten byte-gleich zu
     paperless-ngx. Eine zusätzliche Abfrage je Seite (ein Index-Zugriff). Schreiben nur über
     `POST /rs/api/v2/folders/move-documents`, nicht über v1 (v1 ist ngx-Vertrag).
+
+15. **Audit 2026-11-29 – deliberate differences from paperless-ngx v3.4.2** (each one closes a finding; the
+    parity sets `routes`/`docfilter` differ in exactly these cases):
+    * **Notes need `documents.view_note`** (PR-099): the field `notes` of every document representation
+      (list, detail, search results, trash, update response) is `[]` for a caller without the model
+      permission `view_note`, as the notes route already requires it. upstream embeds text and author for
+      every reader of the document. Side effect: `POST`/`DELETE …/notes/` (pl-documents-write) answer
+      with `[]` for a caller who may add or delete but not view notes.
+    * **Document link values list only visible targets** (PR-401): in `custom_fields`, a `documentlink`
+      value contains only ids of documents the caller may see (`permitted_document_ids`, trash included);
+      superusers get the stored array. One extra query per response (not per document), only when the
+      page contains document links and the caller is not a superuser.
+    * **`folder` only for visible folders** (PR-342, v1 part): the PaperRust field `folder` (difference 14)
+      is `null` if the caller may not see the folder (not owner, folder has an owner, no view share) –
+      same rule as the folder API (`pl_docfilter::sql::folder_visible_sql`). Same single query as before.
+      The folder filters follow the same rule, see docs/contract/pl-docfilter.md Known differences 11.
+    * **History keeps removed custom fields** (PR-346): `history` reads the audit entries of **all**
+      custom field instances of the document, soft-deleted ones included, so setting, changes and the
+      removal of a field stay readable. upstream reads only the active relation.
+    * **History values are not cut at `:`** (PR-347): `field` is the name of the custom field
+      (`documents_customfield.name`); if `object_repr` starts with `"<name> : "` the rest is `value`,
+      unchanged (URLs, times). Otherwise (field renamed since) the text is split once at `" : "`, then
+      once at `":"`; a text without separator is shown whole as `value` (upstream: `IndexError` → 500 for
+      the whole history, and `split(":")[1]` cuts every value at its first colon).
+    * **`next_asn` for read-only accounts** (PR-348): the global maximum (incl. trash, difference 11) is
+      returned only to callers with the model permission `documents.change_document` (and superusers);
+      other callers get the maximum over the documents they can see (trash included). Assigning an ASN
+      stays globally unique (checked on write).
+    * **`selection_data` does not tell missing from foreign ids** (PR-101): `documents` is validated with
+      one count over documents that exist **and** are visible to the caller; anything else is 400
+      `{"documents":["Some documents in documents don't exist or were specified twice."]}`. upstream
+      answers 400 for a missing id and 403 `Insufficient permissions` for a foreign one. Two queries
+      fewer per request than before.
+    * **Detail with search parameters** (PR-102): `GET /api/documents/{id}/?query=…` (also `text`,
+      `title_search`, `more_like_id`) → 400 `{"detail":"Search parameters (text, title_search, query,
+      more_like_id) are not supported on a single document."}` instead of upstream's 500 (`TypeError` in
+      `SearchResultSerializer`). The object checks (404) still come first.
+    * **`versions[].redacted` per document series** (PR-277): the mark of `paperrust_redaction` counts
+      only for the series (root document) whose redaction produced it (`checksum` **and**
+      `root_document_id`); a byte-identical version of another document is not marked. Same single
+      query as before.
+    * **`metadata`, links below the media root** (PR-123): an original or archive file that leaves its
+      media directory through a symlink/junction below it is treated like a rejected name
+      (`original_size`/`archive_size` and `*_metadata` as for a missing file). One blocking hop more
+      per request (two `canonicalize` per file).
+    * **`metadata` checks the document before the validators** (PR-097): object permission on the root
+      document is checked before `condition()`; a missing (404) or refused (403) document never carries
+      `ETag`/`Last-Modified` and never answers 304/412. upstream evaluates the validators first and
+      answers 304 with the validators for a document the caller may not read. Number of queries unchanged.
+    * **`suggestions`** (PR-098, PR-100): (a) `change_document` is checked on the **root** document
+      (a version keeps the owner it had before a merge); (b) order: permission → candidates the caller
+      may see → conditional answer; (c) `ETag` = `"<classifier hash>:<date count>:<document modified,
+      µs>:<user id>:<candidate fingerprint>"`, only with a model of the current format; no
+      `Last-Modified` any more (the training time of the model says nothing about document or
+      candidates); (d) the in-process cache entry is additionally bound to the candidate fingerprint
+      (ids, names, patterns, algorithm of the candidates visible to the caller) and is **not** extended
+      on a hit (fixed 50 minutes; upstream `refresh_suggestions_cache` extends). Cost: a cache hit or a
+      304 now reads the four candidate lists first (4 small queries); the classifier, date parser and
+      matching are still skipped.
+
+16. **DoS audit 2026-12: concurrency limits (`limits.rs`), API unchanged.**
+    - `GET /api/documents/`: at most `LIST_PER_USER` (6) list requests of one user run at the same
+      time (per-user slot, waits up to 30 s, then **503** `{"detail": "The server is busy. Please try
+      again in a moment."}` with `Retry-After: 2`), so one account cannot occupy the whole database
+      pool. Requests with `page_size` above `LARGE_PAGE` (1000) additionally take one of
+      `LARGE_PAGE_SLOTS` (2) process-wide slots (wait up to 30 s, then 503): at most two such responses
+      are built in memory at once. Pages up to 1000 rows take no large-page slot. Maximum page size
+      (100 000) and response are unchanged. Streaming the JSON body would bound memory per response
+      too, but the body is built by the shared `Drf`/pagination code and the serializer as one
+      `Value`; not a small local change, not done.
+    - `/metadata/` and `/suggestions/`: their blocking work (path checks, metadata extraction,
+      language detection, date parser, classifier loading) runs under one gate per kind with one slot
+      per CPU thread (wait up to 10 s, then 503). upstream: bounded only by the gunicorn workers.
+    - Full-text list / selection: a search that gets no search slot (pl-search item 13) answers 503;
+      database errors from the search path go through pl-core's mapping (pool timeout → 503).
+    Tests `limits::tests::*`.
 
 ## Parität
 
@@ -493,3 +579,18 @@ PaperRust :8194 (`tests/parity/pl-documents/w23env.sh`, nur `documents.metadata`
 in Rust, Rest Proxy, Referenz-DB nur lesend): `documents.metadata.*` 52/52 identisch,
 `documents.suggestions.*` 40/40 identisch (Benutzer admin/user1/noperm/anon, Versionen, `?version=`,
 Papierkorb, 304/412, PNG/Text/PDF). Berichte `results/parity/w23/`.
+
+### Known differences (addendum 2026-12-11, verification/lean Documents D-1)
+
+`documents` / `excluded_documents` of `POST /api/documents/selection_data/` (`views.rs`, `drf_int`)
+now follow DRF's `IntegerField.to_internal_value` in three corner cases that were accepted before:
+
+- a JSON float with zero fraction is an id only below `1e16` in magnitude (Python writes larger
+  floats in exponent form, `int("1e+16")` fails); before, `1e30` was clamped to
+  `9223372036854775807` and accepted;
+- a string keeps at most one decimal suffix `.000…` (`re.sub(r'\.0*\s*$', '', s)`): `"1.."` and
+  `"1.0."` are "A valid integer is required." again; before, both were read as 1;
+- the 1000 character limit ("String value too large.") counts characters, not bytes.
+
+Proof: `verification/lean/PaperRustProof/Documents.lean` (A7, `Finding`). Test
+`views::tests::drf_int_like_rest_framework`.

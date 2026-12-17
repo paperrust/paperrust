@@ -182,6 +182,38 @@ pub fn items(docs: &HashMap<i64, DocRow>, rows: &[DateRow], states: &HashMap<Str
     out
 }
 
+/// The part of the date rows a query needs (audit PR-357): the store loads only these instead of
+/// every date of every visible document.
+///
+/// The rule keeps the result of [`lanes`] / [`upcoming`] for `[from, to]` exactly as it is with all
+/// rows loaded: every source of an entry shares its kind and date, so an entry is loaded completely
+/// or not at all; `valid_from` rows are always loaded because they are the span start of other
+/// entries of the same document; and with `spans` a `valid_until` / `warranty_until` entry after `to`
+/// is loaded because its span can reach back into the range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateWindow {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    /// Also entries whose span overlaps the range (timeline); `false` when only the date itself
+    /// counts ("Upcoming").
+    pub spans: bool,
+}
+
+impl DateWindow {
+    /// Kinds that are loaded whatever their date.
+    pub const ALWAYS: [DateKind; 1] = [DateKind::ValidFrom];
+
+    /// Kinds with a span (loaded after `to` as well when `spans` is set).
+    pub fn span_kinds() -> Vec<DateKind> {
+        DateKind::ALL.into_iter().filter(|k| k.has_span()).collect()
+    }
+
+    /// Must a date row of this kind and date be loaded?
+    pub fn needs(&self, kind: DateKind, date: NaiveDate) -> bool {
+        (date >= self.from && date <= self.to) || Self::ALWAYS.contains(&kind) || (self.spans && kind.has_span() && date > self.to)
+    }
+}
+
 /// Does the entry (date or span) lie in [from, to]?
 pub fn in_range(i: &Item, from: NaiveDate, to: NaiveDate) -> bool {
     (i.date >= from && i.date <= to) || i.span.as_ref().is_some_and(|s| s.start <= to && s.end >= from)
@@ -333,6 +365,54 @@ mod tests {
                 user_id: None,
             },
             rules: ResolvedRules { tags: tags.iter().copied().collect(), ..Default::default() },
+        }
+    }
+
+    /// PR-357: loading only the rows of a [`DateWindow`] gives exactly the timeline and the
+    /// "Upcoming" list that loading everything gives.
+    #[test]
+    fn window_keeps_the_result() {
+        let base = d(2024, 1, 1);
+        let kinds = [DateKind::Due, DateKind::CancelBy, DateKind::ValidFrom, DateKind::ValidUntil, DateKind::WarrantyUntil];
+        let sources = [Source::CustomField, Source::User, Source::Content];
+        // deterministic pseudo-random rows: 40 documents, dates spread over about 16 years
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let docs: HashMap<i64, DocRow> =
+            (1..=40).map(|i| doc(i, base + chrono::Duration::days(next(3000) as i64 - 1500), vec![i % 3])).collect();
+        let mut rows = Vec::new();
+        for _ in 0..600 {
+            let doc_id = 1 + next(40) as i64;
+            let kind = kinds[next(kinds.len() as u64) as usize];
+            let date = base + chrono::Duration::days(next(6000) as i64 - 3000);
+            rows.push(row(doc_id, kind, date, sources[next(3) as usize], 0.5));
+        }
+        let areas = vec![area(1, 0, &[1])];
+        let states = HashMap::new();
+        for (from, to) in [(d(2024, 1, 1), d(2024, 1, 1)), (d(2023, 6, 1), d(2024, 6, 1)), (d(2010, 1, 1), d(2012, 1, 1)), (d(2031, 1, 1), d(2033, 1, 1))] {
+            let w = DateWindow { from, to, spans: true };
+            let part: Vec<DateRow> = rows.iter().filter(|r| w.needs(r.kind, r.date)).cloned().collect();
+            assert!(part.len() < rows.len());
+            let q = TimelineQuery { from, to, kinds: None, lanes: None, limit: 10_000 };
+            let (all, _) = lanes(items(&docs, &rows, &states), &docs, &areas, &q);
+            let (win, _) = lanes(items(&docs, &part, &states), &docs, &areas, &q);
+            assert_eq!(all.len(), win.len());
+            for (a, b) in all.iter().zip(&win) {
+                assert_eq!((&a.key, &a.items), (&b.key, &b.items), "{from}..{to}");
+            }
+            // "Upcoming": only the date counts, spans are still shown with their real start
+            let today = from;
+            let days = (to - from).num_days();
+            let w = DateWindow { from: today - chrono::Duration::days(30), to, spans: false };
+            let part: Vec<DateRow> = rows.iter().filter(|r| w.needs(r.kind, r.date)).cloned().collect();
+            let all = upcoming(items(&docs, &rows, &states), &docs, &areas, today, days, 30, None, true);
+            let win = upcoming(items(&docs, &part, &states), &docs, &areas, today, days, 30, None, true);
+            assert_eq!(all.iter().map(|u| &u.item).collect::<Vec<_>>(), win.iter().map(|u| &u.item).collect::<Vec<_>>(), "{from}..{to}");
         }
     }
 

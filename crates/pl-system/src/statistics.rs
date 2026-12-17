@@ -90,7 +90,7 @@ pub async fn compute(db: &PgPool, user: &User) -> Result<Value> {
     let global = perms::has_global_statistics_permission(Some(user));
     let sql = statement(user, global);
     let (tag_count, inbox_ids, inbox_docs, correspondent_count, document_type_count, storage_path_count, groups, asn_max): StatsRow =
-        sqlx::query_as(&sql).fetch_one(db).await?;
+        sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).fetch_one(db).await?;
     let inbox_tag_pks: Vec<i64> = inbox_ids.into_iter().map(i64::from).collect();
     let documents_inbox = if inbox_tag_pks.is_empty() { Value::Null } else { Value::from(inbox_docs) };
 
@@ -127,7 +127,7 @@ pub async fn compute(db: &PgPool, user: &User) -> Result<Value> {
         .from_as(a("documents_document"), a("d"))
         .and_where(Expr::col((a("d"), a("deleted_at"))).is_null());
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-        let (n,): (i64,) = sqlx::query_as_with(&sql, values).fetch_one(db).await?;
+        let (n,): (i64,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
         n
     };
 

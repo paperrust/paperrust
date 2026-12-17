@@ -1,6 +1,10 @@
 """Comparison helper for the pl-cli parity tests (stdlib + psycopg from reference/venv).
 
-  python compare.py tree A B [--zip]      file trees/ZIPs: same names, JSON (CRLF-normalized) and bytes equal
+  python compare.py tree A B [--zip] [--only-b NAME ...] [--extra-json-key FILE KEY ...]
+                                          file trees/ZIPs: same names, JSON (CRLF-normalized) and bytes equal
+      Expected, documented differences of side B (PaperRust) – they must be present, otherwise it is a difference:
+      --only-b NAME             file NAME exists only in B
+      --extra-json-key FILE KEY JSON file FILE carries the top-level KEY only in B; the rest must be equal
   python compare.py db DB_A DB_B [--ignore table.col ...]   all tables row by row (sorted by PK)
 
 Exit 0 = equal, 1 = differences (are printed).
@@ -40,7 +44,37 @@ def norm(name, data):
     return data
 
 
-def tree(a, b, is_zip):
+def options(argv):
+    """Expectation options of `tree`: (set of names only in B, {file: set of extra top-level keys in B})."""
+    only_b, extra_keys = set(), {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--only-b" and i + 1 < len(argv):
+            only_b.add(argv[i + 1])
+            i += 2
+        elif argv[i] == "--extra-json-key" and i + 2 < len(argv):
+            extra_keys.setdefault(argv[i + 1], set()).add(argv[i + 2])
+            i += 3
+        else:
+            i += 1
+    return only_b, extra_keys
+
+
+def json_equal_without(a_bytes, b_bytes, keys):
+    """True if both are JSON objects, B has every key of `keys`, A has none, and the rest is equal."""
+    try:
+        ja, jb = json.loads(a_bytes.decode("utf-8")), json.loads(b_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(ja, dict) or not isinstance(jb, dict):
+        return False
+    if any(k in ja or k not in jb for k in keys):
+        return False
+    return ja == {k: v for k, v in jb.items() if k not in keys}
+
+
+def tree(a, b, is_zip, only_b=frozenset(), extra_keys=None):
+    extra_keys = extra_keys or {}
     if is_zip:
         fa, na = zip_files(a)
         fb, nb = zip_files(b)
@@ -54,10 +88,21 @@ def tree(a, b, is_zip):
     else:
         fa, fb = files_of(a), files_of(b)
     bad = 0
+    for n in sorted(only_b):
+        if n in fa or n not in fb:
+            print("EXPECTED-ONLY-B not met", n, "in A" if n in fa else "missing in B")
+            bad += 1
     for n in sorted(set(fa) | set(fb)):
+        if n in only_b:
+            continue
         if n not in fa or n not in fb:
             print("ONLY", "A" if n in fa else "B", n)
             bad += 1
+            continue
+        if n in extra_keys:
+            if not json_equal_without(fa[n], fb[n], extra_keys[n]):
+                print("DIFF", n, len(fa[n]), len(fb[n]), "(beyond the expected extra keys", sorted(extra_keys[n]), "in B)")
+                bad += 1
             continue
         if norm(n, fa[n]) != norm(n, fb[n]):
             print("DIFF", n, len(fa[n]), len(fb[n]))
@@ -117,7 +162,7 @@ def db(a, b, ignore):
 if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "tree":
-        ok = tree(sys.argv[2], sys.argv[3], "--zip" in sys.argv)
+        ok = tree(sys.argv[2], sys.argv[3], "--zip" in sys.argv, *options(sys.argv[4:]))
     else:
         ign = set()
         if "--ignore" in sys.argv:

@@ -4,10 +4,11 @@ Vorlagen für Synology, UGREEN, Asustor, Unraid und CasaOS. Das Image gibt es f�
 (amd64)** und **ARM 64 bit (arm64)** – auf ARM-NAS (z. B. Synology „j“/„play“-Modelle mit
 Realtek RTD1619B, Asustor Drivestor) läuft dasselbe Image.
 
-> **Noch nicht veröffentlicht.** Alle Vorlagen zeigen auf den Platzhalter
-> `ghcr.io/paperrust/paperrust:latest`. Sobald das Image in einer Registry liegt, ändert
-> `docker/nas/set-image.sh <registry/org/name> [github-org/repo]` alle Vorlagen auf einmal; in der
-> compose-Datei genügt sonst die Zeile `image:` (oder die Variable `PAPERRUST_IMAGE`).
+> **Image:** Alle Vorlagen verwenden das veröffentlichte Image `ghcr.io/paperrust/paperrust:latest`
+> (amd64 und arm64). Für eine feste Version den Tag der gewünschten Version eintragen (siehe README
+> im Projektstamm), in der compose-Datei über die Zeile `image:` oder die Variable
+> `PAPERRUST_IMAGE`. Wer ein selbst gebautes Image aus einer eigenen Registry nutzt, stellt mit
+> `docker/nas/set-image.sh <registry/org/name> [github-org/repo]` alle Vorlagen auf einmal um.
 
 | Datei | Für |
 |---|---|
@@ -21,7 +22,10 @@ Gemeinsam für alle:
 - **Zwei Container:** `paperrust` (Weboberfläche, Worker, Zeitplaner, Eingangsordner) und
   PostgreSQL 17. Kein Redis, Tika, Gotenberg.
 - **Vor dem ersten Start ändern:** `PAPERRUST_SECRET_KEY` (lange Zufallszeichenkette),
-  Datenbank-Passwort (an beiden Stellen gleich), `PAPERRUST_ADMIN_PASSWORD`.
+  Datenbank-Passwort (an beiden Stellen gleich), `PAPERRUST_ADMIN_PASSWORD`. Die Vorlagen liefern diese
+  Werte **leer** aus (kein Standardpasswort, kein Standardschlüssel): unverändert startet der Stack
+  nicht. Auch übrig gebliebene Platzhalter (`change-me…`) lehnt der Container beim Start ab; ohne
+  `PAPERRUST_ADMIN_PASSWORD` wird kein Administrator angelegt.
 - **Ordner:** `data` (Suchindex, Protokolle), `media` (Dokumente), `consume` (Eingangsordner, z. B.
   als Scan-Ziel des Scanners freigeben), `export` (Sicherung), `pgdata` (Datenbank). Sichern:
   `media` + Datenbank, am einfachsten über den Export (unten).

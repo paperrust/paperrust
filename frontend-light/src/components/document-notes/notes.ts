@@ -14,6 +14,14 @@ export function noteDisplayName(note: DocumentNote, users: Map<number, User>): s
   return parts.join(' ')
 }
 
+/**
+ * Content of the note field after a successful save: empty if it still holds what was sent, otherwise the text
+ * typed while the request was running stays as the next draft.
+ */
+export function draftAfterSave(sent: string, current: string): string {
+  return current === sent ? '' : current
+}
+
 /** Effective format of a note: only an explicit "markdown" renders as Markdown; missing/unknown = plain. */
 export function noteFormat(note: Pick<DocumentNote, 'format'>): NoteFormat {
   return note.format === 'markdown' ? 'markdown' : 'plain'

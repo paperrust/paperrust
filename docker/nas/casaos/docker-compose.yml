@@ -1,6 +1,8 @@
 # PaperRust – CasaOS-App (Format des CasaOS-AppStore: compose + x-casaos).
 # Installieren: CasaOS -> App Store -> "Benutzerdefinierte Installation" (+) -> Import -> diese Datei,
 # dann die mit "ÄNDERN" markierten Werte setzen. Anleitung: docker/nas/README.md
+# The values marked "ÄNDERN" ship EMPTY on purpose (no default password, no default signing key);
+# unchanged, the app does not start.
 # CasaOS setzt $PUID, $PGID, $TZ und $AppID selbst ein. Image-Name: docker/nas/set-image.sh <image>.
 name: paperrust
 
@@ -35,13 +37,13 @@ services:
       PUID: $PUID
       PGID: $PGID
       PAPERRUST_TIME_ZONE: $TZ
-      PAPERRUST_SECRET_KEY: change-me-long-random-string   # ÄNDERN
+      PAPERRUST_SECRET_KEY: ""   # ÄNDERN
       PAPERRUST_DBHOST: paperrust-db
       PAPERRUST_DBNAME: paperless
       PAPERRUST_DBUSER: paperless
-      PAPERRUST_DBPASS: change-me-db-password             # ÄNDERN (wie POSTGRES_PASSWORD)
+      PAPERRUST_DBPASS: ""   # ÄNDERN (wie POSTGRES_PASSWORD)
       PAPERRUST_ADMIN_USER: admin
-      PAPERRUST_ADMIN_PASSWORD: change-me-admin-password  # ÄNDERN
+      PAPERRUST_ADMIN_PASSWORD: ""   # ÄNDERN
       PAPERRUST_OCR_LANGUAGE: deu+eng
       PAPERRUST_CONSUMER_POLLING_INTERVAL: "10"
     stop_grace_period: 45s
@@ -107,7 +109,7 @@ services:
     environment:
       POSTGRES_DB: paperless
       POSTGRES_USER: paperless
-      POSTGRES_PASSWORD: change-me-db-password            # ÄNDERN (wie PAPERRUST_DBPASS)
+      POSTGRES_PASSWORD: ""   # ÄNDERN (wie PAPERRUST_DBPASS)
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U paperless -d paperless"]
       interval: 10s

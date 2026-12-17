@@ -7,7 +7,9 @@
 //! * memory limit – the child counts its heap itself (own allocator) and aborts above
 //!   `memory_mb`; the server only notices a failed run;
 //! * output limit – more than [`MAX_REPLY`] bytes on stdout count as a protocol error;
-//! * no secrets – the child gets an emptied environment (only `PATH`/`SystemRoot`/`TEMP`).
+//! * no secrets – the child gets an emptied environment (only `PATH`/`SystemRoot`/`TEMP`);
+//! * shared budget – at most [`max_parallel`] children run at once in this process (PR-360);
+//!   further runs wait for a free place, at most their own time limit.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -70,6 +72,64 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits { timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS), memory_mb: DEFAULT_MEMORY_MB }
+    }
+}
+
+/// Upper bound of the automatic number of parallel children.
+pub const MAX_PARALLEL_AUTO: usize = 8;
+
+/// How many children may run at once: `configured` (`PAPERRUST_PDFTOOL_MAX_PARALLEL`, ≥ 1) or,
+/// without it, as many as fit: one per core, and only as many as the available memory can hold
+/// if each used its whole memory limit, between 1 and [`MAX_PARALLEL_AUTO`].
+pub fn parallel_slots(configured: Option<u64>, cores: i64, available_mb: Option<u64>, memory_mb: u64) -> usize {
+    if let Some(n) = configured.filter(|n| *n >= 1) {
+        return usize::try_from(n).unwrap_or(usize::MAX).min(tokio::sync::Semaphore::MAX_PERMITS);
+    }
+    let by_cores = usize::try_from(cores.max(1)).unwrap_or(1);
+    let per_child = if memory_mb == 0 { DEFAULT_MEMORY_MB } else { memory_mb }.max(1);
+    let by_memory = available_mb.map_or(MAX_PARALLEL_AUTO, |mb| usize::try_from(mb / per_child).unwrap_or(usize::MAX));
+    by_cores.min(by_memory).clamp(1, MAX_PARALLEL_AUTO)
+}
+
+/// The process-wide number of places (fixed at the first run; a changed setting needs a restart).
+pub fn max_parallel() -> usize {
+    slots().1
+}
+
+fn slots() -> &'static (std::sync::Arc<tokio::sync::Semaphore>, usize) {
+    static SLOTS: std::sync::OnceLock<(std::sync::Arc<tokio::sync::Semaphore>, usize)> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let (cores, mem) = pl_core::resources::machine();
+        let n = parallel_slots(parse_u64(pl_core::config::var("PAPERRUST_PDFTOOL_MAX_PARALLEL")), cores, mem, Limits::from_env().memory_mb);
+        (std::sync::Arc::new(tokio::sync::Semaphore::new(n)), n)
+    })
+}
+
+/// A place for one child, waiting at most `timeout` (async callers).
+async fn slot(sem: &std::sync::Arc<tokio::sync::Semaphore>, timeout: Duration) -> Result<tokio::sync::OwnedSemaphorePermit, RunError> {
+    match tokio::time::timeout(timeout, sem.clone().acquire_owned()).await {
+        Ok(Ok(p)) => Ok(p),
+        Ok(Err(_)) => Err(RunError::Io("PDF tool pool is closed".into())),
+        Err(_) => {
+            tracing::warn!(target: "paperrust.pdftools", "no free PDF tool place within {} s", timeout.as_secs());
+            Err(RunError::Timeout(timeout.as_secs()))
+        }
+    }
+}
+
+/// A place for one child, waiting at most `timeout` (callers without tokio).
+fn slot_blocking(sem: &std::sync::Arc<tokio::sync::Semaphore>, timeout: Duration) -> Result<tokio::sync::OwnedSemaphorePermit, RunError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match sem.clone().try_acquire_owned() {
+            Ok(p) => return Ok(p),
+            Err(tokio::sync::TryAcquireError::Closed) => return Err(RunError::Io("PDF tool pool is closed".into())),
+            Err(tokio::sync::TryAcquireError::NoPermits) if std::time::Instant::now() >= deadline => {
+                tracing::warn!(target: "paperrust.pdftools", "no free PDF tool place within {} s", timeout.as_secs());
+                return Err(RunError::Timeout(timeout.as_secs()));
+            }
+            Err(tokio::sync::TryAcquireError::NoPermits) => std::thread::sleep(Duration::from_millis(20)),
+        }
     }
 }
 
@@ -188,6 +248,8 @@ pub async fn run_located(loc: &ToolLocation, op: Op, limits: Limits) -> Result<R
 pub async fn run_with(tool: &Path, op: Op, limits: Limits) -> Result<Reply, RunError> {
     let job = Job { op, memory_mb: limits.memory_mb };
     let input = serde_json::to_vec(&job).map_err(|e| RunError::Protocol(e.to_string()))?;
+    // PR-360: held until this function returns (the child has ended or was killed by then)
+    let _slot = slot(&slots().0, limits.timeout).await?;
     let mut cmd = tokio::process::Command::new(tool);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     // no secrets to the child: empty the environment, keep only the bare minimum
@@ -304,6 +366,7 @@ pub fn run_blocking_with(tool: &Path, op: Op, limits: Limits) -> Result<Reply, R
     use std::io::{Read, Write};
     let job = Job { op, memory_mb: limits.memory_mb };
     let input = serde_json::to_vec(&job).map_err(|e| RunError::Protocol(e.to_string()))?;
+    let _slot = slot_blocking(&slots().0, limits.timeout)?;
     let mut cmd = std::process::Command::new(tool);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.env_clear();
@@ -417,6 +480,38 @@ mod tests {
         assert_eq!(l.timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
         assert_eq!(parse_u64(Some(" 12 ".into())), Some(12));
         assert_eq!(parse_u64(Some("x".into())), None);
+    }
+
+    /// PR-360: the number of places follows cores and memory, a setting wins.
+    #[test]
+    fn parallel_slots_from_machine_and_setting() {
+        assert_eq!(parallel_slots(None, 12, Some(15_000), 1536), 8, "capped");
+        assert_eq!(parallel_slots(None, 4, Some(4_000), 1536), 2);
+        assert_eq!(parallel_slots(None, 4, Some(1_000), 1536), 1, "always at least one");
+        assert_eq!(parallel_slots(None, 2, Some(64_000), 1536), 2, "not more than cores");
+        assert_eq!(parallel_slots(None, 4, None, 1536), 4, "unknown memory: cores");
+        assert_eq!(parallel_slots(None, 16, Some(8_000), 0), 5, "no memory limit: counted with the default");
+        assert_eq!(parallel_slots(Some(3), 1, Some(100), 1536), 3);
+        assert_eq!(parallel_slots(Some(0), 4, Some(4_000), 1536), 2, "0 = automatic");
+        assert!(max_parallel() >= 1);
+    }
+
+    /// PR-360: with all places taken a further run waits and gives up with the time-limit error;
+    /// a freed place is taken at once.
+    #[tokio::test]
+    async fn runs_wait_for_a_free_place() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = slot(&sem, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(slot(&sem, Duration::from_millis(30)).await.unwrap_err(), RunError::Timeout(0));
+        let s2 = sem.clone();
+        let blocking = tokio::task::spawn_blocking(move || slot_blocking(&s2, Duration::from_millis(30)).map(|_| ()));
+        assert_eq!(blocking.await.unwrap().unwrap_err(), RunError::Timeout(0));
+        let s3 = sem.clone();
+        let waiter = tokio::task::spawn_blocking(move || slot_blocking(&s3, Duration::from_secs(10)).map(|_| ()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        assert!(waiter.await.unwrap().is_ok());
+        assert!(slot(&sem, Duration::from_millis(30)).await.is_ok());
     }
 
     #[test]

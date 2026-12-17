@@ -109,7 +109,7 @@ pub async fn fetch(
     with_last_corr: bool,
 ) -> Result<Vec<ObjectRow>, ApiError> {
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     rows.iter().map(|r| decode(kind, r, with_count, with_last_corr).map_err(ApiError::from)).collect()
 }
 
@@ -142,7 +142,7 @@ pub async fn fetch_counts_ext(
     let counters = crate::counters::available(db).await;
     let q = perms::document_count_source_ext(user, kind, filter_in_sql.then_some(ids), with_last, counters);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     for r in &rows {
         let k: i64 = match r.try_get::<i32, _>("k") {
             Ok(v) => v.into(),
@@ -451,6 +451,11 @@ pub fn ordering_terms(kind: Kind, param: Option<&str>, last_corr_valid: bool) ->
     if terms.is_empty() { None } else { Some(terms) }
 }
 
+/// Is `last_correspondence` one of the ordering terms (PR-307)?
+pub fn orders_by_last_correspondence(terms: &Option<Vec<OrderTerm>>) -> bool {
+    terms.as_ref().is_some_and(|ts| ts.iter().any(|t| t.field == "last_correspondence"))
+}
+
 /// Apply ordering. `annotated_last`: whether `last_correspondence` exists in the query.
 pub fn apply_ordering(q: &mut SelectStatement, terms: &Option<Vec<OrderTerm>>, annotated_last: bool) -> Result<(), ApiError> {
     match terms {
@@ -464,7 +469,8 @@ pub fn apply_ordering(q: &mut SelectStatement, terms: &Option<Vec<OrderTerm>>, a
                     "document_count" => Expr::cust("document_count"),
                     "last_correspondence" => {
                         if !annotated_last {
-                            // FieldError: Cannot resolve keyword 'last_correspondence' (upstream 500)
+                            // Caller bug: the list handler annotates whenever this term is present
+                            // (PR-307; upstream answers this ordering with a FieldError → 500).
                             return Err(ApiError::internal("ordering by unannotated last_correspondence"));
                         }
                         Expr::cust("last_correspondence")
@@ -508,6 +514,26 @@ mod tests {
         assert_eq!(ordering_terms(Kind::Tag, Some("path"), false), None);
         assert_eq!(ordering_terms(Kind::StoragePath, Some("path"), false).map(|v| v.len()), Some(1));
         assert_eq!(ordering_terms(Kind::Correspondent, Some("last_correspondence"), true).map(|v| v.len()), Some(1));
+    }
+
+    /// PR-307: both directions of `ordering=last_correspondence` build a query once the handler
+    /// annotates the value; the term is recognised for exactly that.
+    #[test]
+    fn last_correspondence_ordering_builds_in_both_directions() {
+        use sea_query::PostgresQueryBuilder;
+        for (param, dir) in [("last_correspondence", "ASC"), ("-last_correspondence", "DESC")] {
+            let terms = ordering_terms(Kind::Correspondent, Some(param), true);
+            assert!(orders_by_last_correspondence(&terms));
+            assert!(ordering_needs_counts(&terms));
+            let mut q = sea_query::Query::select();
+            q.expr(Expr::cust("1"));
+            apply_ordering(&mut q, &terms, true).expect("annotated ordering is valid");
+            let sql = q.to_string(PostgresQueryBuilder);
+            assert!(sql.ends_with(&format!("ORDER BY last_correspondence {dir}")), "{sql}");
+        }
+        assert!(!orders_by_last_correspondence(&ordering_terms(Kind::Correspondent, Some("name"), true)));
+        // other kinds do not know the field at all
+        assert_eq!(ordering_terms(Kind::Tag, Some("last_correspondence"), false), None);
     }
 
     #[test]

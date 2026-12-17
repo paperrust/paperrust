@@ -98,6 +98,31 @@ pub fn file_response(f: OpenedFile, content_type: &str) -> Response {
     r
 }
 
+/// `Content-Security-Policy` for stored document files that are not PDF: `sandbox` without any
+/// allowance gives the response an opaque origin and forbids scripts, forms and plugins.
+pub const DOCUMENT_CSP: &str = "sandbox";
+
+/// May a stored file of this content type be handed to the browser without a sandbox? Only PDF:
+/// the built-in PDF viewers refuse to run inside a sandboxed document, and a response labelled
+/// `application/pdf` is never interpreted as markup (`X-Content-Type-Options: nosniff` is set by
+/// the server on every response).
+pub fn is_passive_document_type(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    essence.eq_ignore_ascii_case("application/pdf")
+}
+
+/// PaperRust (audit PR-119, docs/contract/pl-files.md Known difference 11): stored originals
+/// keep their recorded MIME type, and an imported or parsed original may be HTML, XHTML, SVG or
+/// XML. Shown inline under the application's origin such a file could run script with the
+/// viewer's session. Every non-PDF document response therefore carries [`DOCUMENT_CSP`]: the
+/// browser still displays it, but isolated (no same origin, no script). Used for download,
+/// preview and public share links; other crates that serve a stored document file call it too.
+pub fn harden_document_response(headers: &mut axum::http::HeaderMap, content_type: &str) {
+    if !is_passive_document_type(content_type) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(DOCUMENT_CSP));
+    }
+}
+
 /// `serve_file(doc=..., use_archive=..., disposition=..., follow_formatting=...)`.
 /// `context` is the document whose metadata names the file (its root).
 pub async fn serve_file(
@@ -130,8 +155,11 @@ pub async fn serve_file(
         }
         (path, filename, mime)
     };
-    let opened = serve::open(path.as_deref()).await?;
+    // PR-123: the file must really lie below its media directory (links resolved).
+    let root = if use_archive { &cx.cfg.archive_dir } else { &cx.cfg.originals_dir };
+    let opened = serve::open_within(root, path.as_deref()).await?;
     let mut r = file_response(opened, &mime);
+    harden_document_response(r.headers_mut(), &mime);
     let cd = naming::serve_file_disposition(disposition, &filename);
     match disposition_header(&cd) {
         Some(v) => {
@@ -163,5 +191,37 @@ mod tests {
         assert!(disposition_header("attachment; filename=\"a\r\nb.pdf\"").is_none());
         assert!(disposition_header("inline; filename=\"a\nb.pdf\"").is_none());
         assert!(disposition_header("inline; filename=\"ab.pdf\"").is_some());
+    }
+
+    /// Audit PR-119: every stored type except PDF is delivered sandboxed (active formats such
+    /// as HTML, XHTML, SVG and XML included); PDF stays viewable in the browser's viewer.
+    #[test]
+    fn active_formats_are_sandboxed() {
+        let csp = |ct: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            harden_document_response(&mut h, ct);
+            h.get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()).map(str::to_string)
+        };
+        for active in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "text/xml",
+            "application/xml",
+            "message/rfc822",
+            "text/plain; charset=utf-8",
+            "image/png",
+            "application/octet-stream",
+            "",
+            "application/pdfx",
+        ] {
+            assert_eq!(csp(active).as_deref(), Some("sandbox"), "{active:?}");
+        }
+        for passive in ["application/pdf", "Application/PDF", "application/pdf; qs=1"] {
+            assert_eq!(csp(passive), None, "{passive:?}");
+        }
+        // no allowance that would give the document back its origin or scripts
+        assert!(!DOCUMENT_CSP.contains("allow-"));
     }
 }

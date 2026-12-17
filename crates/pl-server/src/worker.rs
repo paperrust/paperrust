@@ -381,6 +381,11 @@ fn indexer_error(e: pl_indexer::IndexerError) -> TaskError {
         // FINDINGS B8: transient file/IO errors of the index (Windows: "access denied", file
         // already exists) have already been retried several times by the indexer; afterwards do not
         // fail for good but run the task again later (do not lose the index change).
+        // PR-431 / PR-448: the lock file is not accessible (file permissions) or the directory is
+        // not a search index – faults of the installation, never retried, reported as OSError.
+        pl_indexer::IndexerError::LockAccess { .. } | pl_indexer::IndexerError::ForeignIndexDir(_) => {
+            TaskError::fail("OSError", e.to_string())
+        }
         ref t if t.is_transient() => TaskError::retry("OSError", e.to_string(), Some(60.0)),
         pl_indexer::IndexerError::Io(_) | pl_indexer::IndexerError::MissingIndexDir(_) => TaskError::fail("OSError", e.to_string()),
         other => TaskError::fail("ValueError", other.to_string()),
@@ -441,7 +446,8 @@ pub async fn build_consumer(ctx: &WorkerContext) -> Result<pl_consumer::Consumer
     // folders older than a task's hard time limit + 10 min.
     let age =
         std::time::Duration::from_secs_f64(queue_config(&ctx.state.config().env).map(|c| c.time_limit_secs).unwrap_or(1800.0) + 600.0);
-    tokio::spawn(pl_consumer::consumer::scratch_sweeper(consumer.settings.scratch_dir.clone(), age));
+    // Audit 2026-12 E: with the database, orphaned upload/mail spools are swept as well.
+    tokio::spawn(pl_consumer::consumer::scratch_sweeper(consumer.settings.scratch_dir.clone(), age, Some(consumer.pool.clone())));
     Ok(consumer)
 }
 
@@ -551,21 +557,37 @@ pub async fn register_document_handlers(reg: TaskRegistry, ctx: &WorkerContext) 
                 ai_after_reprocess(&st, q.as_ref(), id).await;
                 pl_timeline::refresh::after_consumption(st.db(), id, pl_core::config::var).await;
             }
-            Ok(Value::Null)
+            // Audit PR-330 (Known difference): a reprocessing that changed nothing (no parser,
+            // parse/save error) fails the task instead of reporting success like upstream.
+            reprocess_result(outcome)
         }
     });
     // PaperRust: run_workflows_for_documents(document_ids, workflow_id, *, filter_documents=True)
     // (manual workflow run, bulk_edit `run_workflow`; idea from paperless-ngx dev #14704)
-    let cons = consumer.clone();
+    let (cons, p) = (consumer.clone(), pool.clone());
     let reg = reg.register(pl_consumer::manual::RUN_WORKFLOWS_FOR_DOCUMENTS, move |c: TaskContext| {
-        let cons = cons.clone();
+        let (cons, pool) = (cons.clone(), p.clone());
         async move {
             // PaperRust: `match_trigger` (catch-up runs with AI condition, "apply retroactively")
             let k = pl_consumer::manual::parse_kwargs_ext(&c.kwargs).map_err(|e| TaskError::fail("TypeError", e))?;
-            cons.run_workflows_for_documents_as(&k.document_ids, k.workflow_id, k.filter_documents, k.match_trigger)
+            // Audit PR-267: the state at run time counts, not the one at enqueue time.
+            let actor = k.actor_id;
+            let ids = match manual_run_gate(&pool, actor, k.workflow_id, &k.document_ids).await? {
+                ManualRun::Run(ids) => ids,
+                ManualRun::Refused(why) => {
+                    tracing::warn!(target: "paperless.tasks", workflow = k.workflow_id, actor = ?actor, "Manual workflow run refused: {why}");
+                    return Ok(Value::String(format!("not run: {why}")));
+                }
+            };
+            // The consumer checks the user once more and records the user as the audit actor.
+            let report = cons
+                .run_workflows_for_documents_by(&ids, k.workflow_id, k.filter_documents, k.match_trigger, actor)
                 .await
                 .map_err(|e| TaskError::fail("OperationalError", e.to_string()))?;
-            Ok(Value::Null)
+            Ok(match report.refused {
+                Some(why) => Value::String(format!("not run: {why}")),
+                None => Value::Null,
+            })
         }
     });
     let cons = consumer.clone();
@@ -633,6 +655,82 @@ pub async fn register_document_handlers(reg: TaskRegistry, ctx: &WorkerContext) 
         }
     });
     Ok(reg)
+}
+
+/// Audit PR-330: the task result of a reprocessing. Only `Updated` is a success; "no parser" and
+/// a parse/save error fail the task with `ReprocessError` (the text says which).
+pub fn reprocess_result(outcome: pl_consumer::reprocess::ReprocessOutcome) -> Result<Value, TaskError> {
+    outcome.into_result().map(|()| Value::Null).map_err(|text| TaskError::fail("ReprocessError", text))
+}
+
+/// Decision of [`manual_run_gate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManualRun {
+    /// Run the workflow on these documents (possibly fewer than requested).
+    Run(Vec<i64>),
+    /// Do not run; the reason goes to the log and into the task result.
+    Refused(String),
+}
+
+/// Audit PR-267: what a queued manual workflow run may still do when the worker picks it up.
+///
+/// * The workflow must still be enabled (a missing workflow is left to the consumer, which logs it).
+/// * If the job names its user (`actor_id` in the kwargs), the user must still exist and be active,
+///   and the run is limited to the documents the user may change **and** owns (or that have no
+///   owner) – the rule the API applies when it accepts the job (superusers: all documents).
+///   Documents dropped here are logged with the user id.
+/// * Jobs without `actor_id` (queued by the system for deferred AI conditions, or by an older
+///   version) only get the workflow check.
+pub async fn manual_run_gate(pool: &sqlx::PgPool, actor: Option<i64>, workflow_id: i64, document_ids: &[i64]) -> Result<ManualRun, TaskError> {
+    let db = |e: sqlx::Error| TaskError::fail("OperationalError", e.to_string());
+    let enabled: Option<bool> = match i32::try_from(workflow_id) {
+        Ok(id) => sqlx::query_scalar("SELECT enabled FROM documents_workflow WHERE id = $1").bind(id).fetch_optional(pool).await.map_err(db)?,
+        Err(_) => None,
+    };
+    if enabled == Some(false) {
+        return Ok(ManualRun::Refused(format!("workflow {workflow_id} is disabled")));
+    }
+    let Some(actor) = actor else { return Ok(ManualRun::Run(document_ids.to_vec())) };
+    let user = match pl_authz::user::load_user_by_id(pool, actor).await.map_err(db)? {
+        Some(u) if u.is_active => u,
+        _ => return Ok(ManualRun::Refused(format!("user {actor} no longer exists or is inactive"))),
+    };
+    if user.is_superuser {
+        return Ok(ManualRun::Run(document_ids.to_vec()));
+    }
+    let ids32: Vec<i32> = document_ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
+    let permitted =
+        pl_authz::objects::permitted_document_ids(Some(&user), "change_document", false).to_string(sea_query::PostgresQueryBuilder);
+    let sql = format!(
+        "SELECT id FROM documents_document WHERE id = ANY($1) AND (owner_id = $2 OR owner_id IS NULL) AND id IN ({permitted})"
+    );
+    let allowed: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(&*sql))
+        .bind(&ids32)
+        .bind(i32::try_from(actor).map_err(|_| TaskError::fail("TypeError", "actor_id out of range"))?)
+        .fetch_all(pool)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .map(i64::from)
+        .collect();
+    Ok(restrict_manual_run(actor, document_ids, &allowed))
+}
+
+/// The documents of a manual run reduced to `allowed` (order kept); nothing left → refused.
+pub fn restrict_manual_run(actor: i64, document_ids: &[i64], allowed: &std::collections::HashSet<i64>) -> ManualRun {
+    let (run, dropped): (Vec<i64>, Vec<i64>) = document_ids.iter().copied().partition(|d| allowed.contains(d));
+    if !dropped.is_empty() {
+        tracing::warn!(
+            target: "paperless.tasks",
+            actor,
+            documents = ?dropped,
+            "Manual workflow run: documents skipped, the user may no longer change them"
+        );
+    }
+    if run.is_empty() {
+        return ManualRun::Refused(format!("user {actor} may not change any of the selected documents any more"));
+    }
+    ManualRun::Run(run)
 }
 
 /// After `update_document_content_maybe_archive_file`: with `llm_index_enabled`
@@ -819,6 +917,12 @@ pub async fn train_classifier(pool: &sqlx::PgPool, cfg: &ClassifierTaskConfig) -
     let cfg = cfg.clone();
     let pool = pool.clone();
     let handle = tokio::runtime::Handle::current();
+    // PR-437: both document queries above succeeded; an empty list is a fact, not a failed read.
+    let no_documents = docs.is_empty();
+    // PR-419: the worker's cancellation marker of this execution (time limit, revocation, lost
+    // lease, shutdown). The blocking closure cannot be aborted, so it checks the marker itself
+    // before it publishes the model.
+    let cancelled = pl_queue::worker::current_cancellation();
     tokio::task::spawn_blocking(move || -> Result<String, TaskError> {
         let mut classifier = pl_classifier::model::load_classifier(&cfg.model_file, &cfg.key, false).ok().flatten().unwrap_or_default();
         // Document.objects.only("content").in_bulk(chunk): deleted meanwhile -> "".
@@ -833,10 +937,32 @@ pub async fn train_classifier(pool: &sqlx::PgPool, cfg: &ClassifierTaskConfig) -
                 fetched.unwrap_or_default().into_iter().map(|(i, c)| (i64::from(i), c)).collect();
             pks.iter().map(|p| map.remove(p)).collect()
         };
-        let trained = classifier
-            .train(docs, cfg.language, content, &pl_classifier::model::TrainOptions::default(), None)
-            .map_err(|e| TaskError::fail("ValueError", e.to_string()))?;
+        let trained = match classifier.train(docs, cfg.language, content, &pl_classifier::model::TrainOptions::default(), None) {
+            Ok(t) => t,
+            Err(e) => {
+                // PR-437: no training documents at all (and the query succeeded) → a model stored
+                // earlier must not keep classifying. Never after a failed query.
+                if no_documents && matches!(e, pl_classifier::ClassifierError::NoTrainingData) {
+                    match pl_classifier::model::remove_model(&cfg.model_file) {
+                        Ok(true) => {
+                            tracing::info!(target: "paperless.tasks", "No training data: removed {} so it won't be used", cfg.model_file.display())
+                        }
+                        Ok(false) => {}
+                        Err(io) => {
+                            tracing::warn!(target: "paperless.tasks", "No training data, but {} could not be removed: {io}", cfg.model_file.display())
+                        }
+                    }
+                }
+                return Err(TaskError::fail("ValueError", e.to_string()));
+            }
+        };
         if trained {
+            // PR-419: an execution the worker has given up must not replace the model – a newer
+            // delivery may already be training or have saved.
+            if cancelled.as_ref().is_some_and(|c| c.is_cancelled()) {
+                tracing::warn!(target: "paperless.tasks", "Classifier training was cancelled; the trained model is discarded");
+                return Err(TaskError::fail("Cancelled", "train_classifier was cancelled before the model was saved"));
+            }
             tracing::info!(target: "paperless.tasks", "Saving updated classifier model to {}...", cfg.model_file.display());
             classifier.save(&cfg.model_file, &cfg.key).map_err(|e| TaskError::fail("OSError", e.to_string()))?;
             Ok("Training completed successfully".into())
@@ -1109,9 +1235,10 @@ pub async fn ai_after_consumption(state: &AppState, queue: &dyn TaskQueue, docum
 #[cfg(not(feature = "ai"))]
 pub async fn ai_after_consumption(_state: &AppState, _queue: &dyn TaskQueue, _document_id: i64) {}
 
-/// [`pl_core::vision::VisionOcr`] on pl-ai (`server::assist::{vision_wanted, vision_ocr}`):
-/// rules (enabled, `vision_when`, per-document choice), image model, page limits and daily budget
-/// come from the AI options (`paperrust_ai_option` / `PAPERRUST_AI_VISION_*`).
+/// [`pl_core::vision::VisionOcr`] on pl-ai (`server::vision::{plan, transcribe, record}`, KI-Abschrift):
+/// mode ("Aus"/"Nur unsichere Stellen"/"Ganze Seite, wenn unsicher"/"Immer", legacy `vision_when`),
+/// sensitivity, image model, image size, page limits and daily budget come from the AI options
+/// (`paperrust_ai_option` / `PAPERRUST_AI_VISION_*`); `record` stores the transcript and the label note.
 #[cfg(feature = "ai")]
 pub struct AiVisionOcr {
     pub state: AppState,
@@ -1119,27 +1246,56 @@ pub struct AiVisionOcr {
 
 #[cfg(feature = "ai")]
 impl pl_core::vision::VisionOcr for AiVisionOcr {
-    fn plan(&self, requested: bool, ocr_chars: Option<usize>, pages: usize) -> pl_core::vision::VisionFuture<'_, Option<usize>> {
+    fn plan(&self, requested: bool) -> pl_core::vision::VisionFuture<'_, Option<pl_core::vision::VisionPlan>> {
+        Box::pin(async move { pl_ai::server::vision::plan(&self.state, requested).await })
+    }
+
+    fn recognize(
+        &self,
+        request: pl_core::vision::VisionRequest,
+    ) -> pl_core::vision::VisionFuture<'_, Result<Option<pl_core::vision::VisionResponse>, String>> {
         Box::pin(async move {
-            if !pl_ai::server::assist::vision_wanted(&self.state, requested, ocr_chars, pages).await {
-                return None;
+            let r = pl_ai::server::vision::transcribe(&self.state, request).await?;
+            if let Some(r) = &r {
+                let skipped = r.items.iter().filter(|i| i.status == pl_core::vision::ItemStatus::Skipped).count();
+                if skipped > 0 {
+                    tracing::info!(target: "paperless.consumer", "AI transcription: {skipped} page(s)/crop(s) not sent (page limit or daily budget)");
+                }
             }
-            let opts = pl_ai::server::store::load_options(self.state.db()).await;
-            Some(usize::try_from(opts.vision_limits.max_pages).unwrap_or(usize::MAX).max(1))
+            Ok(r)
         })
     }
 
-    fn recognize(&self, pages: Vec<pl_core::vision::PageImage>) -> pl_core::vision::VisionFuture<'_, Result<Option<String>, String>> {
+    fn record(&self, document_id: i64, transcript: pl_core::vision::Transcript) -> pl_core::vision::VisionFuture<'_, ()> {
+        Box::pin(async move { pl_ai::server::vision::record(&self.state, document_id, transcript).await })
+    }
+
+    /// Audit PR-325/PR-326/PR-327: the transcript and its label are written by pl-consumer inside
+    /// the transaction that stores the document text ([`pl_ai::server::vision::record_on`]).
+    fn records_in_tx(&self) -> bool {
+        true
+    }
+
+    fn record_tx<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        document_id: i64,
+        transcript: Option<&'a pl_core::vision::Transcript>,
+    ) -> pl_core::vision::VisionFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let pages: Vec<pl_ai::vision::PageImage> =
-                pages.into_iter().map(|p| pl_ai::vision::PageImage { mime: p.mime, data: p.data }).collect();
-            let r = pl_ai::server::assist::vision_ocr(&self.state, &pages).await?;
-            Ok(r.map(|r| {
-                if r.skipped_pages > 0 {
-                    tracing::info!(target: "paperless.consumer", "AI text recognition: {} page(s) not sent (page limit or daily budget)", r.skipped_pages);
+            // A run without AI text only retires an earlier transcript. On a database where the
+            // pl-ai migrations never ran there is none, and a statement on the missing table
+            // would abort the caller's document transaction.
+            if transcript.is_none() {
+                let present: bool = sqlx::query_scalar("SELECT to_regclass('paperrust_ai_transcript') IS NOT NULL")
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !present {
+                    return Ok(());
                 }
-                r.text()
-            }))
+            }
+            pl_ai::server::vision::record_on(conn, document_id, transcript).await.map_err(|e| e.to_string())
         })
     }
 }
@@ -1152,10 +1308,31 @@ impl pl_core::vision::VisionOcr for AiVisionOcr {
 /// is always `None` (the trait carries no user). W5: after `save`/`add_nested_tags`/`remove_tags`
 /// the receivers `post_save`/`m2m_changed` → `update_filename_and_move_files` run in the same
 /// transaction (pl-consumer `files`).
+///
+/// Transactional path (`supports_transaction() == true`, used by the AI review/automation/undo):
+/// the `*_tx` methods write on the caller's connection with the same auditlog entries and never
+/// begin/commit themselves; the file move runs only in [`DocWriter::after_commit`] (own
+/// transaction after the caller's commit), so a rollback never leaves files moved. Custom fields
+/// on that path use the deferred pl-documents-write variants (`cfi::update_or_create_deferred`,
+/// `cfi::soft_delete_deferred`), which skip the `post_save` file move.
+///
+/// [`DocWriter::after_commit`]: pl_ai::server::workflow::DocWriter::after_commit
 #[cfg(feature = "ai")]
 pub struct ConsumerDocWriter {
     pub audit_enabled: bool,
     pub settings: Arc<pl_consumer::settings::ConsumerSettings>,
+}
+
+/// Error text of a pl-documents-write `cfi` call for the `DocWriter` trait (no internals beyond
+/// what the previous local mirror returned: the message or the database error).
+#[cfg(feature = "ai")]
+fn cfi_err(e: pl_documents_write::error::ApiError) -> String {
+    use pl_documents_write::error::ApiError;
+    match e {
+        ApiError::Uncaught(m) | ApiError::BadRequestText(m) => m,
+        ApiError::Database(e) => e.to_string(),
+        other => format!("{other:?}"),
+    }
 }
 
 #[cfg(feature = "ai")]
@@ -1306,6 +1483,110 @@ impl pl_ai::server::workflow::DocWriter for ConsumerDocWriter {
             tx.commit().await.map_err(|e| e.to_string())
         })
     }
+
+    // ---- transactional path: caller's connection, no begin/commit, files only after the commit ----
+
+    fn supports_transaction(&self) -> bool {
+        true
+    }
+
+    /// `save` on the caller's connection: `Document.save(update_fields)` with auditlog, no file move.
+    fn save_tx<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        doc_id: i64,
+        c: &'a pl_ai::server::workflow::DocChanges,
+    ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut doc = load_instance(conn, doc_id).await?;
+            let fields = apply_doc_changes(&mut doc, c);
+            pl_consumer::docops::save(conn, &self.audit(), &mut doc, Some(&fields)).await.map_err(|e| e.to_string())
+        })
+    }
+
+    fn add_nested_tags_tx<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        doc_id: i64,
+        tag_ids: &'a [i64],
+    ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let doc = load_instance(conn, doc_id).await?;
+            pl_consumer::docops::add_nested_tags(conn, &self.audit(), &doc, tag_ids).await.map(|_| ()).map_err(|e| e.to_string())
+        })
+    }
+
+    fn remove_tags_tx<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        doc_id: i64,
+        tag_ids: &'a [i64],
+    ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let doc = load_instance(conn, doc_id).await?;
+            pl_consumer::docops::remove_tags(conn, &self.audit(), &doc, tag_ids).await.map_err(|e| e.to_string())
+        })
+    }
+
+    /// Same SQL as the pool variant (`SqlDocWriter`), on the caller's connection.
+    fn get_or_create_tx<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        cat: pl_ai::server::data::Cat,
+        name: &'a str,
+        owner: Option<i64>,
+    ) -> futures::future::BoxFuture<'a, Result<(i64, bool), String>> {
+        Box::pin(pl_ai::server::workflow::sql_get_or_create(conn, cat, name, owner))
+    }
+
+    /// `update_or_create` with auditlog on the caller's connection; the field type comes from the
+    /// database (mismatch rejected). File name: [`Self::after_commit`].
+    fn set_custom_field_tx<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        doc_id: i64,
+        field_id: i64,
+        data_type: &'a str,
+        value: &'a Value,
+    ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let log = pl_documents_write::auditlog::LogCtx { enabled: self.audit_enabled, ..Default::default() };
+            let field = pl_documents_write::cfi::field_def(conn, field_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("custom field {field_id} does not exist"))?;
+            if field.data_type != data_type {
+                return Err(format!("custom field {field_id} has type {}, not {data_type}", field.data_type));
+            }
+            pl_documents_write::cfi::update_or_create_deferred(conn, &log, doc_id, &field, value).await.map(|_| ()).map_err(cfi_err)
+        })
+    }
+
+    /// Soft delete of the live instance with auditlog on the caller's connection; none → no-op.
+    fn remove_custom_field_tx<'a>(
+        &'a self,
+        conn: &'a mut sqlx::PgConnection,
+        doc_id: i64,
+        field_id: i64,
+    ) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let log = pl_documents_write::auditlog::LogCtx { enabled: self.audit_enabled, ..Default::default() };
+            let Some(c) = pl_documents_write::cfi::live_for(conn, doc_id, field_id).await.map_err(|e| e.to_string())? else {
+                return Ok(());
+            };
+            pl_documents_write::cfi::soft_delete_deferred(conn, &log, &c, uuid::Uuid::new_v4()).await.map_err(cfi_err)
+        })
+    }
+
+    /// After the caller's commit: `post_save`/`m2m_changed` → `update_filename_and_move_files` in
+    /// a fresh transaction (move errors are logged and rolled back inside, as upstream).
+    fn after_commit<'a>(&'a self, state: &'a AppState, doc_id: i64) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut tx = state.db().begin().await.map_err(|e| e.to_string())?;
+            pl_consumer::files::update_filename_and_move_files(&mut tx, &self.settings, doc_id).await.map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| e.to_string())
+        })
+    }
 }
 
 /// LLM index part of `bulk_update_documents`.
@@ -1316,6 +1597,19 @@ async fn llm_index_update_ids(state: &AppState, ids: &[i64]) -> Result<(), TaskE
         pl_ai::server::index::update_llm_index(state, &cfg, false, Some(ids.to_vec())).await.map_err(ai_task_error)?;
     }
     Ok(())
+}
+
+/// Task result of `paperrust.ai.llm_index_compact` (audit PR-250): done → `"compacted"`, nothing
+/// to do → `"not needed"`, deferred → a text saying so (task succeeds), failed → task failure.
+#[cfg(feature = "ai")]
+pub fn compact_task_result(outcome: pl_ai::server::index::CompactOutcome) -> Result<Value, TaskError> {
+    use pl_ai::server::index::CompactOutcome;
+    match outcome {
+        CompactOutcome::Done => Ok(Value::String("compacted".into())),
+        CompactOutcome::NotNeeded => Ok(Value::String("not needed".into())),
+        CompactOutcome::Deferred => Ok(Value::String("deferred: index readers are active; the compaction will run again later".into())),
+        failed @ CompactOutcome::Failed(_) => pl_ai::server::index::compact_result(failed).map(|()| Value::Null).map_err(ai_task_error),
+    }
 }
 
 /// `llmindex_index(rebuild=False)` keyword argument.
@@ -1379,8 +1673,11 @@ pub fn register_ai_handlers(reg: TaskRegistry, ctx: &WorkerContext) -> TaskRegis
     let reg = reg.register(names::AI_LLM_INDEX_COMPACT, move |_c: TaskContext| {
         let st = st.clone();
         async move {
-            index::llm_index_compact(&st).await.map_err(ai_task_error)?;
-            Ok(Value::Null)
+            // Audit PR-250: a compaction that was put off because index readers were active is not a
+            // failure of this task (the index is intact, a later run does it); it is reported in the
+            // task result. A compaction that failed still fails the task.
+            let outcome = index::llm_index_compact_report(&st).await.map_err(ai_task_error)?;
+            compact_task_result(outcome)
         }
     });
     let st = ctx.state.clone();
@@ -1608,24 +1905,24 @@ pub async fn start_background(
     let keys = crate::settings_live::WATCHER_KEYS.to_vec();
     set.spawn(crate::settings_live::restartable(state.clone(), "consumption folder watcher", keys, start, stop.clone()));
 
-    if !mode.serves_http() {
-        // Separate worker process: forward status events to the web processes (NOTIFY).
-        let (pool, mut rx, mut s) = (state.db().clone(), setup.events.subscribe(), stop.clone());
-        set.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = s.changed() => if *s.borrow() { break },
-                    m = rx.recv() => match m {
-                        Ok(p) => if let Err(e) = pl_queue::events::notify(&pool, &p).await {
-                            tracing::warn!(error = %e, "status NOTIFY failed");
-                        },
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => tracing::warn!(n, "status events dropped"),
-                        Err(_) => break,
-                    },
-                }
-            }
-        });
-    }
+    // Audit PR-426: every process that runs a worker forwards the status events that originate in
+    // it to the other processes (NOTIFY) – also `serve --worker`, whose events previously never
+    // reached the sockets of further web processes. `forward_local_events` only reads events of
+    // this process and marks them with its origin, so the relay above does not deliver them twice.
+    set.spawn(pl_queue::events::forward_local_events(state.db().clone(), setup.events.clone(), stop.clone()));
+
+    // Audit PR-006: file cleanups of emptied-trash documents that an earlier run noted but could
+    // not finish (journal of `pl_cli::trash`) are repeated once per worker start, in the
+    // background, so they no longer wait for a manual `manage empty_trash`.
+    let st = state.clone();
+    set.spawn(async move {
+        let c = pl_cli::ctx::Ctx { cfg: st.config().clone(), pool: st.db().clone() };
+        match pl_cli::trash::retry_pending_cleanup(&c).await {
+            Ok(0) => {}
+            Ok(left) => tracing::warn!(target: "paperless.tasks", left, "file cleanups of deleted documents are still pending"),
+            Err(e) => tracing::warn!(target: "paperless.tasks", error = ?e, "retrying pending file cleanups failed"),
+        }
+    });
     Ok(Background { set })
 }
 
@@ -1820,6 +2117,67 @@ mod tests {
         assert_eq!(got[0].0, names::LLMINDEX_INDEX);
         assert_eq!(got[0].1["rebuild"], Value::Bool(false));
         assert_eq!(got[0].2.trigger_source.as_deref(), Some("system"));
+    }
+
+    /// PR-325/PR-326/PR-327: the AI service asks pl-consumer to record the transcript inside the
+    /// document transaction (`record_tx`) instead of after the commit.
+    #[cfg(feature = "ai")]
+    #[tokio::test]
+    async fn ai_vision_records_in_the_document_transaction() {
+        use pl_core::vision::VisionOcr;
+        let cfg = pl_core::Config::from_env_map(pl_core::config::Env::from_pairs([("PAPERLESS_SECRET_KEY", "k")])).unwrap();
+        let state =
+            AppState::with_pool(cfg, sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://x@127.0.0.1:1/x").unwrap()).unwrap();
+        assert!(AiVisionOcr { state }.records_in_tx());
+    }
+
+    /// PR-330: only an updated document is a successful reprocessing.
+    #[test]
+    fn reprocess_outcome_decides_the_task_result() {
+        use pl_consumer::reprocess::ReprocessOutcome as O;
+        assert_eq!(reprocess_result(O::Updated).unwrap(), Value::Null);
+        let e = reprocess_result(O::NoParser).unwrap_err();
+        assert_eq!(e.error_type, "ReprocessError");
+        assert!(e.message.contains("No parser"));
+        let e = reprocess_result(O::Failed("boom".into())).unwrap_err();
+        assert_eq!((e.error_type.as_str(), e.message.as_str()), ("ReprocessError", "boom"));
+    }
+
+    /// PR-431/PR-448: installation faults of the index are permanent OSErrors, not retried.
+    #[test]
+    fn index_installation_faults_fail_for_good() {
+        let e = indexer_error(pl_indexer::IndexerError::LockAccess {
+            path: "/idx/.tantivy.lock".into(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        });
+        assert_eq!(e.error_type, "OSError");
+        assert!(matches!(e.retry, pl_queue::worker::RetryMode::No), "{:?}", e.retry);
+        let e = indexer_error(pl_indexer::IndexerError::ForeignIndexDir("/data".into()));
+        assert_eq!(e.error_type, "OSError");
+        assert!(matches!(e.retry, pl_queue::worker::RetryMode::No), "{:?}", e.retry);
+        let e = indexer_error(pl_indexer::IndexerError::LockExhausted { attempts: 3, timeout_secs: 1.0 });
+        assert_eq!(e.error_type, "SearchIndexLockError");
+    }
+
+    /// PR-267: a manual run is limited to what its user may still change.
+    #[test]
+    fn manual_run_is_restricted_to_the_actors_documents() {
+        let allowed: std::collections::HashSet<i64> = [3, 5].into_iter().collect();
+        assert_eq!(restrict_manual_run(7, &[5, 4, 3], &allowed), ManualRun::Run(vec![5, 3]));
+        assert!(matches!(restrict_manual_run(7, &[4, 9], &allowed), ManualRun::Refused(m) if m.contains("user 7")));
+        assert!(matches!(restrict_manual_run(7, &[], &allowed), ManualRun::Refused(_)));
+    }
+
+    /// PR-250: a deferred compaction is reported, not failed.
+    #[cfg(feature = "ai")]
+    #[test]
+    fn deferred_compaction_is_not_a_failure() {
+        use pl_ai::server::index::CompactOutcome as O;
+        assert_eq!(compact_task_result(O::Done).unwrap(), Value::String("compacted".into()));
+        assert_eq!(compact_task_result(O::NotNeeded).unwrap(), Value::String("not needed".into()));
+        assert!(compact_task_result(O::Deferred).unwrap().as_str().unwrap().starts_with("deferred"));
+        let e = compact_task_result(O::Failed("disk full".into())).unwrap_err();
+        assert!(e.message.contains("disk full"));
     }
 
     #[test]

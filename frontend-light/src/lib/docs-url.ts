@@ -1,5 +1,6 @@
 // paperrust.ts paperrustDocsUrl: upstream docs path (e.g. 'usage/#custom-fields') → PaperRust docs page
 // (mapping from frontend/doc-links.json). Absolute under /rs/docs/, because the Light UI runs under /rs/app/.
+import { withPrefix } from './script-prefix'
 const DOC_PAGES: Record<string, string> = {
   '': 'README.md',
   configuration: 'configuration.md',
@@ -30,5 +31,5 @@ export function docsUrl(upstreamPath?: string | null): string {
     if (!page.includes('#')) page += '#' + anchor.toLowerCase()
   } else if (DOC_PAGES[path] !== undefined) page = DOC_PAGES[path]
   else page = DOC_PAGES[''] ?? ''
-  return '/rs/docs/' + page
+  return withPrefix('/rs/docs/' + page)
 }

@@ -1,6 +1,7 @@
 <!-- Port of dashboard/widgets/saved-view-widget/saved-view-widget.component.html (table, small/large
      cards depending on the setting of the saved view). Host <pngx-saved-view-widget> in the parent markup. -->
 <script lang="ts">
+  import { coalesced } from '../../../../lib/coalesce'
   import '../../../../styles/components/saved-view-widget.css'
   import { onDestroy, onMount } from 'svelte'
   import { t, locale } from '../../../../lib/i18n'
@@ -97,11 +98,16 @@
     }
   }
 
+  // A batch of imports fires one event per file: keep one request in flight and one follow-up at most (PR-386)
+  const refresh = coalesced(reload)
   onMount(() => {
-    reload()
-    return consumerStatus.onDocumentConsumptionFinished(() => reload())
+    refresh()
+    return consumerStatus.onDocumentConsumptionFinished(() => refresh())
   })
-  onDestroy(() => seq++)
+  onDestroy(() => {
+    refresh.cancel()
+    seq++
+  })
 
   const here = $derived(router.href(router.path) + router.query)
   function showAll(e: Event) {

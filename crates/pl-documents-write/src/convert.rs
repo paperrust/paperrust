@@ -90,10 +90,20 @@ fn bad(e: impl std::fmt::Display) -> ImageError {
     ImageError::Bad(format!("The image could not be converted: {e}"))
 }
 
-/// Place an image with transparency on white; returns the path of the flat PNG file (all pages of a TIFF
-/// not needed: TIFF with alpha is rare, there only the first page – see Known differences).
+/// Text of the refusal for multi-page images with transparency (audit PR-224).
+pub const MULTIPAGE_ALPHA: &str =
+    "This image has several pages and transparency. It cannot be converted to PDF without losing pages; nothing was changed.";
+
+/// Place an image with transparency on white; returns the path of the flat PNG file.
+///
+/// Audit PR-224: the flat file holds ONE page. A multi-page TIFF with transparency used to come
+/// out as a one-page PDF version although the action reported success; it is refused now
+/// ([`MULTIPAGE_ALPHA`]) instead of silently dropping pages.
 fn flatten_alpha(data: &[u8], info: &pl_ocr::imageinfo::ImageInfo, work: &FsPath) -> Result<PathBuf, ImageError> {
     let frames = pl_ocr::native::decode_frames(data, info).map_err(|e| bad(e.message()))?;
+    if frames.len() > 1 {
+        return Err(ImageError::Bad(MULTIPAGE_ALPHA.to_string()));
+    }
     let Some(first) = frames.into_iter().next() else { return Err(bad("no image")) };
     let rgba = first.to_rgba8();
     let (w, h) = rgba.dimensions();

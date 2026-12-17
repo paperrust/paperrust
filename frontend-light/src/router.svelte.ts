@@ -1,6 +1,7 @@
 // Own history router (~1 KB), base /rs/app/, same paths as app-routing.module.ts.
+import { SCRIPT_PREFIX } from './lib/script-prefix'
 /** Base of the app (/rs/app) */
-export const APP_BASE = (import.meta.env?.BASE_URL ?? '/rs/app/').replace(/\/$/, '')
+export const APP_BASE = SCRIPT_PREFIX + (import.meta.env?.BASE_URL ?? '/rs/app/').replace(/\/$/, '')
 /** Second UI "PaperRust design" (docs/DESIGN2.md): the same routes under /rs/app/m/… */
 export const MODERN_PREFIX = '/m'
 export const IS_MODERN = typeof location !== 'undefined' && (location.pathname === APP_BASE + MODERN_PREFIX || location.pathname.startsWith(APP_BASE + MODERN_PREFIX + '/'))

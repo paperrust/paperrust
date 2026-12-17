@@ -5,6 +5,7 @@
 // trash like upstream app-frame with "Delete document").
 // What someone may not do, they do not see.
 // Framework-free so that visibility can be tested without Svelte (sections.test.ts).
+import { withPrefix } from '../../lib/script-prefix'
 import { SYMBOL } from '../lib/icons'
 
 export type Area = 'order' | 'system'
@@ -71,7 +72,7 @@ export function rolesModeOf(status: number, body: unknown): RolesMode {
 /** Query the mode from the server; role API missing (404) or error → classic */
 export async function fetchRolesMode(f: typeof fetch = fetch): Promise<RolesMode> {
   try {
-    const r = await f('/rs/api/v2/roles', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+    const r = await f(withPrefix('/rs/api/v2/roles'), { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
     return rolesModeOf(r.status, r.ok ? await r.json().catch(() => null) : null)
   } catch {
     return 'classic'

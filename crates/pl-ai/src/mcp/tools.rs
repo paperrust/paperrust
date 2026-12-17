@@ -197,6 +197,30 @@ pub(crate) fn ok(structured: Value) -> ToolResult {
     Ok(json!({"content": [{"type": "text", "text": text}], "structuredContent": structured, "isError": false}))
 }
 
+/// Text in a tool result whose change was made but whose audit record could not be kept (PR-253).
+pub(crate) const AUDIT_WARNING: &str = "The change was made, but its audit record could not be stored. Tell an administrator.";
+
+/// Writes the audit entry of a finished change. `false` = no durable record exists (neither the
+/// audit table nor the spool took it); the tool result must then say so ([`with_audit_flag`]).
+pub(crate) async fn record_audit<B: Backend>(svc: &McpService<B>, entry: &AuditEntry) -> bool {
+    match svc.backend.audit(entry).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(target: "pl_ai::audit", error = %e, action = entry.action, object_kind = %entry.object_kind, object_id = ?entry.object_id, "audit write failed");
+            false
+        }
+    }
+}
+
+/// Marks a successful tool result whose audit record is missing.
+pub(crate) fn with_audit_flag(mut structured: Value, recorded: bool) -> Value {
+    if !recorded && let Some(o) = structured.as_object_mut() {
+        o.insert("audit_recorded".into(), json!(false));
+        o.insert("warning".into(), json!(AUDIT_WARNING));
+    }
+    structured
+}
+
 pub(crate) fn tool_error(msg: impl Into<String>) -> ToolResult {
     Ok(json!({"content": [{"type": "text", "text": msg.into()}], "isError": true}))
 }
@@ -601,10 +625,8 @@ pub(crate) async fn apply_patch<B: Backend>(
         after: Some(after.clone()),
         confidence: None,
     };
-    if let Err(e) = svc.backend.audit(&entry).await {
-        tracing::warn!(target: "pl_ai::audit", error = %e, "audit write failed");
-    }
-    ok(json!({"id": doc_id, "updated": true, "before": before, "after": after}))
+    let recorded = record_audit(svc, &entry).await;
+    ok(with_audit_flag(json!({"id": doc_id, "updated": true, "before": before, "after": after}), recorded))
 }
 
 #[derive(Deserialize)]
@@ -706,12 +728,11 @@ async fn create_taxonomy<B: Backend>(svc: &McpService<B>, actor: &Actor, params:
         after: Some(entry_json(&created)),
         confidence: None,
     };
-    if let Err(e) = svc.backend.audit(&entry).await {
-        tracing::warn!(target: "pl_ai::audit", error = %e, "audit write failed");
-    }
-    ok(
+    let recorded = record_audit(svc, &entry).await;
+    ok(with_audit_flag(
         json!({"created": true, "forced": forced, "object": entry_json(&created), "kind": kind.as_str(), "candidates": candidates_json(&d.candidates)}),
-    )
+        recorded,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -758,8 +779,6 @@ async fn add_alias<B: Backend>(svc: &McpService<B>, actor: &Actor, params: &Valu
         after: Some(json!({"alias": alias.alias, "alias_key": alias.alias_key})),
         confidence: None,
     };
-    if stored && let Err(e) = svc.backend.audit(&entry).await {
-        tracing::warn!(target: "pl_ai::audit", error = %e, "audit write failed");
-    }
-    ok(json!({"stored": stored, "kind": kind.as_str(), "target_id": a.target_id, "alias": alias.alias}))
+    let recorded = !stored || record_audit(svc, &entry).await;
+    ok(with_audit_flag(json!({"stored": stored, "kind": kind.as_str(), "target_id": a.target_id, "alias": alias.alias}), recorded))
 }

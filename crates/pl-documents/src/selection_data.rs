@@ -98,11 +98,11 @@ async fn run(db: &sqlx::PgPool, sql: &str, args: Args) -> ApiResult<Value> {
     let mut tx = db.begin().await?;
     sqlx::query(SELECTION_WORK_MEM).execute(&mut *tx).await?;
     let rows = match args {
-        Args::Values(v) => sqlx::query_with(sql, v).fetch_all(&mut *tx).await?,
-        Args::Ids(ids) => sqlx::query(sql).bind(ids).fetch_all(&mut *tx).await?,
+        Args::Values(v) => sqlx::query_with(sqlx::AssertSqlSafe(sql), v).fetch_all(&mut *tx).await?,
+        Args::Ids(ids) => sqlx::query(sqlx::AssertSqlSafe(sql)).bind(ids).fetch_all(&mut *tx).await?,
         Args::None => {
             sqlx::query(COUNTER_PLAN_COST).execute(&mut *tx).await?;
-            sqlx::query(sql).fetch_all(&mut *tx).await?
+            sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(&mut *tx).await?
         }
     };
     tx.commit().await?;

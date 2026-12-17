@@ -4,7 +4,11 @@
 //! upstream: src/documents/serialisers.py@v3.4.2 (WorkflowSerializer), Django 5.2
 //! (`db/models/query.py::update_or_create`, `fields/related_descriptors.py::set/_add_items`,
 //! `base.py::Model._save_table`), DRF 3.18.3 (`ModelSerializer.create/update`).
-//! No enclosing transaction (paperless has no ATOMIC_REQUESTS).
+//!
+//! PaperRust (PR-175..PR-178, see "Known differences" in the contract): callers run these functions
+//! in one transaction; every writer takes [`lock_writes`] first. Ids sent inside a workflow are only
+//! honoured for rows that already belong to that workflow, stored secrets are kept when the client
+//! sends the mask back, and only rows that this very request detached are pruned.
 
 use crate::drf::VErr;
 use crate::schema::*;
@@ -89,7 +93,7 @@ pub async fn insert(db: &mut PgConnection, table: &'static str, cols: &Cols, id:
     q.values(vals).map_err(|e| VErr::Server(format!("insert build: {e}")))?;
     q.returning(Query::returning().expr(Expr::col(Alias::new("id")).cast_as(Alias::new("bigint"))));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_one(&mut *db).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *db).await?;
     Ok(row.try_get::<i64, _>(0)?)
 }
 
@@ -106,21 +110,24 @@ pub async fn update(db: &mut PgConnection, table: &'static str, id: i64, cols: &
     }
     q.and_where(Expr::col(Alias::new("id")).eq(id));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    Ok(sqlx::query_with(&sql, values).execute(&mut *db).await?.rows_affected())
+    Ok(sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *db).await?.rows_affected())
 }
 
-/// Django `Model.save()`: pk None → INSERT; otherwise UPDATE, on 0 rows INSERT with pk.
-async fn save_full(db: &mut PgConnection, table: &'static str, pk: Option<i64>, cols: &Cols) -> Result<i64, VErr> {
-    match pk {
-        None => insert(db, table, cols, None).await,
-        Some(id) => {
-            if update(db, table, id, cols).await? == 0 {
-                insert(db, table, cols, Some(id)).await
-            } else {
-                Ok(id)
-            }
-        }
+/// UPDATE of an existing row. A missing row is an error: nothing is created as a side effect
+/// (upstream `Model.save()` would INSERT with the given pk, PR-178).
+async fn update_existing(db: &mut PgConnection, table: &'static str, id: i64, cols: &Cols) -> Result<i64, VErr> {
+    if update(db, table, id, cols).await? == 0 {
+        return Err(VErr::Server("row to update vanished".into()));
     }
+    Ok(id)
+}
+
+/// Serializes all writers of workflows, triggers and actions (transaction-scoped advisory lock,
+/// re-entrant). Without it a concurrent writer could link a row that another request is about to
+/// prune (PR-177). Outside a transaction the lock is released at once and has no effect.
+pub async fn lock_writes(db: &mut PgConnection) -> Result<(), VErr> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('paperrust_workflow_write'))").execute(&mut *db).await?;
+    Ok(())
 }
 
 /// `update_or_create(id=…, defaults=…)`: existing row → set only the `defaults` columns,
@@ -211,7 +218,7 @@ pub async fn m2m_set(db: &mut PgConnection, m: &M2m, owner: i64, ids: &[i64]) ->
         .and_where(Expr::col(Alias::new(m.own)).eq(owner))
         .build_sqlx(PostgresQueryBuilder);
     let mut old: Vec<i64> = Vec::new();
-    for r in sqlx::query_with(&sql, values).fetch_all(&mut *db).await? {
+    for r in sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *db).await? {
         old.push(r.try_get::<i64, _>(0)?);
     }
     let mut new_objs = Vec::new();
@@ -228,7 +235,7 @@ pub async fn m2m_set(db: &mut PgConnection, m: &M2m, owner: i64, ids: &[i64]) ->
             .and_where(Expr::col(Alias::new(m.own)).eq(owner))
             .and_where(Expr::col(Alias::new(m.other)).is_in(old.iter().copied()))
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, values).execute(&mut *db).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *db).await?;
     }
     m2m_add(db, m.through, m.own, m.other, owner, &new_objs).await
 }
@@ -257,7 +264,7 @@ async fn m2m_add(
     }
     q.on_conflict(sea_query::OnConflict::new().do_nothing().to_owned());
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(&mut *db).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *db).await?;
     Ok(())
 }
 
@@ -276,6 +283,92 @@ async fn set_m2m_from_attrs(db: &mut PgConnection, fields: &'static [Field], own
     Ok(())
 }
 
+// ------------------------------------------------------------------ Secrets
+
+/// `passwords` to store when the client sent `new` and `stored` is in the database: masked entries
+/// keep the stored value at the same position. `None`: the mask cannot be resolved.
+fn merge_passwords(new: &Value, stored: &Value) -> Option<Value> {
+    match (new, stored) {
+        (Value::Array(n), Value::Array(o)) if n.len() == o.len() => {
+            Some(Value::Array(n.iter().zip(o).map(|(n, o)| if is_secret_mask(n) { o.clone() } else { n.clone() }).collect()))
+        }
+        (Value::Array(_), _) => None,
+        (_, Value::Null) => None,
+        (_, o) => Some(o.clone()),
+    }
+}
+
+/// `headers` to store: a masked value keeps the stored value of the same header name.
+fn merge_headers(new: &Map<String, Value>, stored: &Value) -> Option<Map<String, Value>> {
+    let mut out = new.clone();
+    for (k, v) in out.iter_mut() {
+        if is_secret_mask(v) {
+            *v = stored.as_object()?.get(k)?.clone();
+        }
+    }
+    Some(out)
+}
+
+async fn stored_json(db: &mut PgConnection, table: &'static str, col: &'static str, id: i64) -> Result<Value, VErr> {
+    let (sql, values) = Query::select()
+        .expr(Expr::col(Alias::new(col)).cast_as(Alias::new("jsonb")))
+        .from(Alias::new(table))
+        .and_where(Expr::col(Alias::new("id")).eq(id))
+        .build_sqlx(PostgresQueryBuilder);
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *db).await?;
+    Ok(match row {
+        Some(r) => r.try_get::<Option<sqlx::types::Json<Value>>, _>(0)?.map(|j| j.0).unwrap_or(Value::Null),
+        None => Value::Null,
+    })
+}
+
+/// Readers only get [`SECRET_MASK`] for stored document passwords (PR-175). A client that sends the
+/// mask back keeps the stored value of action `existing`; nothing is read out for that.
+async fn keep_stored_passwords(db: &mut PgConnection, existing: Option<i64>, attrs: &mut Attrs) -> Result<(), VErr> {
+    let Some(new) = attrs.get("passwords") else { return Ok(()) };
+    let masked = match new {
+        Value::Array(a) => a.iter().any(is_secret_mask),
+        v => is_secret_mask(v),
+    };
+    if !masked {
+        return Ok(());
+    }
+    let stored = match existing {
+        Some(id) => stored_json(db, T_ACTION, "passwords", id).await?,
+        None => Value::Null,
+    };
+    match merge_passwords(new, &stored) {
+        Some(v) => {
+            attrs.insert("passwords".into(), v);
+            Ok(())
+        }
+        None => Err(VErr::Detail(serde_json::json!({"passwords": [
+            "Enter the passwords again: stored passwords can only be kept when the list keeps its length."
+        ]}))),
+    }
+}
+
+/// Like [`keep_stored_passwords`] for the header values of webhook `existing`.
+async fn keep_stored_headers(db: &mut PgConnection, existing: Option<i64>, data: &mut Attrs) -> Result<(), VErr> {
+    let Some(Value::Object(new)) = data.get("headers") else { return Ok(()) };
+    if !new.values().any(is_secret_mask) {
+        return Ok(());
+    }
+    let stored = match existing {
+        Some(id) => stored_json(db, T_WEBHOOK, "headers", id).await?,
+        None => Value::Null,
+    };
+    match merge_headers(new, &stored) {
+        Some(m) => {
+            data.insert("headers".into(), Value::Object(m));
+            Ok(())
+        }
+        None => Err(VErr::Detail(serde_json::json!({"webhook": {"headers": [
+            "Enter the header values again: a stored value can only be kept under its unchanged name."
+        ]}}))),
+    }
+}
+
 // ------------------------------------------------------------------ Deleting
 
 async fn exec_delete(db: &mut PgConnection, table: &'static str, col: &'static str, ids: &[i64]) -> Result<(), VErr> {
@@ -286,11 +379,54 @@ async fn exec_delete(db: &mut PgConnection, table: &'static str, col: &'static s
         .from_table(Alias::new(table))
         .and_where(Expr::col(Alias::new(col)).is_in(ids.iter().copied()))
         .build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(&mut *db).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *db).await?;
+    Ok(())
+}
+
+/// Trigger or action ids linked to a workflow.
+async fn linked_ids(db: &mut PgConnection, through: &'static str, other: &'static str, wf: i64) -> Result<Vec<i64>, VErr> {
+    let (sql, values) = Query::select()
+        .expr(Expr::col(Alias::new(other)).cast_as(Alias::new("bigint")))
+        .from(Alias::new(through))
+        .and_where(Expr::col(Alias::new("workflow_id")).eq(wf))
+        .build_sqlx(PostgresQueryBuilder);
+    let mut out = Vec::new();
+    for r in sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *db).await? {
+        out.push(r.try_get::<i64, _>(0)?);
+    }
+    Ok(out)
+}
+
+/// `(email ids, webhook ids)` the given actions point to.
+async fn nested_ids_of(db: &mut PgConnection, action_ids: &[i64]) -> Result<(Vec<i64>, Vec<i64>), VErr> {
+    let (mut emails, mut webhooks) = (Vec::new(), Vec::new());
+    if action_ids.is_empty() {
+        return Ok((emails, webhooks));
+    }
+    let (sql, values) = Query::select()
+        .expr(Expr::col(Alias::new("email_id")).cast_as(Alias::new("bigint")))
+        .expr(Expr::col(Alias::new("webhook_id")).cast_as(Alias::new("bigint")))
+        .from(Alias::new(T_ACTION))
+        .and_where(Expr::col(Alias::new("id")).is_in(action_ids.iter().copied()))
+        .build_sqlx(PostgresQueryBuilder);
+    for r in sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *db).await? {
+        emails.extend(r.try_get::<Option<i64>, _>(0)?);
+        webhooks.extend(r.try_get::<Option<i64>, _>(1)?);
+    }
+    Ok((emails, webhooks))
+}
+
+/// Delete those of the given email/webhook rows that no action references (any more).
+async fn delete_unreferenced_nested(db: &mut PgConnection, emails: &[i64], webhooks: &[i64]) -> Result<(), VErr> {
+    for (table, col, ids) in [(T_EMAIL, "email_id", emails), (T_WEBHOOK, "webhook_id", webhooks)] {
+        let gone = orphan_ids(db, table, T_ACTION, col, Some(ids)).await?;
+        exec_delete(db, table, "id", &gone).await?;
+    }
     Ok(())
 }
 
 pub async fn delete_triggers(db: &mut PgConnection, ids: &[i64]) -> Result<(), VErr> {
+    lock_writes(db).await?;
     for (_, m) in m2m_fields(TRIGGER_FIELDS) {
         exec_delete(db, m.through, m.own, ids).await?;
     }
@@ -298,15 +434,22 @@ pub async fn delete_triggers(db: &mut PgConnection, ids: &[i64]) -> Result<(), V
     exec_delete(db, T_TRIGGER, "id", ids).await
 }
 
+/// Deletes the actions and their email/webhook rows, unless another action still uses those.
 pub async fn delete_actions(db: &mut PgConnection, ids: &[i64]) -> Result<(), VErr> {
+    lock_writes(db).await?;
+    let (emails, webhooks) = nested_ids_of(db, ids).await?;
     for (_, m) in m2m_fields(ACTION_FIELDS) {
         exec_delete(db, m.through, m.own, ids).await?;
     }
     exec_delete(db, T_WF_ACTIONS, "workflowaction_id", ids).await?;
-    exec_delete(db, T_ACTION, "id", ids).await
+    exec_delete(db, T_ACTION, "id", ids).await?;
+    delete_unreferenced_nested(db, &emails, &webhooks).await
 }
 
 pub async fn delete_workflow(db: &mut PgConnection, id: i64) -> Result<(), VErr> {
+    lock_writes(db).await?;
+    let triggers = linked_ids(db, T_WF_TRIGGERS, "workflowtrigger_id", id).await?;
+    let actions = linked_ids(db, T_WF_ACTIONS, "workflowaction_id", id).await?;
     // PaperRust: actions of the "else" branch belong only to this workflow → delete them too
     // (the link, history and extra rows follow via ON DELETE CASCADE).
     let else_ids = paperrust_else_action_ids(db, Some(id)).await?;
@@ -316,23 +459,38 @@ pub async fn delete_workflow(db: &mut PgConnection, id: i64) -> Result<(), VErr>
     exec_delete(db, T_WF_RUN, "workflow_id", &[id]).await?;
     exec_delete(db, T_WF_TRIGGERS, "workflow_id", &[id]).await?;
     exec_delete(db, T_WF_ACTIONS, "workflow_id", &[id]).await?;
-    exec_delete(db, T_WORKFLOW, "id", &[id]).await
+    exec_delete(db, T_WORKFLOW, "id", &[id]).await?;
+    // What only this workflow used goes with it (upstream leaves it for the next global prune).
+    prune_detached(db, &triggers, &actions).await
 }
 
-/// ids of a table without a reference from `ref_table.ref_col`.
-async fn orphan_ids(db: &mut PgConnection, table: &'static str, ref_table: &'static str, ref_col: &'static str) -> Result<Vec<i64>, VErr> {
+/// ids of a table without a reference from `ref_table.ref_col`; with `among` only those of the
+/// given ids.
+async fn orphan_ids(
+    db: &mut PgConnection,
+    table: &'static str,
+    ref_table: &'static str,
+    ref_col: &'static str,
+    among: Option<&[i64]>,
+) -> Result<Vec<i64>, VErr> {
+    if among.is_some_and(<[i64]>::is_empty) {
+        return Ok(Vec::new());
+    }
     let sub = Query::select()
         .expr(Expr::val(1))
         .from(Alias::new(ref_table))
         .and_where(Expr::col((Alias::new(ref_table), Alias::new(ref_col))).equals((Alias::new(table), Alias::new("id"))))
         .to_owned();
-    let (sql, values) = Query::select()
-        .expr(Expr::col((Alias::new(table), Alias::new("id"))).cast_as(Alias::new("bigint")))
+    let mut q = Query::select();
+    q.expr(Expr::col((Alias::new(table), Alias::new("id"))).cast_as(Alias::new("bigint")))
         .from(Alias::new(table))
-        .and_where(Expr::exists(sub).not())
-        .build_sqlx(PostgresQueryBuilder);
+        .and_where(Expr::exists(sub).not());
+    if let Some(ids) = among {
+        q.and_where(Expr::col((Alias::new(table), Alias::new("id"))).is_in(ids.iter().copied()));
+    }
+    let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
     let mut out = Vec::new();
-    for r in sqlx::query_with(&sql, values).fetch_all(&mut *db).await? {
+    for r in sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *db).await? {
         out.push(r.try_get::<i64, _>(0)?);
     }
     Ok(out)
@@ -359,20 +517,41 @@ pub async fn paperrust_else_action_ids(db: &mut PgConnection, workflow: Option<i
     Ok(ids.into_iter().map(i64::from).collect())
 }
 
-/// `prune_triggers_and_actions`
+/// Delete those of the given triggers/actions that no workflow uses any more (and no "else"
+/// branch). The candidates are the rows one request detached, checked again at delete time under
+/// [`lock_writes`]; rows of other requests are never touched (PR-177).
+async fn prune_detached(db: &mut PgConnection, triggers: &[i64], actions: &[i64]) -> Result<(), VErr> {
+    let t = orphan_ids(db, T_TRIGGER, T_WF_TRIGGERS, "workflowtrigger_id", Some(triggers)).await?;
+    delete_triggers(db, &t).await?;
+    let keep = paperrust_else_action_ids(db, None).await?;
+    let a: Vec<i64> = orphan_ids(db, T_ACTION, T_WF_ACTIONS, "workflowaction_id", Some(actions))
+        .await?
+        .into_iter()
+        .filter(|id| !keep.contains(id))
+        .collect();
+    delete_actions(db, &a).await
+}
+
+/// `prune_triggers_and_actions`: **every** trigger, action, email and webhook row without a user.
+/// Maintenance only – saving a workflow no longer calls this (it prunes what it detached itself),
+/// because a global sweep also removes rows another request has just created and not yet linked.
 ///
 /// PaperRust: actions of an "else" branch are not attached to `documents_workflow_actions`, but are
 /// not orphaned – they stay.
 pub async fn prune(db: &mut PgConnection) -> Result<(), VErr> {
-    let t = orphan_ids(db, T_TRIGGER, T_WF_TRIGGERS, "workflowtrigger_id").await?;
+    lock_writes(db).await?;
+    let t = orphan_ids(db, T_TRIGGER, T_WF_TRIGGERS, "workflowtrigger_id", None).await?;
     delete_triggers(db, &t).await?;
     let keep = paperrust_else_action_ids(db, None).await?;
-    let a: Vec<i64> =
-        orphan_ids(db, T_ACTION, T_WF_ACTIONS, "workflowaction_id").await?.into_iter().filter(|id| !keep.contains(id)).collect();
+    let a: Vec<i64> = orphan_ids(db, T_ACTION, T_WF_ACTIONS, "workflowaction_id", None)
+        .await?
+        .into_iter()
+        .filter(|id| !keep.contains(id))
+        .collect();
     delete_actions(db, &a).await?;
-    let e = orphan_ids(db, T_EMAIL, T_ACTION, "email_id").await?;
+    let e = orphan_ids(db, T_EMAIL, T_ACTION, "email_id", None).await?;
     exec_delete(db, T_EMAIL, "id", &e).await?;
-    let w = orphan_ids(db, T_WEBHOOK, T_ACTION, "webhook_id").await?;
+    let w = orphan_ids(db, T_WEBHOOK, T_ACTION, "webhook_id", None).await?;
     exec_delete(db, T_WEBHOOK, "id", &w).await
 }
 
@@ -391,14 +570,19 @@ pub async fn model_create(db: &mut PgConnection, is_trigger: bool, attrs: &Attrs
     if !is_trigger && has_nested_write(attrs) {
         return Err(VErr::Server("The `.create()` method does not support writable nested fields by default.".into()));
     }
+    lock_writes(db).await?;
     let (table, fields, defaults) =
         if is_trigger { (T_TRIGGER, TRIGGER_FIELDS, trigger_defaults()) } else { (T_ACTION, ACTION_FIELDS, action_defaults()) };
-    let mut cols = scalar_cols(fields, attrs);
+    let mut attrs = attrs.clone();
     if !is_trigger {
-        nested_null_cols(attrs, &mut cols);
+        keep_stored_passwords(db, None, &mut attrs).await?;
     }
-    let id = insert(db, table, &overlay(defaults, &cols), id_attr(attrs).flatten()).await?;
-    set_m2m_from_attrs(db, fields, id, attrs).await?;
+    let mut cols = scalar_cols(fields, &attrs);
+    if !is_trigger {
+        nested_null_cols(&attrs, &mut cols);
+    }
+    let id = insert(db, table, &overlay(defaults, &cols), id_attr(&attrs).flatten()).await?;
+    set_m2m_from_attrs(db, fields, id, &attrs).await?;
     Ok(id)
 }
 
@@ -412,33 +596,39 @@ fn nested_null_cols(attrs: &Attrs, cols: &mut Cols) {
 }
 
 /// `ModelSerializer.update` (setattr + `instance.save()` + m2m `set`). Returns the pk of the
-/// saved instance (can change through an `id` field, like upstream).
+/// saved instance. PaperRust (PR-178): always the row the URL named – an `id` in the body never
+/// redirects the write to another row and never creates one (the handler rejects a differing id).
 pub async fn model_update(db: &mut PgConnection, is_trigger: bool, row: &Map<String, Value>, attrs: &Attrs) -> Result<i64, VErr> {
     if !is_trigger && has_nested_write(attrs) {
         return Err(VErr::Server("The `.update()` method does not support writable nested fields by default.".into()));
     }
+    lock_writes(db).await?;
     let (table, fields, defaults) =
         if is_trigger { (T_TRIGGER, TRIGGER_FIELDS, trigger_defaults()) } else { (T_ACTION, ACTION_FIELDS, action_defaults()) };
+    let pk = row.get("id").and_then(Value::as_i64).ok_or_else(|| VErr::Server("row without id".into()))?;
+    let mut attrs = attrs.clone();
+    if !is_trigger {
+        keep_stored_passwords(db, Some(pk), &mut attrs).await?;
+    }
     // current values of the instance
     let current: Cols = defaults.into_iter().map(|(c, ty, d)| (c, ty, row.get(c).cloned().unwrap_or(d))).collect();
-    let mut cols = scalar_cols(fields, attrs);
+    let mut cols = scalar_cols(fields, &attrs);
     if !is_trigger {
-        nested_null_cols(attrs, &mut cols);
+        nested_null_cols(&attrs, &mut cols);
     }
     let full = overlay(current, &cols);
-    let old_pk = row.get("id").and_then(Value::as_i64);
-    let pk = match id_attr(attrs) {
-        Some(new) => new,
-        None => old_pk,
-    };
-    let pk = save_full(db, table, pk, &full).await?;
-    set_m2m_from_attrs(db, fields, pk, attrs).await?;
+    update_existing(db, table, pk, &full).await?;
+    set_m2m_from_attrs(db, fields, pk, &attrs).await?;
     Ok(pk)
 }
 
 // ------------------------------------------------------------------ Workflow
 
 /// `WorkflowSerializer.update_triggers_and_actions`
+///
+/// PaperRust (PR-176): an `id` of a nested trigger/action is only used when that row already
+/// belongs to workflow `wf`; otherwise (and always on create) a new row is written, so saving one
+/// workflow never changes rows of another one.
 async fn update_triggers_and_actions(
     db: &mut PgConnection,
     wf: i64,
@@ -449,16 +639,19 @@ async fn update_triggers_and_actions(
     let mut set_triggers = Vec::new();
     let mut set_actions = Vec::new();
     if let Some(ts) = triggers {
+        let own = if is_create { Vec::new() } else { linked_ids(db, T_WF_TRIGGERS, "workflowtrigger_id", wf).await? };
         for t in ts {
             let cols = scalar_cols(TRIGGER_FIELDS, t);
-            let id = t.get("id").and_then(Value::as_i64);
+            let id = t.get("id").and_then(Value::as_i64).filter(|i| own.contains(i));
             let tid = update_or_create(db, T_TRIGGER, trigger_defaults(), id, &cols).await?;
             set_m2m_from_attrs(db, TRIGGER_FIELDS, tid, t).await?;
             set_triggers.push(tid);
         }
     }
     if let Some(acts) = actions {
-        set_actions = upsert_actions(db, acts, is_create).await?;
+        let own = if is_create { Vec::new() } else { linked_ids(db, T_WF_ACTIONS, "workflowaction_id", wf).await? };
+        let acts: Vec<Attrs> = acts.iter().map(|a| without_foreign_id(a, &own)).collect();
+        set_actions = upsert_actions(db, &acts, is_create).await?;
     }
     let wf_trig =
         M2m { through: T_WF_TRIGGERS, own: "workflow_id", other: "workflowtrigger_id", target: T_TRIGGER, order: M2mOrder::Unordered };
@@ -473,20 +666,39 @@ async fn update_triggers_and_actions(
     Ok(())
 }
 
+/// `attrs` without its `id` unless that id is one of `own`.
+fn without_foreign_id(attrs: &Attrs, own: &[i64]) -> Attrs {
+    let mut a = attrs.clone();
+    if a.get("id").and_then(Value::as_i64).is_some_and(|i| !own.contains(&i)) {
+        a.remove("id");
+    }
+    a
+}
+
 /// Create or update actions as in `WorkflowSerializer.update_triggers_and_actions`
 /// (`order` = position, nested email/webhook, m2m). `is_create` discards ids sent along.
 /// Returns: action ids in order. PaperRust also uses this for the "else" branch
 /// (pl-automation) so that its actions are stored exactly like ngx actions.
+///
+/// The caller decides which action ids are acceptable (only those of its own workflow/branch).
+/// An id without a row creates a new action instead of one with that primary key, and a nested
+/// email/webhook `id` is only used when the action already points to that row (PR-176).
 pub async fn upsert_actions(db: &mut PgConnection, acts: &[Attrs], is_create: bool) -> Result<Vec<i64>, VErr> {
+    lock_writes(db).await?;
     let mut set_actions = Vec::with_capacity(acts.len());
     for (index, a) in acts.iter().enumerate() {
         let mut a = a.clone();
         if is_create {
             a.remove("id");
         }
+        let current = match a.get("id").and_then(Value::as_i64) {
+            Some(id) => crate::load::get_row(db, T_ACTION, id).await?,
+            None => None,
+        };
+        let id = current.as_ref().and_then(|r| r.get("id")).and_then(Value::as_i64);
+        keep_stored_passwords(db, id, &mut a).await?;
         let mut cols = scalar_cols(ACTION_FIELDS, &a);
         cols.push(("order", ColTy::Int, Value::from(index as i64)));
-        let id = a.get("id").and_then(Value::as_i64);
         let aid = update_or_create(db, T_ACTION, action_defaults(), id, &cols).await?;
         for (name, table, defaults, fk) in
             [("email", T_EMAIL, email_defaults(), "email_id"), ("webhook", T_WEBHOOK, webhook_defaults(), "webhook_id")]
@@ -494,10 +706,20 @@ pub async fn upsert_actions(db: &mut PgConnection, acts: &[Attrs], is_create: bo
             if let Some(Value::Object(data)) = a.get(name) {
                 serializers::revalidate_nested(name, data)?;
                 let fields = if name == "email" { EMAIL_FIELDS } else { WEBHOOK_FIELDS };
-                let ncols = scalar_cols(fields, data);
-                let nid = data.get("id").and_then(Value::as_i64);
+                let mut data = data.clone();
+                let own = current.as_ref().and_then(|r| r.get(fk)).and_then(Value::as_i64);
+                if name == "webhook" {
+                    keep_stored_headers(db, own, &mut data).await?;
+                }
+                let ncols = scalar_cols(fields, &data);
+                let nid = data.get("id").and_then(Value::as_i64).filter(|n| Some(*n) == own);
                 let nid = update_or_create(db, table, defaults, nid, &ncols).await?;
                 update(db, T_ACTION, aid, &vec![(fk, ColTy::Int, Value::from(nid))]).await?;
+                if let Some(old) = own.filter(|o| *o != nid) {
+                    // the action pointed to another row before: remove it unless still in use
+                    let (emails, webhooks) = if name == "email" { (vec![old], Vec::new()) } else { (Vec::new(), vec![old]) };
+                    delete_unreferenced_nested(db, &emails, &webhooks).await?;
+                }
             }
         }
         set_m2m_from_attrs(db, ACTION_FIELDS, aid, &a).await?;
@@ -507,6 +729,7 @@ pub async fn upsert_actions(db: &mut PgConnection, acts: &[Attrs], is_create: bo
 }
 
 pub async fn workflow_create(db: &mut PgConnection, input: &WorkflowInput) -> Result<i64, VErr> {
+    lock_writes(db).await?;
     let cols = scalar_cols(WORKFLOW_FIELDS, &input.attrs);
     let id = insert(db, T_WORKFLOW, &overlay(workflow_defaults(), &cols), None).await?;
     update_triggers_and_actions(db, id, input.triggers.as_deref(), input.actions.as_deref(), true).await?;
@@ -514,18 +737,57 @@ pub async fn workflow_create(db: &mut PgConnection, input: &WorkflowInput) -> Re
 }
 
 pub async fn workflow_update(db: &mut PgConnection, row: &Map<String, Value>, input: &WorkflowInput) -> Result<i64, VErr> {
+    lock_writes(db).await?;
     let id = row.get("id").and_then(Value::as_i64).ok_or_else(|| VErr::Server("workflow without id".into()))?;
+    let before_triggers = linked_ids(db, T_WF_TRIGGERS, "workflowtrigger_id", id).await?;
+    let before_actions = linked_ids(db, T_WF_ACTIONS, "workflowaction_id", id).await?;
     let current: Cols = workflow_defaults().into_iter().map(|(c, ty, d)| (c, ty, row.get(c).cloned().unwrap_or(d))).collect();
     let cols = scalar_cols(WORKFLOW_FIELDS, &input.attrs);
-    save_full(db, T_WORKFLOW, Some(id), &overlay(current, &cols)).await?;
+    update_existing(db, T_WORKFLOW, id, &overlay(current, &cols)).await?;
     update_triggers_and_actions(db, id, input.triggers.as_deref(), input.actions.as_deref(), false).await?;
-    prune(db).await?;
+    // `prune_triggers_and_actions`, limited to what this update detached (PR-177)
+    prune_detached(db, &before_triggers, &before_actions).await?;
     Ok(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_passwords_keep_the_stored_value_by_position() {
+        use serde_json::json;
+        let stored = json!(["one", "two"]);
+        assert_eq!(merge_passwords(&json!([SECRET_MASK, "new"]), &stored), Some(json!(["one", "new"])));
+        assert_eq!(merge_passwords(&json!([SECRET_MASK, SECRET_MASK]), &stored), Some(stored.clone()));
+        // a changed length cannot be mapped to the stored entries
+        assert_eq!(merge_passwords(&json!([SECRET_MASK]), &stored), None);
+        // nothing stored (new action): the mask is not a password
+        assert_eq!(merge_passwords(&json!([SECRET_MASK]), &Value::Null), None);
+        assert_eq!(merge_passwords(&json!(SECRET_MASK), &Value::Null), None);
+    }
+
+    #[test]
+    fn masked_headers_keep_the_stored_value_by_name() {
+        use serde_json::json;
+        let stored = json!({"Authorization": "Bearer abc", "X-Plain": "1"});
+        let new = json!({"Authorization": SECRET_MASK, "X-Plain": "2", "X-New": "n"});
+        let got = merge_headers(new.as_object().unwrap(), &stored).unwrap();
+        assert_eq!(Value::Object(got), json!({"Authorization": "Bearer abc", "X-Plain": "2", "X-New": "n"}));
+        // a renamed header has no stored value
+        let renamed = json!({"Auth": SECRET_MASK});
+        assert!(merge_headers(renamed.as_object().unwrap(), &stored).is_none());
+        assert!(merge_headers(renamed.as_object().unwrap(), &Value::Null).is_none());
+    }
+
+    #[test]
+    fn foreign_ids_are_dropped() {
+        use serde_json::json;
+        let a: Attrs = serde_json::from_value(json!({"id": 7, "type": 1})).unwrap();
+        assert_eq!(without_foreign_id(&a, &[7]).get("id"), Some(&json!(7)));
+        assert!(!without_foreign_id(&a, &[8]).contains_key("id"));
+        assert!(!without_foreign_id(&a, &[]).contains_key("id"));
+    }
 
     #[test]
     fn set_order_small() {

@@ -38,8 +38,12 @@ use crate::http::{Caller, V2Json, json, json_with_rev};
 /// Migration (name, SQL) for `pl_cli::migrate::paperrust_migrations()`.
 pub const MIGRATION: (&str, &str) = ("pl_api_v2.0001_paperrust_role", include_str!("../migrations/0001_paperrust_role.sql"));
 
+/// Append-only history of role changes and assignments (PR-345).
+pub const AUDIT_MIGRATION: (&str, &str) =
+    ("pl_api_v2.0003_paperrust_role_audit", include_str!("../migrations/0003_paperrust_role_audit.sql"));
+
 pub mod migrations {
-    pub const ALL: &[(&str, &str)] = &[super::MIGRATION];
+    pub const ALL: &[(&str, &str)] = &[super::MIGRATION, super::AUDIT_MIGRATION];
 }
 
 /// Fixed role "Read only".
@@ -424,6 +428,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 pub async fn ensure(pool: &PgPool) -> V2Result<()> {
     if !READY.load(Ordering::Relaxed) {
         sqlx::raw_sql(MIGRATION.1).execute(pool).await.map_err(db)?;
+        sqlx::raw_sql(AUDIT_MIGRATION.1).execute(pool).await.map_err(db)?;
         READY.store(true, Ordering::Relaxed);
     }
     Ok(())
@@ -453,20 +458,98 @@ const ROLE_COLS: &str = "id, key::text, name::text, description, builtin, is_adm
 
 async fn load_roles<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> V2Result<Vec<Role>> {
     let rows: Vec<RoleRow> =
-        sqlx::query_as(&format!("SELECT {ROLE_COLS} FROM paperrust_role ORDER BY builtin DESC, id")).fetch_all(ex).await.map_err(db)?;
+        sqlx::query_as(sqlx::AssertSqlSafe(&*format!("SELECT {ROLE_COLS} FROM paperrust_role ORDER BY builtin DESC, id"))).fetch_all(ex).await.map_err(db)?;
     Ok(rows.into_iter().map(role_from).collect())
 }
 
-async fn load_role<'e, E: sqlx::PgExecutor<'e>>(ex: E, id: i64) -> V2Result<Role> {
-    let row: Option<RoleRow> =
-        sqlx::query_as(&format!("SELECT {ROLE_COLS} FROM paperrust_role WHERE id = $1")).bind(id).fetch_optional(ex).await.map_err(db)?;
+/// Row lock for reads inside a transaction (PR-354, PR-355).
+///
+/// Lock order of the roles API: role row -> config row -> `auth_user` rows (id order) -> `auth_group` rows
+/// (id order). `patch`/`delete` take only the role row, `set_mode` only the config row, so no cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    No,
+    /// The row cannot change or vanish until commit (an assignment reads the template and the mode).
+    Share,
+    /// The caller changes or deletes the row.
+    Update,
+}
+
+impl Lock {
+    fn sql(self) -> &'static str {
+        match self {
+            Lock::No => "",
+            Lock::Share => " FOR SHARE",
+            Lock::Update => " FOR UPDATE",
+        }
+    }
+}
+
+fn load_role_sql(lock: Lock) -> String {
+    format!("SELECT {ROLE_COLS} FROM paperrust_role WHERE id = $1{}", lock.sql())
+}
+
+fn load_mode_sql(lock: Lock) -> String {
+    format!("SELECT mode::text FROM paperrust_role_config WHERE id = 1{}", lock.sql())
+}
+
+async fn load_role_locked<'e, E: sqlx::PgExecutor<'e>>(ex: E, id: i64, lock: Lock) -> V2Result<Role> {
+    let row: Option<RoleRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*load_role_sql(lock))).bind(id).fetch_optional(ex).await.map_err(db)?;
     row.map(role_from).ok_or(V2Error(DomainError::NotFound))
 }
 
-async fn load_mode<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> V2Result<String> {
-    let m: Option<String> =
-        sqlx::query_scalar("SELECT mode::text FROM paperrust_role_config WHERE id = 1").fetch_optional(ex).await.map_err(db)?;
+async fn load_mode_locked<'e, E: sqlx::PgExecutor<'e>>(ex: E, lock: Lock) -> V2Result<String> {
+    let m: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*load_mode_sql(lock))).fetch_optional(ex).await.map_err(db)?;
     Ok(m.unwrap_or_else(|| MODE_CLASSIC.to_string()))
+}
+
+async fn load_mode<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> V2Result<String> {
+    load_mode_locked(ex, Lock::No).await
+}
+
+/// Role as stored in the history (`old_state`/`new_state` of `role_*` rows).
+fn role_state(r: &Role) -> Value {
+    json!({ "name": r.name, "description": r.description, "permissions": r.permissions })
+}
+
+/// Append one row to the history `paperrust_role_audit` (PR-345), in the transaction of the change.
+async fn audit(
+    tx: &mut sqlx::PgConnection,
+    actor: i64,
+    action: &str,
+    subject: Option<(&str, i64)>,
+    role: Option<i64>,
+    old_state: Option<Value>,
+    new_state: Option<Value>,
+) -> V2Result<()> {
+    sqlx::query(
+        "INSERT INTO paperrust_role_audit (actor_id, action, subject, subject_id, role_id, old_state, new_state)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(actor)
+    .bind(action)
+    .bind(subject.map(|s| s.0))
+    .bind(subject.map(|s| s.1))
+    .bind(role)
+    .bind(old_state)
+    .bind(new_state)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Direct permissions of a user/group as sorted names (`table`/`owner` are constants).
+async fn current_perms(tx: &mut sqlx::PgConnection, table: &str, owner: &str, owner_id: i64) -> V2Result<Vec<String>> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+        "SELECT ct.app_label || '.' || p.codename FROM {table} x
+         JOIN auth_permission p ON p.id = x.permission_id JOIN django_content_type ct ON ct.id = p.content_type_id
+         WHERE x.{owner} = $1 ORDER BY 1"
+    )))
+    .bind(owner_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)
 }
 
 /// All model permissions of the database: `<app_label>.<codename>` → `auth_permission.id`.
@@ -551,14 +634,22 @@ pub async fn set_mode(State(state): State<AppState>, Caller(p): Caller, V2Json(b
     let u = require_superuser(&p)?;
     let mode = check_mode(b.mode.trim())?;
     ensure(state.db()).await?;
+    // PR-355: the config row is locked, so a running assignment (which holds it `FOR SHARE`) finishes
+    // first and a later one sees the new mode.
+    let mut tx = state.db().begin().await.map_err(db)?;
+    let before = load_mode_locked(&mut *tx, Lock::Update).await?;
     sqlx::query(
         "INSERT INTO paperrust_role_config (id, mode, modified) VALUES (1, $1, now())
          ON CONFLICT (id) DO UPDATE SET mode = EXCLUDED.mode, modified = now()",
     )
     .bind(mode)
-    .execute(state.db())
+    .execute(&mut *tx)
     .await
     .map_err(db)?;
+    if before != mode {
+        audit(&mut tx, u.id, "mode", None, None, Some(json!({ "mode": before })), Some(json!({ "mode": mode }))).await?;
+    }
+    tx.commit().await.map_err(db)?;
     tracing::info!(target: "paperrust.roles", user = u.id, mode, "role mode changed");
     Ok(json(&overview(state.db()).await?))
 }
@@ -593,27 +684,34 @@ pub async fn create(State(state): State<AppState>, Caller(p): Caller, V2Json(w):
     let known: HashSet<String> = known_perms(pool).await?.into_keys().collect();
     let perms = validate_permissions(w.permissions.as_deref().unwrap_or(&[]), Some(&known))?;
     let perms: Vec<String> = perms.into_iter().collect();
-    let row: RoleRow = sqlx::query_as(&format!(
+    let mut tx = pool.begin().await.map_err(db)?;
+    let row: RoleRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
         "INSERT INTO paperrust_role (name, description, builtin, is_admin, permissions)
          VALUES ($1, $2, false, false, $3) RETURNING {ROLE_COLS}"
-    ))
+    )))
     .bind(&name)
     .bind(&description)
     .bind(&perms)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(name_taken)?;
     let role = role_from(row);
+    audit(&mut tx, u.id, "role_create", None, Some(role.id), None, Some(role_state(&role))).await?;
+    tx.commit().await.map_err(db)?;
     tracing::info!(target: "paperrust.roles", user = u.id, role = role.id, "role created");
     Ok(json_with_rev(StatusCode::CREATED, &role, None))
 }
 
-async fn editable(pool: &PgPool, id: i64, what: &str) -> V2Result<Role> {
-    let role = load_role(pool, id).await?;
+/// The role `id` for a change, read and locked (`FOR UPDATE`) inside `tx`: a concurrent `patch`/`delete`
+/// waits here and then sees the committed row, a running assignment (`FOR SHARE`) finishes first.
+async fn editable(tx: &mut sqlx::PgConnection, id: i64, what: &str) -> V2Result<Role> {
+    let role = load_role_locked(&mut *tx, id, Lock::Update).await?;
     if role.builtin {
         return Err(V2Error(DomainError::invalid(format!("Built-in roles cannot be {what}."))));
     }
-    custom_mode_or_400(pool).await?;
+    if load_mode(&mut *tx).await? != MODE_CUSTOM {
+        return Err(V2Error(DomainError::invalid("Custom roles require the custom role mode.")));
+    }
     Ok(role)
 }
 
@@ -628,7 +726,10 @@ pub async fn patch(
     let id = parse_id(&raw)?;
     let pool = state.db();
     ensure(pool).await?;
-    let role = editable(pool, id, "changed").await?;
+    // PR-354: read-modify-write under the row lock, so a text-only PATCH cannot write back permissions
+    // that a concurrent PATCH removed.
+    let mut tx = pool.begin().await.map_err(db)?;
+    let role = editable(&mut tx, id, "changed").await?;
     let name = match &w.name {
         Some(n) => clean_name(n)?,
         None => role.name.clone(),
@@ -639,25 +740,28 @@ pub async fn patch(
     };
     let perms: Vec<String> = match &w.permissions {
         Some(l) => {
-            let known: HashSet<String> = known_perms(pool).await?.into_keys().collect();
+            let known: HashSet<String> = known_perms(&mut *tx).await?.into_keys().collect();
             validate_permissions(l, Some(&known))?.into_iter().collect()
         }
         None => role.permissions.iter().cloned().collect(),
     };
-    let row: RoleRow = sqlx::query_as(&format!(
+    let row: RoleRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
         "UPDATE paperrust_role SET name = $2, description = $3, permissions = $4, modified = now()
          WHERE id = $1 AND NOT builtin RETURNING {ROLE_COLS}"
-    ))
+    )))
     .bind(id)
     .bind(&name)
     .bind(&description)
     .bind(&perms)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(name_taken)?
     .ok_or(V2Error(DomainError::NotFound))?;
+    let changed = role_from(row);
+    audit(&mut tx, u.id, "role_change", None, Some(id), Some(role_state(&role)), Some(role_state(&changed))).await?;
+    tx.commit().await.map_err(db)?;
     tracing::info!(target: "paperrust.roles", user = u.id, role = id, "role changed");
-    Ok(json(&role_from(row)))
+    Ok(json(&changed))
 }
 
 /// `DELETE /roles/{id}` (superuser only, not for fixed roles) → 204. Django permissions stay.
@@ -666,8 +770,11 @@ pub async fn delete(State(state): State<AppState>, Caller(p): Caller, Path(raw):
     let id = parse_id(&raw)?;
     let pool = state.db();
     ensure(pool).await?;
-    editable(pool, id, "deleted").await?;
-    sqlx::query("DELETE FROM paperrust_role WHERE id = $1 AND NOT builtin").bind(id).execute(pool).await.map_err(db)?;
+    let mut tx = pool.begin().await.map_err(db)?;
+    let role = editable(&mut tx, id, "deleted").await?;
+    sqlx::query("DELETE FROM paperrust_role WHERE id = $1 AND NOT builtin").bind(id).execute(&mut *tx).await.map_err(db)?;
+    audit(&mut tx, u.id, "role_delete", None, Some(id), Some(role_state(&role)), None).await?;
+    tx.commit().await.map_err(db)?;
     tracing::info!(target: "paperrust.roles", user = u.id, role = id, "role deleted");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -679,6 +786,15 @@ pub struct AssignBody {
     users: Vec<i64>,
     #[serde(default)]
     groups: Vec<i64>,
+}
+
+/// `ids` (sorted, unique) plus `extra`, still sorted and unique.
+fn with_id(ids: &[i64], extra: i64) -> Vec<i64> {
+    let mut v = ids.to_vec();
+    if let Err(pos) = v.binary_search(&extra) {
+        v.insert(pos, extra);
+    }
+    v
 }
 
 fn dedup(mut v: Vec<i64>, field: &str) -> V2Result<Vec<i64>> {
@@ -698,37 +814,57 @@ pub async fn assign(
     Path(raw): Path<String>,
     V2Json(b): V2Json<AssignBody>,
 ) -> V2Result<Response> {
-    let actor = Actor::from_user(d2::user(&p)?);
+    let actor_id = d2::user(&p)?.id;
     let id = parse_id(&raw)?;
     let users = dedup(b.users, "users")?;
     let groups = dedup(b.groups, "groups")?;
     let pool = state.db();
     ensure(pool).await?;
     let mut tx = pool.begin().await.map_err(db)?;
-    let role = load_role(&mut *tx, id).await?;
-    let mode = load_mode(&mut *tx).await?;
+    // PR-355: template and mode are share-locked until commit; a PATCH of the role or a mode switch
+    // either committed before (and is read here) or waits for this assignment.
+    let role = load_role_locked(&mut *tx, id, Lock::Share).await?;
+    let mode = load_mode_locked(&mut *tx, Lock::Share).await?;
+
+    // PR-289: the assigner's own row and groups are locked together with the targets (one statement
+    // each, id order), and the assigner is re-read afterwards. A revocation of their rights (flags,
+    // direct permissions, membership under the user row lock; group permissions under the group row
+    // lock) either committed before and is seen here, or waits until this transaction ends.
+    let lock_users = with_id(&users, actor_id);
+    let rows: Vec<(i64, bool, bool)> =
+        sqlx::query_as("SELECT id::bigint, is_superuser, is_staff FROM auth_user WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&lock_users)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db)?;
+    let locked_groups: Vec<i64> = sqlx::query_scalar(
+        "SELECT g.id::bigint FROM auth_group g
+         WHERE g.id = ANY($1) OR g.id IN (SELECT ug.group_id FROM auth_user_groups ug WHERE ug.user_id = $2)
+         ORDER BY g.id FOR UPDATE OF g",
+    )
+    .bind(&groups)
+    .bind(actor_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)?;
+    let actor = match pl_authz::user::load_user_by_id(&mut *tx, actor_id).await.map_err(db)? {
+        Some(u) => Actor::from_user(&u),
+        None => return Err(forbidden(DENIED)),
+    };
     check_assign(&actor, &role, &mode, !users.is_empty(), !groups.is_empty())?;
     let known = known_perms(&mut *tx).await?;
     let known_names: HashSet<String> = known.keys().cloned().collect();
 
-    let rows: Vec<(i64, bool, bool)> =
-        sqlx::query_as("SELECT id::bigint, is_superuser, is_staff FROM auth_user WHERE id = ANY($1) ORDER BY id FOR UPDATE")
-            .bind(&users)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(db)?;
+    let rows: Vec<(i64, bool, bool)> = rows.into_iter().filter(|r| users.binary_search(&r.0).is_ok()).collect();
     invalid_pks("users", &users, &rows.iter().map(|r| r.0).collect())?;
-    let group_rows: Vec<i64> = sqlx::query_scalar("SELECT id::bigint FROM auth_group WHERE id = ANY($1) ORDER BY id FOR UPDATE")
-        .bind(&groups)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
+    let group_rows: Vec<i64> = locked_groups.into_iter().filter(|g| groups.binary_search(g).is_ok()).collect();
     invalid_pks("groups", &groups, &group_rows.iter().copied().collect())?;
 
     let targets: Vec<Target> = rows.iter().map(|&(id, s, st)| Target { id, is_superuser: s, is_staff: st }).collect();
     let changes = plan_users(&actor, &role, &targets, Some(&known_names))?;
-    for c in &changes {
+    for (c, t) in changes.iter().zip(&targets) {
         let ids = ids_of(&c.permissions, &known);
+        let before = current_perms(&mut tx, "auth_user_user_permissions", "user_id", c.id).await?;
         sqlx::query("UPDATE auth_user SET is_superuser = $2, is_staff = $3 WHERE id = $1")
             .bind(c.id)
             .bind(c.is_superuser)
@@ -738,11 +874,33 @@ pub async fn assign(
             .map_err(db)?;
         replace_perms(&mut tx, "auth_user_user_permissions", "user_id", c.id, &ids).await?;
         record(&mut tx, "user", c.id, role.id, actor.id).await?;
+        audit(
+            &mut tx,
+            actor.id,
+            "assign",
+            Some(("user", c.id)),
+            Some(role.id),
+            Some(json!({ "is_superuser": t.is_superuser, "is_staff": t.is_staff, "permissions": before })),
+            Some(json!({ "is_superuser": c.is_superuser, "is_staff": c.is_staff, "permissions": c.permissions })),
+        )
+        .await?;
     }
-    let group_ids = ids_of(&assigned_set(&role, Some(&known_names)), &known);
+    let group_set = assigned_set(&role, Some(&known_names));
+    let group_ids = ids_of(&group_set, &known);
     for g in &group_rows {
+        let before = current_perms(&mut tx, "auth_group_permissions", "group_id", *g).await?;
         replace_perms(&mut tx, "auth_group_permissions", "group_id", *g, &group_ids).await?;
         record(&mut tx, "group", *g, role.id, actor.id).await?;
+        audit(
+            &mut tx,
+            actor.id,
+            "assign",
+            Some(("group", *g)),
+            Some(role.id),
+            Some(json!({ "permissions": before })),
+            Some(json!({ "permissions": group_set })),
+        )
+        .await?;
     }
     tx.commit().await.map_err(db)?;
     tracing::info!(
@@ -760,15 +918,15 @@ pub async fn assign(
 
 /// Set the direct permissions of a user/group to exactly `ids` (`table`/`owner` are constants).
 async fn replace_perms(tx: &mut sqlx::PgConnection, table: &str, owner: &str, owner_id: i64, ids: &[i64]) -> V2Result<()> {
-    sqlx::query(&format!("DELETE FROM {table} WHERE {owner} = $1 AND NOT (permission_id = ANY($2))"))
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DELETE FROM {table} WHERE {owner} = $1 AND NOT (permission_id = ANY($2))")))
         .bind(owner_id)
         .bind(ids)
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(&*format!(
         "INSERT INTO {table} ({owner}, permission_id) SELECT $1::int, x::int FROM unnest($2::bigint[]) AS x ON CONFLICT DO NOTHING"
-    ))
+    )))
     .bind(owner_id)
     .bind(ids)
     .execute(&mut *tx)
@@ -813,18 +971,18 @@ pub async fn resolve_handler(
     const PERMS: &str = "ARRAY(SELECT ct.app_label || '.' || p.codename FROM {t} x
         JOIN auth_permission p ON p.id = x.permission_id JOIN django_content_type ct ON ct.id = p.content_type_id
         WHERE x.{o} = s.id)";
-    let user_rows: Vec<(i64, bool, Vec<String>)> = sqlx::query_as(&format!(
+    let user_rows: Vec<(i64, bool, Vec<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
         "SELECT s.id::bigint, s.is_superuser, {} FROM auth_user s WHERE s.id = ANY($1)",
         PERMS.replace("{t}", "auth_user_user_permissions").replace("{o}", "user_id")
-    ))
+    )))
     .bind(&users)
     .fetch_all(pool)
     .await
     .map_err(db)?;
-    let group_rows: Vec<(i64, Vec<String>)> = sqlx::query_as(&format!(
+    let group_rows: Vec<(i64, Vec<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
         "SELECT s.id::bigint, {} FROM auth_group s WHERE s.id = ANY($1)",
         PERMS.replace("{t}", "auth_group_permissions").replace("{o}", "group_id")
-    ))
+    )))
     .bind(&groups)
     .fetch_all(pool)
     .await
@@ -1034,6 +1192,48 @@ mod tests {
         assert!(validate_permissions(&["nonsense".into()], None).is_err());
         let partial: HashSet<String> = ["documents.view_tag".to_string()].into();
         assert!(validate_permissions(&["documents.view_document".into()], Some(&partial)).is_err());
+    }
+
+    /// PR-354/PR-355: template and mode are read under a row lock (assignment: share, change: update).
+    #[test]
+    fn locked_reads() {
+        assert!(load_role_sql(Lock::Share).ends_with("WHERE id = $1 FOR SHARE"));
+        assert!(load_role_sql(Lock::Update).ends_with("WHERE id = $1 FOR UPDATE"));
+        assert!(load_role_sql(Lock::No).ends_with("WHERE id = $1"));
+        assert!(load_mode_sql(Lock::Share).ends_with("FOR SHARE"));
+        assert!(load_mode_sql(Lock::Update).ends_with("FOR UPDATE"));
+    }
+
+    /// PR-289: the assigner's row is locked together with the targets, in id order, without duplicates.
+    #[test]
+    fn assigner_joins_the_locked_users() {
+        assert_eq!(with_id(&[2, 5, 9], 7), vec![2, 5, 7, 9]);
+        assert_eq!(with_id(&[2, 5, 9], 5), vec![2, 5, 9]);
+        assert_eq!(with_id(&[], 1), vec![1]);
+        assert_eq!(with_id(&[3], 1), vec![1, 3]);
+    }
+
+    /// PR-289: a re-read assigner who lost the right (or was deactivated) is refused.
+    #[test]
+    fn reloaded_assigner_without_rights_is_refused() {
+        let rs = roles();
+        let revoked = actor(7, false, READ);
+        assert!(matches!(check_assign(&revoked, &rs[0], MODE_CLASSIC, true, false).unwrap_err().0, DomainError::Forbidden(_)));
+        let mut inactive = actor(1, true, &[]);
+        inactive.is_active = false;
+        assert!(matches!(check_assign(&inactive, &rs[3], MODE_CLASSIC, true, false).unwrap_err().0, DomainError::Forbidden(_)));
+        // a demoted former superuser can no longer hand out the administrator role
+        let demoted = actor(1, false, &[PERM_CHANGE_USER]);
+        assert!(matches!(check_assign(&demoted, &rs[3], MODE_CLASSIC, true, false).unwrap_err().0, DomainError::Forbidden(_)));
+    }
+
+    /// PR-345: the history is append-only (no upsert) and has no foreign keys that would delete it.
+    #[test]
+    fn audit_table_is_append_only() {
+        let sql = AUDIT_MIGRATION.1;
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS paperrust_role_audit"));
+        assert!(!sql.contains("REFERENCES") && !sql.contains("ON CONFLICT"));
+        assert_eq!(migrations::ALL.len(), 2);
     }
 
     #[test]

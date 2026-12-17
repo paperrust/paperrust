@@ -37,12 +37,12 @@ späteren Rust-Worker (pl-queue) und für eine Übernahme des Index von Python.
 
 ## `.index_settings.json` und Lebenszyklus
 
-- Inhalt exakt wie `_write_sentinels`: `{"schema_version": 4, "language": <SEARCH_LANGUAGE|null>,
+- Inhalt exakt wie `_write_sentinels`: `{"schema_version": 5, "language": <SEARCH_LANGUAGE|null>,
   "schema_fingerprint": "<blake2b-512 hex>"}`; Fingerprint = `blake2b(json.dumps([list(d) for d
   in field_descriptors()]))` (lokale BLAKE2b-Implementierung, gegen RFC-Vektoren und den
   Fingerprint des Referenz-Index getestet).
 - `needs_rebuild`: `.rebuilding` vorhanden oder `_settings_mismatch` (Datei fehlt/unlesbar,
-  `schema_version != 4`, `language` fehlt/≠, Fingerprint ≠).
+  `schema_version != 5`, `language` fehlt/≠, Fingerprint ≠).
 - `Indexer::open` = `TantivyBackend.open()`-Nebenwirkungen (`open_or_rebuild_index`):
   Verzeichnis fehlt → nichts; Mismatch → `wipe_index`, leer neu anlegen, Sentinels; `Index.open`
   scheitert → ebenso (Log „corrupted or incomplete“).
@@ -114,10 +114,17 @@ ix.optimize()                                                       // no-op wie
 
 - `remove` = `delete_query(TermQuery(id))` (wie `delete_documents_by_query(term_query)`).
 - `add_or_update*` = `remove(pk)` + `add_document`.
-- `rebuild`: (Sperre, s. u.) → `wipe_index` → `.rebuilding` anlegen → Index anlegen → Sentinels →
-  Writer(512 MB) → Dokumente in Blöcken zu 1000 (`ORDER BY created DESC`, je Block 8 feste
-  Abfragen, kein N+1) → `commit` → `wait_merging_threads` → Marker entfernen. Fehler: Writer
-  verworfen, Marker bleibt (nächstes `needs_rebuild` → true), wie upstream.
+- `rebuild`: (Sperre, s. u.) → neuer Index in `INDEX_DIR/.rebuild-staging/` (lebender Index
+  unberührt) → Writer(512 MB) → Dokumente in Blöcken zu 1000 (`ORDER BY created DESC`, je Block 8 feste
+  Abfragen, kein N+1) → `commit` → `wait_merging_threads` → **Tausch** (`writer::swap_in`):
+  `.rebuilding` im lebenden Ordner anlegen → Segmentdateien (UUID-Namen, keine Kollision)
+  hineinverschieben → Sentinels → `meta.json` per rename ersetzen (= Umschalten für Leser/Writer;
+  ein offener pl-search-Leser lädt neu) → `.managed.json` ersetzen → alte Dateien löschen (best
+  effort, unter Windows noch gemappte Dateien bleiben bis zum nächsten Rebuild) → Marker entfernen →
+  Staging-Ordner weg. Fehler vor dem Tausch: Staging verworfen, **alter Index bleibt nutzbar** und
+  sein Marker-Zustand unverändert (Known differences 8). Absturz mitten im Tausch: Marker bleibt →
+  nächster Start baut neu.
+- `--if-needed`: Zählfehler der DB (`count_root_docs`) wird weitergereicht (Known differences 9).
 - DB-Zugriff nur lesend (sqlx, gebundene Parameter; `$n`-Platzhalterlisten für `IN`).
 
 ## Sperren (Kompatibilität mit dem Python-Writer)
@@ -194,6 +201,25 @@ ix.optimize()                                                       // no-op wie
    (Feld übersprungen).
 7. Ungültige Werte, die tantivy-py ablehnen würde (negatives u64, Datum außerhalb i64-ns bei
    modified/added), führen wie upstream zum Abbruch der Batch (`IndexerError::InvalidValue`).
+8. **Rebuild baut daneben und tauscht** (Review 2026-11-27): upstream (`rebuild_in_progress`) wischt den
+   Ordner zuerst; scheitert der Neuaufbau (DB-Fehler, ungültiger Wert, Absturz), gibt es bis zum nächsten
+   erfolgreichen Lauf keinen nutzbaren Index. PaperRust baut in `.rebuild-staging/` und schaltet erst
+   über das Ersetzen von `meta.json` um; bei Fehlern bleibt der alte Index. `--recreate` wischt daher
+   nicht mehr vorab (der Tausch entfernt ohnehin alle alten Dateien). Kurzzeitig liegen alter und neuer
+   Index nebeneinander (doppelter Platz). Tests `writer::tests::failed_rebuild_keeps_the_old_index`,
+   `rebuild_swaps_in_the_new_index`.
+9. **`reindex --if-needed` mit DB-Fehler beim Zählen** (Review 2026-11-27): vorher als 0 Dokumente
+   gewertet → „Search index is up to date.“ trotz Fehler. Jetzt Fehler `database: …` (CLI:
+   `index rebuild failed: database: …`, Server-Start: Log „Search index rebuild at startup failed“).
+   Test `writer::tests::if_needed_propagates_db_count_error`.
+10. **`reindex --if-needed` erkennt ein fremdes Archiv** (dritte Review 2026-11-27): Die Zählprüfung (2.)
+   ließ nach einem Datenbankwechsel auf ein anderes, ähnlich großes Archiv den alten Index aktiv. Jetzt
+   zusätzlich: bis zu 64 gleichmäßig verteilte `(id, checksum)`-Paare aus dem Index (`indexed_sample`)
+   werden mit den lebenden Wurzeldokumenten der DB verglichen; findet sich weniger als die Hälfte mit
+   gleicher id **und** Prüfsumme → Neuaufbau (`index_from_other_archive`). Keine zusätzliche
+   Metadatendatei: der Vergleich nutzt die gespeicherten Felder `id`/`checksum` und bleibt bei normalem
+   Betrieb (inkrementelle Updates) stabil. Ein DB-Fehler dabei wird weitergereicht wie in 9. Test
+   `writer::tests::index_of_another_archive_with_similar_count_is_detected`.
 
 ## Nicht durch die Referenzdaten abgedeckt
 
@@ -236,3 +262,33 @@ Behebung:
   endgültig fehlgeschlagen behandelt.
 
 Known difference: upstream (tantivy-py) wiederholt nur bei belegter Sperre (`SearchIndexLockError`).
+
+## Audit 2026-11 (package 18): changes and known differences
+
+3. **Only index files are deleted (PR-448).** Upstream `wipe_index` deletes every child of the index
+   directory, sub-directories recursively; the rebuild swap did the same for everything outside a short
+   keep list. Now `wipe_index` and `swap_in` remove only files that provably belong to a search index:
+   tantivy segment files by name (`<32 hex>.{idx,pos,term,store,store.temp,fast,fieldnorm,<opstamp>.del}`),
+   files the index lists in `.managed.json`, the control files (`meta.json`, `.managed.json`,
+   `.index_settings.json`, `.rebuilding`, tantivy's own lock files), Whoosh leftovers of ngx 2.x
+   (`_MAIN_*.toc`, `MAIN_*.seg`, `MAIN_WRITELOCK`) and the own `.rebuild-staging` directory. Any other
+   file and every other sub-directory stays. A directory whose `meta.json` is valid JSON but not a
+   tantivy index description is refused before anything changes (`IndexerError::ForeignIndexDir`).
+   Tests `settings::tests::wipe_keeps_foreign_files_and_directories`, `foreign_meta_json_is_refused`,
+   `writer::tests::rebuild_keeps_foreign_files_and_directories`.
+4. **`reindex --if-needed` and damaged indexes (PR-272).** An index that cannot be opened, or a
+   non-empty index whose stored documents cannot be read (no usable `(id, checksum)` sample), is rebuilt
+   instead of being reported as up to date. A valid empty index with an empty database stays "up to date".
+5. **Schema check (PR-314).** `needs_rebuild` and `open_or_rebuild_index` also compare the schema the
+   index really has (tokenizer, indexed, positions) with the expected one; a mismatch is handled like a
+   corrupt index (recreated, rebuild marker set). Upstream trusts the stamped fingerprint alone.
+6. **Dirty list after a rebuild (PR-032).** The rebuild removes exactly the `(doc_id, seq)` rows it saw
+   before reading the documents (`dirty::snapshot` / `dirty::clear_seen`); `max_seq`/`clear_upto` are
+   gone. DB test `tests/dirty_db.rs` (`#[ignore]`, local test database).
+7. **Lock file without permissions (PR-431).** "Permission denied" when opening `.tantivy.lock` is an
+   error (`IndexerError::LockAccess`) on Unix at once; on Windows after a whole lock timeout in which
+   every attempt was denied and the lock was never seen held (short "access denied" phases after a
+   release keep being retried).
+8. **Index location (PR-447).** `IndexerConfig::from_env` uses the reader's settings
+   (`pl_search::SearchSettings::from_env`): the ones registered from `pl_core::Config`, otherwise the same
+   derivation as `pl_core::Config` (`<BASE_DIR>/data/index`; before: `../data/index`).

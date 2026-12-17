@@ -26,20 +26,47 @@ Gegenstellen: PaperRust über API v2 (docs/contract/pl-api-v2.md, docs/api/v2.ya
 1. `GET /server` (mit Token). Fremde `server_uuid` → Replikat leeren, neu beginnen.
 2. Ohne Cursor: Feed ohne Cursor nur für Metadaten-Arten (`tag, correspondent, document_type,
    storage_path, custom_field, saved_view, user, group`) → Cursor merken.
+   Lehnt der Server dabei eine **Folgeseite** mit `410` ab (Zwischen-Cursor unter `min_cursor`,
+   siehe `pl-sync.md` S-2), setzt der Client **einmal** mit `min_cursor` aus `/server` fort
+   (`bootstrap_restart`) und macht vor dem Speichern des Cursors einen Vollabgleich; ein zweites
+   `410` oder ein Server ohne `min_cursor` beendet den Lauf mit dem Fehler (Lean-Prüfung
+   2026-12-11, SC-1; vorher scheiterte die Ersteinrichtung bei mehr als 1000 Metadaten-Objekten
+   unter `min_cursor` dauerhaft). Seit der Server-Behebung von S-2 (Bootstrap-Cursor `c3.` mit Boden) tritt dieser
+   410 nur noch auf, wenn die Retention `min_cursor` während des Bootstraps anhebt; der Client
+   behandelt den Cursor weiter als undurchsichtig, am Client ändert sich nichts.
    Mit Cursor: Feed ab Cursor bis `has_more=false`. `410` → Cursor verwerfen, Metadaten neu +
    Vollabgleich. `perm_epoch` geändert oder letzter Vollabgleich > 24 h → Vollabgleich.
 3. Dokument-Änderungen im Feed: lokal vorhandene werden aus dem eingebetteten Objekt aktualisiert
    (`has_detail=0` bei neuem `rev` → Inhalt/Notizen werden per `batch` nachgeladen, Dateien bei
-   neuer Prüfsumme); `delete` (Löschen, Papierkorb, Rechteentzug) entfernt Zeile + Dateien.
+   neuer Prüfsumme); `delete` (Löschen, Papierkorb, Rechteentzug) entfernt **erst die Dateien, dann
+   die Zeilen** (`FileCache::purge_document`). Lässt sich eine Datei nicht löschen (z. B. unter Windows
+   von einem Betrachter gesperrt), verschwinden Metadaten und Dateizeile trotzdem, der Pfad bleibt aber
+   als `pending_delete` vermerkt (zählt weiter zur Cachegröße); das Dokument zählt dann nicht als
+   `documents_removed`, sondern als `documents_pending_delete`. Gleiches gilt für Vollabgleich,
+   `batch.missing`, Abwählen, nicht mehr gewünschte Varianten und LRU-Verdrängung.
    Enthält die Auswahl Tags/Ansichten, löst jede Dokument-/Tag-/Ansichtsänderung ein neues
    `resolve` aus (gedrosselt ≤ 1×/30 s; der Long-Poll wartet dann nur bis zum Ablauf der Drossel).
 4. `resolve` je Auswahleintrag (Einzeldokumente gemeinsam in einer Anfrage) → Plan (Vereinigung,
    Dateiwünsche je Dokument) → über der Grenze: Fehler `limit_exceeded`, nichts geändert.
+   Antwortet der Server für eine gespeicherte Ansicht mit `501` (Volltextregel, unbekannte Regelart),
+   wird **nur dieser Eintrag** übersprungen: `Plan.skipped` (`[{item, reason}]`, auch in der Antwort
+   von `PUT /local/selection`) und `SyncReport.skipped_entries`; der Rest der Auswahl wird abgeglichen
+   (früher brach der ganze Abgleich ab). Dokumente, die nur über diese Ansicht kamen, gelten als
+   abgewählt. Das Antwortfeld `skipped_saved_views` (neuere Server; fehlt es, gilt `[]`) wird
+   gelesen: nennt es die angefragte Ansicht, wird sie genauso übersprungen; sonst nur Warnung im Log.
    Abgewählte Dokumente: `in_selection=0` (Metadaten 7 Tage), Dateien sofort weg.
 5. `objects/batch` mit `include=content,notes` in Blöcken à 500 für neue/geänderte Dokumente.
 6. Dateien (4 parallel): Varianten nach Plan + Vorschaubild; vorhandene mit gleicher Prüfsumme bzw.
-   gleichem Vorschau-ETag ohne Anfrage; `files.thumbnail.etag = null` → keine Anfrage.
+   gleichem Vorschau-ETag ohne Anfrage; `files.thumbnail.etag = null` → keine Anfrage, ein lokales
+   Vorschaubild (Zeile + Datei) wird gelöscht (`Fetched::Removed`). Cachegrenze: jeder Download
+   reserviert die angekündigten Bytes (`Content-Length`) unter einer gemeinsamen Sperre im Speicher
+   (`Reservation`); schreibt er mehr (Länge fehlt oder falsch), wächst die Reservierung (≥ 256 KiB je
+   Schritt) oder er bricht mit `CacheFull` ab und die `.part`-Datei wird entfernt. Verdrängt werden
+   nur vollständige, nicht ausgewählte Dateien.
 7. Vollabgleich: `sync/ids` je Art → lokal Überzähliges löschen, abweichende `rev` per `batch`.
+8. Aufräumen nach jedem Lauf: abgewählte Dokumente nach 7 Tagen (Dateien zuerst), erneuter Versuch
+   aller `pending_delete`, Waisen-Suche im Cacheordner (`<root>/<shard>/<datei>` ohne Dateizeile und
+   ohne Vermerk → löschen; höchstens 1×/h, `set_orphan_sweep_interval`).
 
 **Abfragemodus:** Meldet der Server kein `sync`-Feature (Feed nicht eingehängt, `/sync/changes`
 → 501), arbeitet der Kern ohne Feed: Metadaten über `ids`+`batch`, Dokumente über `resolve`+`batch`,
@@ -53,7 +80,18 @@ alle 60 s (`Status.mode = "polling"`).
   als Spalten, `names` wird bei Umbenennung der Objekte neu berechnet;
 - zusätzlich `remote.device_uuid/last_contact/me_json/ui_settings`, `setting` (Grenzen),
   `file.state/checksum/pinned`, `document.added/storage_path/owner/mime_type/original_filename/
-  notes_json/has_detail/left_selection`; `outbox` (3b) schon angelegt.
+  notes_json/has_detail/left_selection`; `outbox` (3b) schon angelegt;
+- Migration 0004: Antwort-Cache je Konto – Schlüssel `<user_name><pfad?query>`; Antworten
+  werden vor dem Speichern von Zugangsdaten befreit (`auth_token`, `token`, `access_token`,
+  `refresh_token`, `password`, `secret`, `totp_secret`, `api_key`, rekursiv; Nicht-JSON mit solchem
+  Feld wird nicht gespeichert); die Migration löscht alle älteren (kontolosen) Einträge.
+- **Kontowechsel im selben Profil:** meldet sich ein anderes Konto an als das, dem das Replikat
+  gehört (`remote.user_name`; anderer Server → `server_uuid`, siehe Ablauf 1), werden vor dem
+  Freischalten (`logged_in`) Dokumente, Metadaten, Dateien, Auswahl, Antwort-Cache, `me_json`,
+  `ui_settings` und ngx-Zustand verworfen (`SyncClient::switch_owner`, unter der Abgleichsperre);
+  Grenzen bleiben. Gleiches Konto erneut → Daten bleiben.
+- Migration 0003: `pending_delete(path, doc, size, since, attempts)` – Cachedateien, deren Löschen
+  fehlschlug; `cache_bytes` = Summe `file.size` + `pending_delete.size`.
 
 ## `prapi://` für die Light-UI (S9 und 2b) – was die UI nutzen kann
 
@@ -184,6 +222,8 @@ Profil `flavor = ngx`, gleiche Replikat-/Dateicache-/Gateway-Logik:
   `bulk_edit add_tag` ändert `modified` **nicht** und wird ohne Fingerabdruck **nicht**, mit
   Fingerabdruck **doch** erkannt, Löschen und Rechteentzug über `all`, Gateway (v1 remote, v2 lokal),
   offline Liste/Suche/PDF/`ui_settings`.
+- `tests/audit_fixes.rs` (8) und `tests/audit_ngx.rs` (2, eigener kleiner v1-Mock): Regressionen zur
+  Prüfung 2026-11-29 (Known differences Nr. 12).
 - `cargo clippy -p pl-sync-client -j 2 --tests -- -D warnings` sauber.
 
 ## Messung (2026-11-09, Debug-Build, Laptop geteilt mit anderen Agenten)
@@ -208,7 +248,9 @@ Lokaler Testserver `paperrust serve` (Debug, Feed eingehängt) auf der Kopie `pl
 2. `added`/`modified`-Grenzen werden offline auf dem UTC-Datum verglichen (Server: Zeitzone).
 3. Tags im `DocQuery` exakt (wie `pl_docfilter`), Auflösung von Tag-Auswahlen mit Unter-Tags macht
    der Server (`resolve`).
-4. Thumbnails zählen nicht zur Bytes-Grenze (Größe unbekannt); Cachegrenze = `max_bytes` + 256 MiB.
+4. Thumbnails zählen nicht zur Bytes-Grenze der Auswahl (Größe unbekannt); Cachegrenze = `max_bytes`
+   + 256 MiB, dort zählen sie (Reservierung beim Download). Während eine Datei ersetzt wird, zählen
+   alte Fassung und Reservierung der neuen gemeinsam (die alte Kopie bleibt bis zum Umbenennen).
 5. Schlüsselbund nur Windows; macOS/Linux: Token nur im Speicher (Neuanmeldung je Start), bis
    `keyring`/Secret Service eingebunden ist.
 6. ≤ 4 Long-Polls je Token (SYNC.md §8) ist Server-Sache (noch offen in pl-api-v2).
@@ -231,3 +273,45 @@ Lokaler Testserver `paperrust serve` (Debug, Feed eingehängt) auf der Kopie `pl
     `:`, kein NUL, keine Windows-Gerätenamen, kein Punkt/Leerzeichen am Ende). Ausbruch → 404 (kein
     SPA-Fallback). Eigene Fassung statt `pl_core`, weil pl-sync-client bewusst ohne axum/sqlx-Postgres
     auskommt (siehe CORE-REQUEST im Bericht: `safepath` in ein leichtes Crate verlegen).
+12. **Prüfung 2026-11-29 (PR-166, PR-181 … PR-186, PR-281, PR-336 … PR-339, PR-422, PR-423, PR-450):**
+    - *Feed nicht nutzbar* (`/sync/changes` → 501 oder 503 `not_installed`, z. B. nach
+      `manage sync disable`): Der Client vertraut dem Feed nicht, sondern gleicht in diesem Lauf
+      vollständig ab (`ids` + `batch`, Abfragemodus) und fragt erst beim nächsten Lauf wieder nach.
+    - *Abgemeldet/gesperrt*: `/local/search`, `/local/selection*`, `/local/limits` → 401;
+      `/local/status` liefert dann nur Zustand, Profil-ID, URL und Grenzen (kein Benutzername, keine
+      Auswahl, keine Zähler). Erreichbar bleiben `login`, `logout`, `mode`, `sync`, `ws`.
+    - *Bestätigter Widerruf* (401 des Servers auf ein gesendetes Token): Merker `auth_locked` im
+      Replikat. Beim Start wird das Token im Schlüsselbund dann nicht übernommen; nur eine
+      erfolgreiche Anmeldung hebt die Sperre auf.
+    - *Kontoidentität*: Das Replikat gehört zu Benutzername **und** Konto-UUID (`/me.uuid`,
+      paperless-ngx: Benutzer-ID aus `/api/ui_settings/`), Einstellung `owner_identity`. Anderer Name,
+      andere UUID oder ein altes Replikat ohne gespeicherte UUID → bei der Anmeldung wird alles
+      verworfen. Eine laufende Sitzung eines älteren Clients trägt ihre UUID beim nächsten Abgleich nach.
+    - *Entzug des Leserechts* (Server antwortet 403): für Dokumente (`sync/ids?kind=document` bzw.
+      `/api/documents/`) werden alle lokalen Dokumente samt Dateien entfernt; für Stammdaten-Arten
+      die Objekte der Art und ihre gespeicherten v1-Antworten. Netzfehler löschen nichts.
+    - *Antwort-Cache*: Besitzer ist das Konto zum **Sendezeitpunkt** (`cache_scope`); Antworten, die
+      nach einem Kontowechsel/Zurücksetzen eintreffen, werden nicht gespeichert. 401/403 auf einen
+      zwischenspeicherbaren Pfad löscht alle Antworten dieses Endpunkts, 404 die des Pfads; eine
+      geänderte `perm_epoch` (paperless-ngx: geänderte `permissions`) leert den Cache.
+    - *Lokale Dateien*: `HEAD`, 304, 416 lesen keine Daten, `Range` nur den Abschnitt. Ein `GET` ohne
+      `Range` und jede online durchgereichte Antwort liegen weiterhin als ein Puffer im Speicher
+      (`GwResponse.body: Vec<u8>`; Strömen bräuchte eine neue Schnittstelle zur Hülle – offen).
+    - *Aktive Originale* (Inhaltstyp mit `html`, `xml`, `svg`, `javascript`): lokal und durchgereicht
+      mit `Content-Security-Policy: sandbox; default-src 'none'`, lokal zusätzlich
+      `Content-Disposition: attachment`; alle lokalen Dateien mit `X-Content-Type-Options: nosniff`.
+    - *Prüfsummen*: SHA-256 (64 Hex) und MD5 (32 Hex, ältere paperless-ngx-Dokumente) werden über die
+      empfangenen Bytes geprüft; andere Formen gelten als „keine Prüfsumme“ (Abgleich über ETag) und
+      werden nie als geprüft gespeichert. Vor dieser Fassung ungeprüft gespeicherte MD5-Einträge
+      werden nicht nachträglich neu geladen.
+    - *Wiederaufnahme*: Eine 206-Antwort wird nur angehängt, wenn `Content-Range` beim vorhandenen
+      Byte beginnt, bis zum Ende reicht und der ETag passt; sonst wird die Datei ganz neu geladen.
+    - *Ersetzen*: Die letzte vollständige Kopie bleibt (Zeile und Datei) bis zum Umbenennen der neuen
+      Datei erhalten; ein fehlgeschlagener Austausch lässt sie unverändert. Solche Downloads werden
+      nicht wiederaufgenommen (kein `partial`-Eintrag).
+    - *Pfade*: Lese- und Löschpfade werden aus aktuellem Cache-Ordner, Dokument und Variante gebildet;
+      gespeicherte Pfadtexte (auch vorgemerkte Löschungen) werden unter den aktuellen Ordner
+      umgesetzt oder verworfen, nie außerhalb verwendet.
+    - *Nachladen geänderter Dokumente*: Dateivarianten je Dokument aus den zutreffenden Einträgen
+      (Dokument selbst, seine Tags); bei gespeicherten Ansichten in der Auswahl bleiben nur die schon
+      vorhandenen Varianten, neue kommen erst mit dem nächsten `resolve`.

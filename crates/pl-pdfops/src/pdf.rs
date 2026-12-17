@@ -216,7 +216,10 @@ pub fn remove_page_from_tree(doc: &mut Document, page: ObjectId) -> Result<()> {
         }
         let Ok(d) = doc.get_dictionary_mut(id) else { break };
         if let Ok(c) = d.get(b"Count").and_then(Object::as_i64) {
-            d.set("Count", c - 1);
+            // Saturating (proof finding D-1, verification/lean/PaperRustProof/Pdfops.lean): a
+            // crafted `/Count -9223372036854775808` overflowed (panic in debug builds, wrap to
+            // i64::MAX in release).
+            d.set("Count", c.saturating_sub(1));
         }
         cur = d.get(b"Parent").and_then(Object::as_reference).ok();
     }
@@ -245,17 +248,23 @@ pub fn new_document() -> (Document, ObjectId) {
 /// inherited attributes end up in the page, `/Parent` is not followed, page tree nodes
 /// (`/Type /Pages`) are never copied (→ `null`). The same page twice → shallow copy
 /// (qpdf: "duplicate page" → `shallowCopy`).
+///
+/// Unlike qpdf, a reference to *another* page (link destination, `/P`) does not pull that page's
+/// dictionary and content into the target: it resolves to the page if that page is appended too,
+/// otherwise to `null` (audit PR-096, docs/contract/pl-pdfops.md "Known differences").
 pub struct PageCopier {
     pub doc: Document,
     pages_id: ObjectId,
     caches: HashMap<usize, HashMap<ObjectId, ObjectId>>,
+    /// Per source: pages referenced from copied pages but not (yet) appended themselves.
+    stubs: HashMap<usize, HashSet<ObjectId>>,
     in_tree: HashSet<ObjectId>,
 }
 
 impl PageCopier {
     pub fn new() -> Self {
         let (doc, pages_id) = new_document();
-        PageCopier { doc, pages_id, caches: HashMap::new(), in_tree: HashSet::new() }
+        PageCopier { doc, pages_id, caches: HashMap::new(), stubs: HashMap::new(), in_tree: HashSet::new() }
     }
 
     /// Number of pages in the target.
@@ -281,12 +290,21 @@ impl PageCopier {
         }
         page_dict.remove(b"Parent");
         let cache = self.caches.entry(source_key).or_default();
-        let mut target = match cache.get(&page) {
-            Some(id) => *id,
-            None => {
-                let id = self.doc.new_object_id();
-                cache.insert(page, id);
-                let copied = copy_dict(&mut self.doc, cache, src, &page_dict);
+        let stubs = self.stubs.entry(source_key).or_default();
+        let mut target = match cache.get(&page).copied() {
+            // already copied as a page of the target
+            Some(id) if !stubs.remove(&page) => id,
+            // new, or so far only reserved as the target of a reference from another page
+            reserved => {
+                let id = match reserved {
+                    Some(id) => id,
+                    None => {
+                        let id = self.doc.new_object_id();
+                        cache.insert(page, id);
+                        id
+                    }
+                };
+                let copied = copy_dict(&mut self.doc, cache, stubs, src, &page_dict);
                 self.doc.objects.insert(id, Object::Dictionary(copied));
                 id
             }
@@ -328,7 +346,16 @@ fn is_pages_node(src: &Document, id: ObjectId) -> bool {
     src.get_dictionary(id).ok().and_then(|d| d.get(b"Type").ok()).and_then(|t| t.as_name().ok()) == Some(b"Pages".as_slice())
 }
 
-fn copy_ref(dst: &mut Document, cache: &mut HashMap<ObjectId, ObjectId>, src: &Document, id: ObjectId) -> Object {
+fn is_page(src: &Document, id: ObjectId) -> bool {
+    src.get_dictionary(id).ok().and_then(|d| d.get(b"Type").ok()).and_then(|t| t.as_name().ok()) == Some(b"Page".as_slice())
+}
+
+/// Source id → target id of everything copied from one source.
+type CopyCache = HashMap<ObjectId, ObjectId>;
+/// Source pages that are so far only reserved in the target (a `null` object), see [`copy_ref`].
+type PageStubs = HashSet<ObjectId>;
+
+fn copy_ref(dst: &mut Document, cache: &mut CopyCache, stubs: &mut PageStubs, src: &Document, id: ObjectId) -> Object {
     if let Some(t) = cache.get(&id) {
         return Object::Reference(*t);
     }
@@ -340,37 +367,36 @@ fn copy_ref(dst: &mut Document, cache: &mut HashMap<ObjectId, ObjectId>, src: &D
     cache.insert(id, new_id);
     // Placeholder so that cycles point to the new ID.
     dst.objects.insert(new_id, Object::Null);
-    let copied = match obj {
-        Object::Dictionary(d) => {
-            let mut d = d.clone();
-            if d.get(b"Type").and_then(Object::as_name).ok() == Some(b"Page".as_slice()) {
-                // Another page (e.g. via /P of an annotation): do not follow /Parent.
-                d.remove(b"Parent");
-            }
-            Object::Dictionary(copy_dict(dst, cache, src, &d))
-        }
-        other => copy_obj(dst, cache, src, other),
-    };
+    if is_page(src, id) {
+        // PaperRust (audit PR-096): another page, reached through a link destination or `/P` of
+        // an annotation. Its dictionary (with `/Contents`) is never copied along: the output
+        // must not contain content of pages that were not selected. The reserved object stays
+        // `null` unless `PageCopier::append` adds exactly that page later, which then fills it
+        // in, so links between selected pages keep working.
+        stubs.insert(id);
+        return Object::Reference(new_id);
+    }
+    let copied = copy_obj(dst, cache, stubs, src, obj);
     dst.objects.insert(new_id, copied);
     Object::Reference(new_id)
 }
 
-fn copy_dict(dst: &mut Document, cache: &mut HashMap<ObjectId, ObjectId>, src: &Document, d: &Dictionary) -> Dictionary {
+fn copy_dict(dst: &mut Document, cache: &mut CopyCache, stubs: &mut PageStubs, src: &Document, d: &Dictionary) -> Dictionary {
     let mut out = Dictionary::new();
     for (k, v) in d.iter() {
-        out.set(k.clone(), copy_obj(dst, cache, src, v));
+        out.set(k.clone(), copy_obj(dst, cache, stubs, src, v));
     }
     out
 }
 
-fn copy_obj(dst: &mut Document, cache: &mut HashMap<ObjectId, ObjectId>, src: &Document, o: &Object) -> Object {
+fn copy_obj(dst: &mut Document, cache: &mut CopyCache, stubs: &mut PageStubs, src: &Document, o: &Object) -> Object {
     match o {
-        Object::Reference(id) => copy_ref(dst, cache, src, *id),
-        Object::Array(a) => Object::Array(a.iter().map(|x| copy_obj(dst, cache, src, x)).collect()),
-        Object::Dictionary(d) => Object::Dictionary(copy_dict(dst, cache, src, d)),
+        Object::Reference(id) => copy_ref(dst, cache, stubs, src, *id),
+        Object::Array(a) => Object::Array(a.iter().map(|x| copy_obj(dst, cache, stubs, src, x)).collect()),
+        Object::Dictionary(d) => Object::Dictionary(copy_dict(dst, cache, stubs, src, d)),
         Object::Stream(s) => {
             let mut s2 = s.clone();
-            s2.dict = copy_dict(dst, cache, src, &s.dict);
+            s2.dict = copy_dict(dst, cache, stubs, src, &s.dict);
             Object::Stream(s2)
         }
         other => other.clone(),
@@ -406,25 +432,49 @@ fn content_names(content: &[u8]) -> Option<BTreeSet<Vec<u8>>> {
     Some(names)
 }
 
-fn stream_content(doc: &Document, id: ObjectId) -> Option<Vec<u8>> {
-    let s = doc.get_object(id).ok()?.as_stream().ok()?;
-    if s.dict.get(b"Filter").is_ok() { s.decompressed_content().ok() } else { Some(s.content.clone()) }
+/// Most bytes one decoded stream (e.g. a form XObject) may have (audit AUD-1a-pdfops: a
+/// `/Filter [/FlateDecode /FlateDecode]` bomb of 1 MB inflated without limit in the server process).
+pub const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
+/// Most bytes the decoded content streams of one page may have together.
+pub const MAX_PAGE_CONTENT_BYTES: usize = 256 * 1024 * 1024;
+
+fn is_limit(e: &lopdf::Error) -> bool {
+    matches!(e, lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. }))
+}
+
+fn too_large(what: &str, limit: usize) -> PdfOpsError {
+    PdfOpsError::Pdf(format!("{what} decompresses to more than {} MiB; the PDF cannot be processed", limit / (1024 * 1024)))
+}
+
+/// Decoded content of a stream (bounded by [`MAX_STREAM_BYTES`]). `Ok(None)`: no stream, or a
+/// filter that cannot be decoded (then the caller leaves the resources alone, as before);
+/// `Err`: the limit was reached (the operation fails, never continues with partial data).
+fn stream_content(doc: &Document, id: ObjectId) -> Result<Option<Vec<u8>>> {
+    let Some(s) = doc.get_object(id).ok().and_then(|o| o.as_stream().ok()) else { return Ok(None) };
+    if s.dict.get(b"Filter").is_err() {
+        return Ok(Some(s.content.clone()));
+    }
+    match s.decompressed_content_with_limit(MAX_STREAM_BYTES) {
+        Ok(d) => Ok(Some(d)),
+        Err(e) if is_limit(&e) => Err(too_large("a content stream", MAX_STREAM_BYTES)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Make the resource dictionary of a page/form direct (not shared) and
 /// remove unused entries. `owner` = object that carries `/Resources`.
-fn prune_resources(doc: &mut Document, owner: ObjectId, names: &BTreeSet<Vec<u8>>, visited: &mut HashSet<ObjectId>) {
+fn prune_resources(doc: &mut Document, owner: ObjectId, names: &BTreeSet<Vec<u8>>, visited: &mut HashSet<ObjectId>) -> Result<()> {
     let res = {
-        let Ok(o) = doc.get_object(owner) else { return };
+        let Ok(o) = doc.get_object(owner) else { return Ok(()) };
         let dict = match o {
             Object::Dictionary(d) => d,
             Object::Stream(s) => &s.dict,
-            _ => return,
+            _ => return Ok(()),
         };
-        let Ok(r) = dict.get(b"Resources") else { return };
+        let Ok(r) = dict.get(b"Resources") else { return Ok(()) };
         match doc.dereference(r) {
             Ok((_, Object::Dictionary(d))) => d.clone(),
-            _ => return,
+            _ => return Ok(()),
         }
     };
     let mut new_res = Dictionary::new();
@@ -472,16 +522,19 @@ fn prune_resources(doc: &mut Document, owner: ObjectId, names: &BTreeSet<Vec<u8>
         if !is_form {
             continue;
         }
-        if let Some(names) = stream_content(doc, f).and_then(|c| content_names(&c)) {
-            prune_resources(doc, f, &names, visited);
+        if let Some(names) = stream_content(doc, f)?.and_then(|c| content_names(&c)) {
+            prune_resources(doc, f, &names, visited)?;
         }
     }
+    Ok(())
 }
 
 /// `Pdf.remove_unreferenced_resources()` (qpdf `removeUnreferencedResources`): per page remove the
 /// resources that do not occur in the content stream (form XObjects recursively).
 /// Conservative: every name operand counts as a reference; content that cannot be decomposed → unchanged.
-pub fn remove_unreferenced_resources(doc: &mut Document) {
+/// Content beyond [`MAX_PAGE_CONTENT_BYTES`] per page or [`MAX_STREAM_BYTES`] per form stream is an
+/// error (audit AUD-1a-pdfops): the operation fails instead of inflating a stream bomb.
+pub fn remove_unreferenced_resources(doc: &mut Document) -> Result<()> {
     let pages = page_ids(doc);
     let mut visited = HashSet::new();
     for page in pages {
@@ -492,11 +545,16 @@ pub fn remove_unreferenced_resources(doc: &mut Document) {
         {
             d.set("Resources", r);
         }
-        let content = doc.get_page_content(page);
+        let content = match doc.get_page_content_with_limit(page, MAX_PAGE_CONTENT_BYTES) {
+            Ok(c) => c,
+            Err(e) if is_limit(&e) => return Err(too_large("the page content", MAX_PAGE_CONTENT_BYTES)),
+            Err(e) => return Err(PdfOpsError::Pdf(e.to_string())),
+        };
         let Some(names) = content_names(&content) else { continue };
         // Annotations with an appearance have their own resources; those stay untouched.
-        prune_resources(doc, page, &names, &mut visited);
+        prune_resources(doc, page, &names, &mut visited)?;
     }
+    Ok(())
 }
 
 /// Saving like `Pdf.save(dst)` (without encryption): reachable objects only;
@@ -626,6 +684,76 @@ mod tests {
         rotate_page(&mut d, p, -big, false).unwrap();
     }
 
+    /// Audit AUD-1a-pdfops: a double-Flate page content bomb is refused with an error, not
+    /// inflated; the same holds for a form XObject stream.
+    #[test]
+    fn stream_bomb_is_refused() {
+        use std::io::Write;
+        let flate = |d: &[u8]| {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+            e.write_all(d).unwrap();
+            e.finish().unwrap()
+        };
+        // `n` spaces, compressed in 1 MiB chunks (no large buffer in the test itself)
+        let spaces = |n: usize| {
+            let chunk = vec![b' '; 1 << 20];
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+            let mut left = n;
+            while left > 0 {
+                let k = left.min(chunk.len());
+                e.write_all(&chunk[..k]).unwrap();
+                left -= k;
+            }
+            e.finish().unwrap()
+        };
+        // inner layer inflates to MAX_PAGE_CONTENT_BYTES + 1 bytes of spaces
+        let inner = spaces(MAX_PAGE_CONTENT_BYTES + 1);
+        let outer = flate(&inner);
+        let mut d = testpdf::make(&["A"]);
+        let p = page_ids(&d)[0];
+        let mut sd = lopdf::Dictionary::new();
+        sd.set("Filter", vec![Object::Name(b"FlateDecode".to_vec()), Object::Name(b"FlateDecode".to_vec())]);
+        let bomb = d.add_object(lopdf::Stream::new(sd.clone(), outer).with_compression(false));
+        d.get_dictionary_mut(p).unwrap().set("Contents", bomb);
+        let e = remove_unreferenced_resources(&mut d).unwrap_err();
+        assert!(e.to_string().contains("decompresses to more than"), "{e}");
+        // form XObject named by the page content: bounded by MAX_STREAM_BYTES
+        let inner = spaces(MAX_STREAM_BYTES + 1);
+        let mut d = testpdf::make(&["A"]);
+        let p = page_ids(&d)[0];
+        let mut fd = sd;
+        fd.set("Subtype", Object::Name(b"Form".to_vec()));
+        fd.set("Resources", lopdf::Dictionary::new());
+        let form = d.add_object(lopdf::Stream::new(fd, flate(&inner)).with_compression(false));
+        let mut xo = lopdf::Dictionary::new();
+        xo.set("Fx", Object::Reference(form));
+        let mut res = lopdf::Dictionary::new();
+        res.set("XObject", xo);
+        let page = d.get_dictionary_mut(p).unwrap();
+        page.set("Resources", res);
+        let content = d.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), b"/Fx Do".to_vec()));
+        d.get_dictionary_mut(p).unwrap().set("Contents", content);
+        let e = remove_unreferenced_resources(&mut d).unwrap_err();
+        assert!(e.to_string().contains("decompresses to more than"), "{e}");
+    }
+
+    /// Proof finding D-1: removing a page under a node with an extreme `/Count` does not overflow.
+    #[test]
+    fn remove_page_with_extreme_count_saturates() {
+        let mut d = testpdf::make(&["A", "B"]);
+        let root = pages_root(&d).unwrap();
+        d.get_dictionary_mut(root).unwrap().set("Count", i64::MIN);
+        let p = page_ids(&d)[0];
+        remove_page_from_tree(&mut d, p).unwrap();
+        assert_eq!(d.get_dictionary(root).unwrap().get(b"Count").unwrap().as_i64().unwrap(), i64::MIN);
+        // the ordinary case still counts down by one
+        let mut d = testpdf::make(&["A", "B"]);
+        let root = pages_root(&d).unwrap();
+        let p = page_ids(&d)[0];
+        remove_page_from_tree(&mut d, p).unwrap();
+        assert_eq!(d.get_dictionary(root).unwrap().get(b"Count").unwrap().as_i64().unwrap(), 1);
+    }
+
     #[test]
     fn copier_pushes_inherited_and_shallow_copies_duplicates() {
         let src = testpdf::make(&["A", "B"]);
@@ -646,10 +774,102 @@ mod tests {
         assert_eq!(testpdf::texts(&out), ["A", "A", "B"]);
     }
 
+    /// Two pages; page A carries a link annotation whose destination and `/P` point to page B
+    /// and to itself.
+    fn linked() -> (Document, Vec<ObjectId>) {
+        use lopdf::dictionary;
+        let mut src = testpdf::make(&["Alpha", "SecretBeta"]);
+        let ps = page_ids(&src);
+        let annot = src.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Link",
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Dest" => vec![Object::Reference(ps[1]), Object::Name(b"Fit".to_vec())],
+            "P" => Object::Reference(ps[0]),
+        });
+        src.get_dictionary_mut(ps[0]).unwrap().set("Annots", vec![Object::Reference(annot)]);
+        (src, ps)
+    }
+
+    /// Every stream of the saved file, decompressed.
+    fn all_stream_bytes(doc: &Document) -> Vec<u8> {
+        let mut out = Vec::new();
+        for o in doc.objects.values() {
+            if let Object::Stream(s) = o {
+                out.extend(s.decompressed_content().unwrap_or_else(|_| s.content.clone()));
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+
+    fn count_page_dicts(doc: &Document) -> usize {
+        doc.objects
+            .values()
+            .filter(|o| matches!(o, Object::Dictionary(d) if d.get(b"Type").and_then(Object::as_name).ok() == Some(b"Page".as_slice())))
+            .count()
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Audit PR-096 (object graph): extracting page A must not carry the page dictionary or the
+    /// content stream of page B, although A links to B.
+    #[test]
+    fn extract_does_not_carry_linked_pages() {
+        let (src, ps) = linked();
+        let mut c = PageCopier::new();
+        c.append(0, &src, ps[0]).unwrap();
+        let mut doc = c.finish();
+        let bytes = save_to_vec(&mut doc).unwrap();
+        let out = Document::load_mem(&bytes).unwrap();
+        assert_eq!(page_ids(&out).len(), 1);
+        assert_eq!(count_page_dicts(&out), 1, "only the selected page may exist as an object");
+        let streams = all_stream_bytes(&out);
+        assert!(contains(&streams, b"Alpha"));
+        assert!(!contains(&streams, b"SecretBeta"), "content of the page that was not selected leaked");
+        assert!(!contains(&bytes, b"SecretBeta"));
+        // the link itself survives; its destination no longer resolves to a page
+        let page = page_ids(&out)[0];
+        let annots = out.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap();
+        let (_, annot) = out.dereference(&annots[0]).unwrap();
+        let annot = annot.as_dict().unwrap();
+        assert_eq!(annot.get(b"P").unwrap().as_reference().unwrap(), page);
+        let dest = annot.get(b"Dest").unwrap().as_array().unwrap();
+        let target = out.dereference(&dest[0]).map(|(_, o)| o.clone()).unwrap_or(Object::Null);
+        assert!(matches!(target, Object::Null), "{target:?}");
+    }
+
+    /// Links between pages that are both selected keep pointing to the page in the output, in
+    /// either order of appending.
+    #[test]
+    fn extract_keeps_links_between_selected_pages() {
+        for order in [[0usize, 1], [1, 0]] {
+            let (src, ps) = linked();
+            let mut c = PageCopier::new();
+            let mut new = [(0, 0); 2];
+            for i in order {
+                new[i] = c.append(0, &src, ps[i]).unwrap();
+            }
+            let mut doc = c.finish();
+            let bytes = save_to_vec(&mut doc).unwrap();
+            let out = Document::load_mem(&bytes).unwrap();
+            let pages = page_ids(&out);
+            assert_eq!(pages.len(), 2);
+            assert_eq!(count_page_dicts(&out), 2, "no extra copy of a page, order {order:?}");
+            let a = pages[order.iter().position(|i| *i == 0).unwrap()];
+            let b = pages[order.iter().position(|i| *i == 1).unwrap()];
+            let annots = out.get_dictionary(a).unwrap().get(b"Annots").unwrap().as_array().unwrap();
+            let (_, annot) = out.dereference(&annots[0]).unwrap();
+            let dest = annot.as_dict().unwrap().get(b"Dest").unwrap().as_array().unwrap();
+            assert_eq!(dest[0].as_reference().unwrap(), b, "order {order:?}");
+        }
+    }
+
     #[test]
     fn unreferenced_resources_removed() {
         let mut d = testpdf::make(&["A"]);
-        remove_unreferenced_resources(&mut d);
+        remove_unreferenced_resources(&mut d).unwrap();
         let p = page_ids(&d)[0];
         let res = d.get_dictionary(p).unwrap().get(b"Resources").unwrap().as_dict().unwrap();
         let fonts = res.get(b"Font").unwrap().as_dict().unwrap();

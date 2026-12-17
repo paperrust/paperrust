@@ -320,7 +320,7 @@ pub fn f_center(value: Value, rest: Rest<Value>) -> Result<Value, Error> {
     if width <= len {
         return Ok(Value::from(s));
     }
-    check_len(width as usize)?;
+    crate::pyvalue::check_pad(width, 1, s.len())?;
     let total = (width - len) as usize;
     let left = total / 2 + (total & (width as usize) & 1);
     Ok(Value::from(format!("{}{s}{}", " ".repeat(left), " ".repeat(total - left))))

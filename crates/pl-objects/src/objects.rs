@@ -9,12 +9,12 @@ use std::collections::{HashMap, HashSet};
 
 use axum::http::StatusCode;
 use pl_authz::owned::ObjectGrantees;
-use pl_authz::perms::{ObjRef, guardian_has_perm};
+use pl_authz::perms::ObjRef;
 use pl_authz::{AuthUser, User};
 use pl_core::sqlbind::SqlxBinder;
 use pl_core::{ApiError, RequestContext};
 use sea_query::{Alias, Expr, PostgresQueryBuilder, Query};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 use crate::audit;
 use crate::drf::{self, AuditMeta};
@@ -67,7 +67,7 @@ pub async fn children_of(
     root: &ObjectRow,
     ctx: &RequestContext,
 ) -> Result<HashMap<i64, Vec<ObjectRow>>, ApiError> {
-    let mut out: HashMap<i64, Vec<ObjectRow>> = HashMap::new();
+    let out: HashMap<i64, Vec<ObjectRow>> = HashMap::new();
     if root.tag.is_none() {
         return Ok(out);
     }
@@ -84,16 +84,29 @@ pub async fn children_of(
     let terms = listing::ordering_terms(Kind::Tag, drf::param(ctx, "ordering"), false);
     listing::apply_ordering(&mut q, &terms, false)?;
     let rows = listing::fetch(db, Kind::Tag, &q, true, false).await?;
-    // Walk from the root through the parent edges, so only reachable (visible) nodes appear.
-    let mut frontier = vec![root.id];
-    while let Some(node) = frontier.pop() {
-        let kids: Vec<ObjectRow> = rows.iter().filter(|r| r.tag.as_ref().and_then(|t| t.tn_parent_id) == Some(node)).cloned().collect();
-        frontier.extend(kids.iter().map(|k| k.id));
-        if !kids.is_empty() {
-            out.insert(node, kids);
+    Ok(reachable_children(root.id, rows))
+}
+
+/// Children map of the nodes reachable from `root` through the parent edges of `rows` (so only
+/// visible chains appear), children in the order of `rows`. One pass builds the parent index
+/// (PR-194: no scan of all rows per node); every node is expanded once, so a cycle in faulty data
+/// ends the walk instead of repeating it (PR-188).
+fn reachable_children(root: i64, rows: Vec<ObjectRow>) -> HashMap<i64, Vec<ObjectRow>> {
+    let mut by_parent: HashMap<i64, Vec<ObjectRow>> = HashMap::new();
+    for r in rows {
+        if let Some(p) = r.tag.as_ref().and_then(|t| t.tn_parent_id) {
+            by_parent.entry(p).or_default().push(r);
         }
     }
-    Ok(out)
+    let mut out: HashMap<i64, Vec<ObjectRow>> = HashMap::new();
+    let mut seen: HashSet<i64> = HashSet::from([root]);
+    let mut frontier = vec![root];
+    while let Some(node) = frontier.pop() {
+        let Some(kids) = by_parent.remove(&node) else { continue };
+        frontier.extend(kids.iter().map(|k| k.id).filter(|id| seen.insert(*id)));
+        out.insert(node, kids);
+    }
+    out
 }
 
 /// Serialize one object outside the list action (retrieve/create/update responses).
@@ -113,14 +126,18 @@ pub async fn serialize_single(
         HashMap::new()
     };
     let mut can_change = HashSet::new();
-    if !full_perms {
-        for r in collect_rows(row, children.as_ref()) {
-            if r.owner_id.is_some()
-                && r.owner_id != Some(user.id)
-                && !(user.is_active && user.is_superuser)
-                && guardian_has_perm(db, user, kind.model(), r.id, kind.codename("change")).await.map_err(drf::auth)?
-            {
-                can_change.insert(r.id);
+    if !full_perms && !(user.is_active && user.is_superuser) {
+        // Only rows of other owners need a grant; one query for all of them (PR-194), same
+        // decision as guardian's checker (direct or group grant of `change`).
+        let foreign: Vec<&ObjectRow> =
+            collect_rows(row, children.as_ref()).into_iter().filter(|r| r.owner_id.is_some() && r.owner_id != Some(user.id)).collect();
+        if !foreign.is_empty() {
+            let pks: Vec<i64> = foreign.iter().map(|r| r.id).collect();
+            let batch = pl_authz::owned::get_permission_grantees(db, kind.model(), &pks).await.map_err(drf::auth)?;
+            for r in foreign {
+                if user.is_active && pl_authz::owned::user_can_change(Some(user), r.owner_id, batch.get(&r.id)) {
+                    can_change.insert(r.id);
+                }
             }
         }
     }
@@ -130,14 +147,25 @@ pub async fn serialize_single(
 
 fn collect_rows<'a>(root: &'a ObjectRow, children: Option<&'a HashMap<i64, Vec<ObjectRow>>>) -> Vec<&'a ObjectRow> {
     let mut out = vec![root];
+    let mut seen: HashSet<i64> = HashSet::from([root.id]);
     let mut i = 0;
     while i < out.len() {
         if let Some(k) = children.and_then(|c| c.get(&out[i].id)) {
-            out.extend(k.iter());
+            out.extend(k.iter().filter(|r| seen.insert(r.id)));
         }
         i += 1;
     }
     out
+}
+
+/// Serializes every change of the tag hierarchy (parent edges, tag deletes) for the rest of the
+/// transaction: a transaction-scoped advisory lock, re-entrant. Checks made after it (cycle,
+/// depth, who may delete which descendant) hold until the commit, because no other PaperRust
+/// writer can move a tag in between (PR-187, PR-188). Writers outside this crate that change
+/// `tn_parent_id` have to take it too.
+pub async fn lock_tag_tree(conn: &mut PgConnection) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('paperrust_tag_tree'))").execute(&mut *conn).await?;
+    Ok(())
 }
 
 /// Load rows (unannotated) inside a transaction, ordered by id.
@@ -146,23 +174,28 @@ pub async fn load_rows_tx(tx: &mut Transaction<'_, Postgres>, kind: Kind, user: 
     q.and_where(Expr::col((Alias::new(ALIAS), Alias::new("id"))).is_in(ids.to_vec()));
     q.order_by((Alias::new(ALIAS), Alias::new("id")), sea_query::Order::Asc);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(&mut **tx).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut **tx).await?;
     rows.iter().map(|r| listing::decode(kind, r, false, false).map_err(ApiError::from)).collect()
 }
 
-/// Django `QuerySet.delete()` for `ids` incl. Collector cascade (tags: all descendants) and audit entries.
-/// Returns the deleted rows. Storage-path document renames are the caller's business.
 /// `_with_tag_descendants` (upstream fix fa83a4c5d / #14687, after v3.4.2): the given tags plus
 /// every descendant (through `tn_parent`), i.e. every tag a delete of `ids` removes.
 pub async fn tag_ids_with_descendants(db: &PgPool, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
+    let mut conn = db.acquire().await?;
+    tag_ids_with_descendants_conn(&mut conn, ids).await
+}
+
+/// [`tag_ids_with_descendants`] on a connection (inside a transaction: the state the delete sees).
+pub async fn tag_ids_with_descendants_conn(conn: &mut PgConnection, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
     let rows = sqlx::query(
-        "WITH RECURSIVE sub(id) AS (SELECT id FROM documents_tag WHERE id = ANY($1::bigint[])          UNION SELECT t.id FROM documents_tag t JOIN sub ON t.tn_parent_id = sub.id) SELECT id FROM sub ORDER BY id",
+        "WITH RECURSIVE sub(id) AS (SELECT id FROM documents_tag WHERE id = ANY($1::bigint[]) \
+         UNION SELECT t.id FROM documents_tag t JOIN sub ON t.tn_parent_id = sub.id) SELECT id FROM sub ORDER BY id",
     )
     .bind(ids)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
     Ok(rows.iter().map(|r| r.try_get::<i32, _>(0).map(i64::from)).collect::<Result<_, _>>()?)
 }
@@ -171,7 +204,14 @@ pub async fn tag_ids_with_descendants(db: &PgPool, ids: &[i64]) -> Result<Vec<i6
 /// also deletes its descendants, so every one of them must be in
 /// `permitted_object_ids(user, Tag, "delete_tag")`; otherwise `PermissionDenied("Insufficient permissions.")`.
 pub async fn check_tag_descendants_deletable(db: &PgPool, user: &User, tag_id: i64) -> Result<(), ApiError> {
-    let ids = tag_ids_with_descendants(db, &[tag_id]).await?;
+    let mut conn = db.acquire().await?;
+    check_tag_descendants_deletable_conn(&mut conn, user, tag_id).await
+}
+
+/// [`check_tag_descendants_deletable`] on a connection. Called again inside the delete transaction
+/// after [`lock_tag_tree`], so the checked set is the deleted set (PR-187).
+pub async fn check_tag_descendants_deletable_conn(conn: &mut PgConnection, user: &User, tag_id: i64) -> Result<(), ApiError> {
+    let ids = tag_ids_with_descendants_conn(conn, &[tag_id]).await?;
     let mut q = Query::select();
     q.expr(Expr::val(1))
         .from_as(Alias::new("documents_tag"), Alias::new(ALIAS))
@@ -179,12 +219,28 @@ pub async fn check_tag_descendants_deletable(db: &PgPool, user: &User, tag_id: i
         .cond_where(sea_query::Cond::all().not().add(perms::permitted_ids_cond(user, Kind::Tag, "delete_tag", ALIAS)))
         .limit(1);
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    if sqlx::query_with(&sql, values).fetch_optional(db).await?.is_some() {
+    if sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(&mut *conn).await?.is_some() {
         return Err(ApiError::permission_denied_msg(pl_authz::error::INSUFFICIENT_PERMISSIONS));
     }
     Ok(())
 }
 
+/// Of the given tags: is one owned by somebody else than `user`? (`BulkEditObjectsView`: a
+/// non-superuser may only edit own or unowned objects.)
+pub async fn any_tag_owned_by_others(conn: &mut PgConnection, user: &User, ids: &[i64]) -> Result<bool, ApiError> {
+    let row = sqlx::query(
+        "SELECT EXISTS (SELECT 1 FROM documents_tag WHERE id = ANY($1::bigint[]) AND owner_id IS NOT NULL AND owner_id <> $2::integer)",
+    )
+    .bind(ids)
+    .bind(i32::try_from(user.id).unwrap_or(-1))
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(row.try_get::<bool, _>(0)?)
+}
+
+/// Django `QuerySet.delete()` for `ids` incl. Collector cascade (tags: all descendants) and audit entries.
+/// Returns the deleted rows. Storage-path document renames are the caller's business.
+/// Tags: takes [`lock_tag_tree`]; a caller that checks permissions on the descendants locks first.
 pub async fn delete_objects(
     tx: &mut Transaction<'_, Postgres>,
     meta: &AuditMeta,
@@ -198,6 +254,7 @@ pub async fn delete_objects(
     }
     let mut all: Vec<i64> = ids.to_vec();
     if kind == Kind::Tag {
+        lock_tag_tree(tx).await?;
         // tn_parent on_delete=CASCADE: collect all descendants through the FK
         let rows = sqlx::query(
             "WITH RECURSIVE sub(id) AS (SELECT id FROM documents_tag WHERE id = ANY($1::bigint[]) \
@@ -213,13 +270,13 @@ pub async fn delete_objects(
     for rel in kind.relations() {
         match rel {
             Relation::SetNull { table, column } => {
-                sqlx::query(&format!("UPDATE {table} SET {column} = NULL WHERE {column} = ANY($1::bigint[])"))
+                sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE {table} SET {column} = NULL WHERE {column} = ANY($1::bigint[])")))
                     .bind(&all)
                     .execute(&mut **tx)
                     .await?;
             }
             Relation::M2m { table, column } => {
-                sqlx::query(&format!("DELETE FROM {table} WHERE {column} = ANY($1::bigint[])")).bind(&all).execute(&mut **tx).await?;
+                sqlx::query(sqlx::AssertSqlSafe(&*format!("DELETE FROM {table} WHERE {column} = ANY($1::bigint[])"))).bind(&all).execute(&mut **tx).await?;
             }
         }
     }
@@ -227,11 +284,55 @@ pub async fn delete_objects(
         .from_table(Alias::new(kind.table()))
         .and_where(Expr::col(Alias::new("id")).is_in(all.clone()))
         .build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(&sql, values).execute(&mut **tx).await?;
+    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut **tx).await?;
     if audit_on {
         for r in &deleted {
             audit::log(tx, meta, kind, audit::DELETE, r, audit::diff(kind, Some(r), None)).await?;
         }
     }
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TagExtra;
+
+    fn tag(id: i64, parent: Option<i64>) -> ObjectRow {
+        ObjectRow {
+            id,
+            name: format!("t{id}"),
+            r#match: String::new(),
+            matching_algorithm: 0,
+            is_insensitive: true,
+            owner_id: None,
+            document_count: None,
+            last_correspondence: None,
+            path: None,
+            tag: Some(TagExtra { tn_parent_id: parent, ..Default::default() }),
+        }
+    }
+
+    /// PR-194: children grouped by parent in row order, only chains that start at the root.
+    #[test]
+    fn children_are_indexed_by_parent() {
+        // 1 -> 2 -> 4, 1 -> 3; 6 hangs below 5, which is not in the rows (not visible)
+        let rows = vec![tag(3, Some(1)), tag(2, Some(1)), tag(4, Some(2)), tag(6, Some(5))];
+        let m = reachable_children(1, rows);
+        assert_eq!(m[&1].iter().map(|r| r.id).collect::<Vec<_>>(), vec![3, 2]);
+        assert_eq!(m[&2].iter().map(|r| r.id).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(m.len(), 2);
+    }
+
+    /// PR-188: a cycle in stored data (1 -> 2 -> 1) ends the walk.
+    #[test]
+    fn cyclic_parents_do_not_loop() {
+        let rows = vec![tag(2, Some(1)), tag(1, Some(2)), tag(3, Some(2))];
+        let m = reachable_children(1, rows);
+        assert_eq!(m[&1].iter().map(|r| r.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(m[&2].iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 3]);
+        let root = tag(1, Some(2));
+        let all = collect_rows(&root, Some(&m));
+        assert_eq!(all.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
 }

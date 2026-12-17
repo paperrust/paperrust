@@ -13,7 +13,9 @@ pub mod migrations {
     /// added if missing, column default `'plain'` set if the column exists without one.
     pub const NOTE_FORMAT: (&str, &str) =
         ("pl_documents_write.0001_paperrust_note_format", include_str!("../migrations/0001_paperrust_note_format.sql"));
-    pub const ALL: &[(&str, &str)] = &[NOTE_FORMAT];
+    /// Journal of media files to remove after documents were deleted for good (audit PR-216).
+    pub const FILE_CLEANUP: (&str, &str) = crate::file_cleanup::MIGRATION;
+    pub const ALL: &[(&str, &str)] = &[NOTE_FORMAT, FILE_CLEANUP];
 }
 
 pub mod actions;
@@ -28,6 +30,7 @@ pub mod docs;
 pub mod drf;
 pub mod enqueue;
 pub mod error;
+pub mod file_cleanup;
 pub mod files;
 pub mod form;
 pub mod hooks;
@@ -43,6 +46,7 @@ pub mod softdelete;
 pub mod tasks;
 pub mod trash;
 pub mod trash_action;
+mod txscope;
 pub mod update;
 pub mod user;
 pub mod versions;

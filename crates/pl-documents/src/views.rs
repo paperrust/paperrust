@@ -23,7 +23,7 @@ use pl_core::{ApiError, AppState, Drf, RequestContext};
 use sea_query::{Cond, Expr, Func, Order, Query};
 use serde_json::{Map, Value, json};
 
-use crate::db::{ApiResult, a, fetch_all, fetch_optional, get, i64_col, id_in_list, id_list, opt_i64};
+use crate::db::{ApiResult, a, fetch_all, fetch_optional, get, i64_col, id_in_list, opt_i64};
 use crate::listing::{self, DOC};
 use crate::serializer::{SerializeAction, SerializeOpts, serialize_documents_db};
 
@@ -54,6 +54,15 @@ pub async fn selection_data_list(db: &sqlx::PgPool, ids: &[i64]) -> ApiResult<Va
 pub async fn list(State(state): State<AppState>, ctx: RequestContext, auth: AuthUser) -> ApiResult<Response> {
     // (IsAuthenticated, PaperlessObjectPermissions) → documents.view_document
     let user = auth.require_model_perms(&DOCUMENT)?;
+    // DoS audit 2026-12 (crate::limits): at most LIST_PER_USER list requests per user at the same
+    // time, and at most LARGE_PAGE_SLOTS responses with more than LARGE_PAGE rows built at once.
+    // Normal pages take one uncontended per-user slot only; overload waits, then 503.
+    let _user_slot = crate::limits::LIST_PER_USER_GATE.enter(user.id).await?;
+    let _large_slot = if crate::limits::is_large_page(PageRequest::from_query(&ctx.query).page_size) {
+        Some(crate::limits::LARGE_PAGES.enter().await?)
+    } else {
+        None
+    };
     let db = state.db();
     let params = ctx.query.pairs();
     if is_search_request(params) {
@@ -108,6 +117,9 @@ fn parse_pk(pk: &str) -> Option<i64> {
     pk.parse::<i64>().ok()
 }
 
+/// Detail text for search parameters on the detail route (PR-102).
+const SEARCH_ON_DETAIL: &str = "Search parameters (text, title_search, query, more_like_id) are not supported on a single document.";
+
 /// GET /api/documents/{id}/
 pub async fn retrieve(State(state): State<AppState>, ctx: RequestContext, auth: AuthUser, Path(pk): Path<String>) -> ApiResult<Response> {
     let user = auth.require_model_perms(&DOCUMENT)?;
@@ -128,9 +140,10 @@ pub async fn retrieve(State(state): State<AppState>, ctx: RequestContext, auth: 
     };
     auth.check_object_perms(db, &DOCUMENT, ObjRef { id: doc.id, owner_id: doc.own_owner_self }).await?;
     if is_search_request(p.pairs()) {
-        // UnifiedSearchViewSet.get_serializer_class → SearchResultSerializer, whose
-        // to_representation(Document) fails with TypeError (hit["id"]) → 500 as upstream.
-        return Err(ApiError::internal("SearchResultSerializer cannot serialize a Document instance"));
+        // upstream: UnifiedSearchViewSet.get_serializer_class → SearchResultSerializer, whose
+        // to_representation(Document) fails with TypeError (hit["id"]) → 500. PaperRust answers with
+        // a documented 400 instead (audit PR-102, Known differences 15).
+        return Err(ApiError::with_detail(StatusCode::BAD_REQUEST, SEARCH_ON_DETAIL));
     }
     let opts = SerializeOpts::from_query(p, SerializeAction::Retrieve);
     let mut docs = serialize_documents_db(db, *state.tz(), user, &[id], &opts).await?;
@@ -336,6 +349,28 @@ fn action_display(a: i64) -> &'static str {
     }
 }
 
+/// Field name and value of a custom field audit entry from `object_repr`
+/// (`CustomFieldInstance.__str__`: `"{field.name} : {value}"`, written by
+/// `pl_documents_write::auditlog::cfi_repr`).
+///
+/// upstream splits at every `:` and keeps the first two parts, which cuts URLs and times and fails
+/// with a 500 on a text without `:`. Here (audit PR-347): `name` is the current name of the field
+/// (structured, from `documents_customfield`); if the text starts with `"{name} : "` the rest is the
+/// value, whatever it contains. Otherwise (field renamed since, old format) the text is split once
+/// at `" : "`, then once at `":"`; a text without any separator is shown whole as the value.
+fn cfi_repr_parts(repr: &str, name: Option<&str>) -> (String, String) {
+    if let Some(n) = name
+        && let Some(rest) = repr.strip_prefix(n)
+        && let Some(value) = rest.strip_prefix(" : ")
+    {
+        return (n.to_string(), value.trim().to_string());
+    }
+    if let Some((field, value)) = repr.split_once(" : ").or_else(|| repr.split_once(':')) {
+        return (field.trim().to_string(), value.trim().to_string());
+    }
+    (name.unwrap_or("").to_string(), repr.trim().to_string())
+}
+
 async fn log_entries(db: &sqlx::PgPool, model: &str, object_ids: &[i64]) -> ApiResult<Vec<sqlx::postgres::PgRow>> {
     let ctype = Query::select()
         .column(a("id"))
@@ -350,6 +385,7 @@ async fn log_entries(db: &sqlx::PgPool, model: &str, object_ids: &[i64]) -> ApiR
         .column((a("l"), a("action")))
         .column((a("l"), a("changes")))
         .column((a("l"), a("object_repr")))
+        .column((a("l"), a("object_id")))
         .expr_as(Expr::col((a("u"), a("id"))), a("actor_id"))
         .expr_as(Expr::col((a("u"), a("username"))), a("actor_username"))
         .from_as(a("auditlog_logentry"), a("l"))
@@ -397,22 +433,32 @@ pub async fn history(State(state): State<AppState>, ctx: RequestContext, auth: A
             }),
         ));
     }
+    // All field instances of the document, removed ones included: upstream (and PaperRust before the
+    // audit, PR-346) reads only the active relation, so setting, changes and the removal of a field
+    // vanished from the history once the field was removed (Known differences 15).
     let cfq = Query::select()
-        .column(a("id"))
-        .from(a("documents_customfieldinstance"))
-        .and_where(Expr::col(a("document_id")).eq(id))
-        .and_where(Expr::col(a("deleted_at")).is_null())
+        .column((a("ci"), a("id")))
+        .expr_as(Expr::col((a("f"), a("name"))), a("field_name"))
+        .from_as(a("documents_customfieldinstance"), a("ci"))
+        .join_as(
+            sea_query::JoinType::LeftJoin,
+            a("documents_customfield"),
+            a("f"),
+            Expr::col((a("f"), a("id"))).equals((a("ci"), a("field_id"))),
+        )
+        .and_where(Expr::col((a("ci"), a("document_id"))).eq(id))
         .to_owned();
-    let cfi_ids = id_list(db, &cfq).await?;
+    let mut field_names: std::collections::HashMap<i64, Option<String>> = std::collections::HashMap::new();
+    for r in fetch_all(db, &cfq).await? {
+        field_names.insert(i64_col(&r, "id")?, get(&r, "field_name")?);
+    }
+    let cfi_ids: Vec<i64> = field_names.keys().copied().collect();
     if !cfi_ids.is_empty() {
         for r in log_entries(db, "customfieldinstance", &cfi_ids).await? {
             let ts: DateTime<Utc> = get(&r, "timestamp")?;
             let repr: String = get(&r, "object_repr")?;
-            let mut parts = repr.split(':');
-            let field = parts.next().unwrap_or("").trim().to_string();
-            let Some(value) = parts.next() else {
-                return Err(ApiError::internal("IndexError: object_repr without ':'"));
-            };
+            let name = opt_i64(&r, "object_id")?.and_then(|oid| field_names.get(&oid)).and_then(|n| n.as_deref());
+            let (field, value) = cfi_repr_parts(&repr, name);
             entries.push((
                 ts,
                 json!({
@@ -422,7 +468,7 @@ pub async fn history(State(state): State<AppState>, ctx: RequestContext, auth: A
                     "changes": { "custom_fields": {
                         "type": "custom_field",
                         "field": field,
-                        "value": value.trim(),
+                        "value": value,
                     }},
                     "actor": actor_json(&r)?,
                 }),
@@ -438,8 +484,8 @@ pub async fn history(State(state): State<AppState>, ctx: RequestContext, auth: A
 
 /// GET /api/documents/next_asn/
 pub async fn next_asn(State(state): State<AppState>, ctx: RequestContext, auth: AuthUser) -> ApiResult<Response> {
-    auth.require_model_perms(&DOCUMENT)?;
-    let q = next_asn_query();
+    let user = auth.require_model_perms(&DOCUMENT)?;
+    let q = next_asn_query(user);
     let max = match fetch_optional(state.db(), &q).await? {
         Some(r) => opt_i64(&r, "m")?.unwrap_or(0),
         None => 0,
@@ -451,8 +497,18 @@ pub async fn next_asn(State(state): State<AppState>, ctx: RequestContext, auth: 
 /// (without trash) and so suggests an ASN that a deleted document still holds – saving
 /// then fails on uniqueness (A-109). PaperRust counts the trash too
 /// (Known differences).
-fn next_asn_query() -> sea_query::SelectStatement {
-    Query::select().expr_as(Func::max(Expr::col(a("archive_serial_number"))), a("m")).from(a(DOC)).to_owned()
+///
+/// Audit PR-348: the global maximum is only for callers who may assign an ASN at all (model
+/// permission `documents.change_document`, superusers). A read-only account gets the maximum over
+/// the documents it can see (trash included), so it cannot follow the numbers of other users
+/// (Known differences 15).
+fn next_asn_query(user: &User) -> sea_query::SelectStatement {
+    let mut q = Query::select().expr_as(Func::max(Expr::col(a("archive_serial_number"))), a("m")).from(a(DOC)).to_owned();
+    if !user.has_perm("documents.change_document") {
+        // a version carries no ASN of its own; visibility is decided on the root document
+        q.and_where(Expr::col(a("id")).in_subquery(pl_authz::objects::permitted_document_ids(Some(user), "view_document", true)));
+    }
+    q
 }
 
 #[cfg(test)]
@@ -460,8 +516,21 @@ mod next_asn_tests {
     /// A-109: trash documents count too (no `deleted_at` filter).
     #[test]
     fn next_asn_counts_trash() {
-        let sql = super::next_asn_query().to_string(sea_query::PostgresQueryBuilder);
+        let mut u = crate::db::test_user(2);
+        u.permissions.insert("documents.change_document".into());
+        let sql = super::next_asn_query(&u).to_string(sea_query::PostgresQueryBuilder);
         assert_eq!(sql, r#"SELECT MAX("archive_serial_number") AS "m" FROM "documents_document""#);
+    }
+
+    /// PR-348: without the right to change documents only the visible documents count.
+    #[test]
+    fn next_asn_read_only_sees_own_numbers_only() {
+        let u = crate::db::test_user(2);
+        let sql = super::next_asn_query(&u).to_string(sea_query::PostgresQueryBuilder);
+        assert!(sql.starts_with(r#"SELECT MAX("archive_serial_number") AS "m" FROM "documents_document" WHERE "id" IN (SELECT"#), "{sql}");
+        let mut su = crate::db::test_user(1);
+        su.is_superuser = true;
+        assert!(!super::next_asn_query(&su).to_string(sea_query::PostgresQueryBuilder).contains("WHERE"));
     }
 }
 
@@ -479,18 +548,39 @@ fn py_type(v: &Value) -> &'static str {
     }
 }
 
+/// DRF `IntegerField.MAX_STRING_LENGTH` (counted in characters, like Python's `len`).
+const DRF_INT_MAX_STRING_LENGTH: usize = 1000;
+
+fn drf_int_string_too_long(s: &str) -> bool {
+    s.chars().count() > DRF_INT_MAX_STRING_LENGTH
+}
+
+/// A float as DRF `IntegerField` reads it: `int(re.sub(r'\.0*\s*$', '', str(f)))` succeeds exactly
+/// for integral floats with magnitude below 1e16 (from there Python's `str` uses exponent
+/// notation). Without the bound `f as i64` saturated: `1e30` became `i64::MAX`
+/// (verification/lean Documents D-1). Same rule as `pl_documents_write::drf`.
+fn float_as_drf_int(f: f64) -> Option<i64> {
+    if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 { Some(f as i64) } else { None }
+}
+
+/// `re.sub(r'\.0*\s*$', '', s)` on an already trimmed string: ONE final `.` followed only by
+/// zeros is removed. (Before D-1 a final `.` and then a `.0…` tail were both removed, so `"1.."`
+/// and `"1.0."` counted as 1.)
+fn strip_decimal_suffix(t: &str) -> &str {
+    t.trim_end_matches('0').strip_suffix('.').unwrap_or(t)
+}
+
 /// DRF `IntegerField.to_internal_value`.
 fn drf_int(v: &Value) -> Option<i64> {
     match v {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)),
-        Value::String(s) if s.len() <= 1000 => {
-            let t = s.trim();
-            let t = t.strip_suffix('.').unwrap_or(t);
-            let stripped = match t.find('.') {
-                Some(pos) if t[pos + 1..].chars().all(|c| c == '0') => &t[..pos],
-                _ => t,
-            };
-            pagination::python_int(stripped).and_then(|v| i64::try_from(v).ok())
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Some(i),
+            // an integer above i64 is a valid integer for DRF, but no row can carry it (as before)
+            None if n.is_u64() => Some(i64::MAX),
+            None => n.as_f64().and_then(float_as_drf_int),
+        },
+        Value::String(s) if !drf_int_string_too_long(s) => {
+            pagination::python_int(strip_decimal_suffix(s.trim())).and_then(|v| i64::try_from(v).ok())
         }
         _ => None,
     }
@@ -511,7 +601,7 @@ fn int_list(v: &Value) -> Result<Vec<i64>, Value> {
             Some(n) => out.push(n),
             None => {
                 let msg = match it {
-                    Value::String(s) if s.len() > 1000 => "String value too large.",
+                    Value::String(s) if drf_int_string_too_long(s) => "String value too large.",
                     _ => "A valid integer is required.",
                 };
                 errs.insert(i.to_string(), json!([msg]));
@@ -536,26 +626,39 @@ fn drf_bool(v: &Value) -> Option<bool> {
     }
 }
 
-async fn count_existing(db: &sqlx::PgPool, ids: &[i64]) -> ApiResult<i64> {
-    let q = Query::select()
-        .expr_as(Func::count(Expr::col(a("id"))), a("c"))
-        .from(a(DOC))
-        .and_where(Expr::col(a("deleted_at")).is_null())
-        .and_where(id_in_list(Expr::col(a("id")).into(), ids))
-        .to_owned();
+/// Number of the documents `ids` that exist (outside the trash) **and** are visible to `user`.
+///
+/// upstream counts the existing documents first (400 "don't exist") and checks visibility later
+/// (403), which tells a caller whether a foreign id exists. Here both cases fail the same count and
+/// give the same 400 (audit PR-101, Known differences 15).
+async fn count_available(db: &sqlx::PgPool, user: &User, ids: &[i64]) -> ApiResult<i64> {
+    let q = count_available_query(user, ids);
     Ok(match fetch_optional(db, &q).await? {
         Some(r) => opt_i64(&r, "c")?.unwrap_or(0),
         None => 0,
     })
 }
 
-/// `documents.exclude(id__in=permitted_document_ids(user))` as a condition (`None` = all allowed).
+fn count_available_query(user: &User, ids: &[i64]) -> sea_query::SelectStatement {
+    let mut q = Query::select()
+        .expr_as(Func::count(Expr::col((a(DOC), a("id")))), a("c"))
+        .from(a(DOC))
+        .and_where(Expr::col((a(DOC), a("deleted_at"))).is_null())
+        .and_where(id_in_list(Expr::col((a(DOC), a("id"))).into(), ids))
+        .to_owned();
+    if let Some(c) = permitted_cond(user) {
+        q.and_where(c);
+    }
+    q
+}
+
+/// `id IN permitted_document_ids(user)` as a condition (`None` = all allowed).
 ///
-/// As `NOT EXISTS` (anti-join) instead of `NOT (id IN (…))`: the negated IN subquery becomes a
-/// SubPlan; if the allowed set does not fit into `work_mem` (1 million, restricted user ~600 000
-/// ids), it is re-run for each row (10 000 selected documents: 98 s instead of 0.18 s). `id` is never
-/// NULL, so `NOT EXISTS` is equivalent to `NOT IN`.
-fn not_permitted_cond(user: &User) -> Option<sea_query::SimpleExpr> {
+/// As a correlated `EXISTS` (semi-join), the mirror image of the former `NOT EXISTS` anti-join: a
+/// plain `id IN (…)` / `NOT IN` over the allowed set can become a SubPlan that is re-run per row when
+/// the set does not fit into `work_mem` (1 million documents, restricted user ~600 000 ids: 98 s
+/// instead of 0.18 s for 10 000 selected documents).
+fn permitted_cond(user: &User) -> Option<sea_query::SimpleExpr> {
     if pl_authz::objects::user_is_active_superuser(Some(user)) {
         return None;
     }
@@ -565,7 +668,7 @@ fn not_permitted_cond(user: &User) -> Option<sea_query::SimpleExpr> {
         .from_subquery(permitted, a("pl_perm"))
         .and_where(Expr::col((a("pl_perm"), a("id"))).equals((a(DOC), a("id"))))
         .to_owned();
-    Some(Expr::exists(sub).not())
+    Some(Expr::exists(sub))
 }
 
 /// Text fields of a multipart body (file parts skipped) in body order (DRF `MultiPartParser`).
@@ -684,7 +787,7 @@ pub async fn selection_data_view(State(state): State<AppState>, ctx: RequestCont
         match int_list(d) {
             Ok(list) => {
                 // validate_documents → _validate_document_id_list
-                if count_existing(db, &list).await? != list.len() as i64 {
+                if count_available(db, user, &list).await? != list.len() as i64 {
                     errors.insert("documents".into(), json!(["Some documents in documents don't exist or were specified twice."]));
                 } else {
                     documents = Some(list);
@@ -761,29 +864,72 @@ pub async fn selection_data_view(State(state): State<AppState>, ctx: RequestCont
         }
     };
 
-    // documents.count() != len(ids) or documents.exclude(id__in=permitted).exists()
-    if count_existing(db, &ids).await? != ids.len() as i64 {
-        return Err(forbidden_text("Insufficient permissions"));
-    }
-    if let Some(c) = not_permitted_cond(user) {
-        let q = Query::select()
-            .column((a(DOC), a("id")))
-            .from(a(DOC))
-            .and_where(Expr::col((a(DOC), a("deleted_at"))).is_null())
-            .and_where(id_in_list(Expr::col((a(DOC), a("id"))).into(), &ids))
-            .and_where(c)
-            .limit(1)
-            .to_owned();
-        if fetch_optional(db, &q).await?.is_some() {
-            return Err(forbidden_text("Insufficient permissions"));
-        }
-    }
+    // upstream: documents.count() != len(ids) or documents.exclude(id__in=permitted).exists() → 403.
+    // Both are already settled by the field validation above (`count_available`: every id exists and
+    // is visible), so no second pair of queries is needed here (PR-101).
     Ok(ok(&ctx, crate::selection_data::for_ids(db, &ids, crate::selection_data::Variant::Post).await?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// verification/lean Documents D-1: `IntegerField` like DRF – no saturated floats, one decimal
+    /// suffix only, length counted in characters.
+    #[test]
+    fn drf_int_like_rest_framework() {
+        assert_eq!(drf_int(&json!(7)), Some(7));
+        assert_eq!(drf_int(&json!(7.0)), Some(7));
+        assert_eq!(drf_int(&json!(-3.0)), Some(-3));
+        assert_eq!(drf_int(&json!(7.5)), None);
+        // Python: str(1e16) == "1e+16" -> int() fails; formerly i64::MAX / 10^16
+        assert_eq!(drf_int(&json!(1e30)), None);
+        assert_eq!(drf_int(&json!(1e16)), None);
+        assert_eq!(drf_int(&json!(u64::MAX)), Some(i64::MAX));
+        assert_eq!(drf_int(&json!(9_999_999_999_999_998.0)), Some(9_999_999_999_999_998));
+        assert_eq!(drf_int(&json!("12")), Some(12));
+        assert_eq!(drf_int(&json!(" 12.000 ")), Some(12));
+        assert_eq!(drf_int(&json!("12.")), Some(12));
+        assert_eq!(drf_int(&json!("120")), Some(120));
+        assert_eq!(drf_int(&json!("1.5")), None);
+        assert_eq!(drf_int(&json!("1..")), None);
+        assert_eq!(drf_int(&json!("1.0.")), None);
+        assert_eq!(drf_int(&json!("1.0.0")), None);
+        assert_eq!(drf_int(&json!(true)), None);
+        // 600 two-byte characters are 1200 bytes but not "too large"
+        let s = "ä".repeat(600);
+        assert!(!drf_int_string_too_long(&s));
+        assert_eq!(int_list(&json!([s])), Err(json!({"0": ["A valid integer is required."]})));
+        assert_eq!(int_list(&json!(["1".repeat(1001)])), Err(json!({"0": ["String value too large."]})));
+    }
+
+    /// PR-347: URLs, times, field names with a colon and the old format without separator.
+    #[test]
+    fn history_custom_field_parts() {
+        let p = |r: &str, n: Option<&str>| cfi_repr_parts(r, n);
+        assert_eq!(p("Link : https://example.org:8443/a?b=c", Some("Link")), ("Link".into(), "https://example.org:8443/a?b=c".into()));
+        assert_eq!(p("Zeit : 12:30:05", Some("Zeit")), ("Zeit".into(), "12:30:05".into()));
+        assert_eq!(p("Betrag: netto : 10:5", Some("Betrag: netto")), ("Betrag: netto".into(), "10:5".into()));
+        // field renamed since the entry was written: split once at the separator of `__str__`
+        assert_eq!(p("Alt : https://example.org/x", Some("Neu")), ("Alt".into(), "https://example.org/x".into()));
+        assert_eq!(p("Alt:wert:mehr", None), ("Alt".into(), "wert:mehr".into()));
+        // old free text without separator: no error, the text is the value
+        assert_eq!(p("nur text", Some("Feld")), ("Feld".into(), "nur text".into()));
+        assert_eq!(p("nur text", None), (String::new(), "nur text".into()));
+        assert_eq!(p("Feld : None", Some("Feld")), ("Feld".into(), "None".into()));
+    }
+
+    /// PR-101: one count over existing **and** visible documents; superusers without the condition.
+    #[test]
+    fn selection_count_checks_visibility() {
+        let u = crate::db::test_user(2);
+        let sql = count_available_query(&u, &[1, 2]).to_string(sea_query::PostgresQueryBuilder);
+        assert!(sql.contains(r#""documents_document"."deleted_at" IS NULL"#), "{sql}");
+        assert!(sql.contains("EXISTS"), "{sql}");
+        let mut su = crate::db::test_user(1);
+        su.is_superuser = true;
+        assert!(!count_available_query(&su, &[1, 2]).to_string(sea_query::PostgresQueryBuilder).contains("EXISTS"));
+    }
 
     #[test]
     fn drf_ints() {

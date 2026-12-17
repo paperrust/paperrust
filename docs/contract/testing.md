@@ -276,7 +276,10 @@ Grenzen (erklären `regression`-Einträge, die keine Rust-Abweichung sind):
 
 `scripts/run-gates.sh [--only a,b] [--skip c]`, `GATES_OFFLINE=1` (kein Advisory-/Registry-Abruf),
 `GATES_PACKAGES="-p …"` (Standard `--workspace`), `GATES_JOBS` (Standard 2). Nicht interaktiv.
-Exit 0 grün, **1 mind. ein Gate rot (Vorrang)**, **2 kein Gate rot, aber Werkzeug fehlt**.
+Exit 0 grün, **1 mind. ein Gate rot (Vorrang)**, **2 kein Gate rot, aber Werkzeug fehlt** (Gate nicht
+geprüft); Exit 2 auch bei unbekanntem Gate-Namen, leerer Auswahl in `--only`/`--skip` oder wenn kein Gate
+lief (dann wird nichts ausgeführt bzw. geschrieben). Ergebnis `advisory` (nur `-fuzz`-Zeilen) wird
+angezeigt und gezählt, macht den Lauf aber nicht rot.
 Logs: `results/gates/<stamp>/<gate>.log`, `summary.md`, `results/gates/latest.md`, `history.jsonl`.
 
 | Gate | Befehl | Werkzeug auf diesem Rechner |
@@ -286,9 +289,24 @@ Logs: `results/gates/<stamp>/<gate>.log`, `summary.md`, `results/gates/latest.md
 | clippy | `cargo clippy --workspace --all-targets -j 2 -- -D warnings` | vorhanden |
 | audit | `cargo audit --deny warnings` (`--no-fetch` offline) | vorhanden (0.22.2) |
 | deny | `cargo deny check` mit `deny.toml` (Lizenzen GPL-3.0-kompatibel, nur crates.io) | vorhanden (0.20.2) |
+| audit-desktop | `cargo audit --deny warnings` in `apps/desktop-shell/` (eigenes `Cargo.lock`, Ausnahmen in `apps/desktop-shell/.cargo/audit.toml`); ausgeliefert → **blockiert** | wie audit |
+| deny-desktop | `cargo deny --manifest-path apps/desktop-shell/Cargo.toml check --config <deny.toml>` (eigenes `apps/desktop-shell/deny.toml`, sonst das des Workspace); **blockiert** | wie deny |
+| audit-fuzz | `cargo audit --deny warnings` in `fuzz/` (eigenes `Cargo.lock`); nicht ausgeliefert → Ergebnis `advisory`, blockiert nicht | wie audit |
+| deny-fuzz | `cargo deny --manifest-path fuzz/Cargo.toml check --config <deny.toml>`; Ergebnis `advisory`, blockiert nicht | wie deny |
 | machete | `cargo machete crates` | vorhanden (0.9.2) |
 | semgrep | `semgrep scan --config p/rust --config p/secrets --config p/owasp-top-ten --error` | **fehlt** |
 | (upstream-diff) | `oasdiff` optional | **fehlt** (eingebauter Struktur-Diff als Ersatz) |
+
+Zusatzgraphen (Audit PR-051, 2026-11-29): `audit` und `deny` prüfen jeden Abhängigkeitsgraphen mit
+eigenem `Cargo.lock` einzeln – Workspace, Desktop-Hülle (`apps/desktop-shell`) und `fuzz`. Die Zeilen
+`*-desktop`/`*-fuzz` laufen mit, sobald `audit` bzw. `deny` ausgewählt ist (kein eigener Name für
+`--only`/`--skip`). Fehlt `Cargo.lock` (audit) oder `Cargo.toml` (deny) der Komponente oder das Werkzeug,
+steht die Zeile auf „fehlt“ (Exit 2). `GATES_OFFLINE=1`: audit mit `--no-fetch`, deny mit `--offline`.
+Offen (PR-051, Entscheidung des Eigentümers): `audit-desktop` bleibt mit `--deny warnings` rot, solange
+RUSTSEC-2024-0429 (glib, nur Linux) und fünf „unmaintained“-Hinweise des gtk-Stacks weder als Ausnahme
+mit Begründung eingetragen noch durch neuere Bindungen erledigt sind; im Workspace gibt es keine
+`.cargo/audit.toml` (die zwei Ausnahmen des Desktop-Graphen stehen dort nur in `deny.toml`). Die
+Zusatzzeilen wurden auf diesem Rechner noch nicht im Gate-Lauf ausgeführt (nur `bash -n`).
 
 Installation (nicht ausgeführt, nur Hinweis): gitleaks-Release-Binary (github.com/gitleaks/gitleaks)
 auf PATH; `pipx install semgrep` (bzw. eigenes venv); `go install github.com/oasdiff/oasdiff@latest`.

@@ -86,8 +86,10 @@ pub async fn adopt(State(state): State<AppState>, Caller(p): Caller, V2Json(body
     if changes.is_empty() {
         return Ok(crate::http::json(&json!({"adopted": [], "skipped": skipped, "rev": s.rev})));
     }
+    // PR-012: adopting must not leave the instance without a working login either.
+    let expected = crate::settings::lockout_guard(&state, &s, &p, &changes, None).await?;
     // The migration may also adopt locked keys (they stay locked as long as the environment sets them).
-    let opts = ApplyOptions { expected_rev: None, env: None, if_unset: false };
+    let opts = ApplyOptions { expected_rev: expected, env: None, if_unset: false };
     let rev = store::apply(state.db(), h.secret_box(), &changes, &opts, &actor(&p), Action::Adopt).await?;
     if let Err(e) = h.reload(state.db()).await {
         tracing::warn!(error = %e, "settings reload after adopt failed");
@@ -136,16 +138,23 @@ pub async fn check_file(State(state): State<AppState>, Caller(p): Caller, req: R
         return Err(SettingsError::field("file", "File too large (1 MiB max)."));
     }
     let text_in = String::from_utf8_lossy(&content);
-    let parsed = migration::parse_file(&text_in);
     let s = snapshot(&state, &handle(&state)).await?;
-    let items = migration::check_pairs(&parsed.pairs, Some(&s));
+    Ok(crate::http::json(&check_file_body(&text_in, Some(&s))))
+}
+
+/// Response body of `check-file`. Secrets never leave the server in clear text: schema secrets,
+/// obsolete/unknown secret-looking names (`items[].value` = null) and secret-looking foreign
+/// lines such as `POSTGRES_PASSWORD` are masked in `items` and in `slim_env`. The admin copies
+/// those values from their own file (the local CLI `manage settings slim-env` keeps them).
+fn check_file_body(text_in: &str, current: Option<&pl_settings::layer::Settings>) -> Value {
+    let parsed = migration::parse_file(text_in);
+    let items = migration::check_pairs(&parsed.pairs, current);
     let others: Vec<(String, String)> = parsed.pairs.iter().filter(|(k, _)| !migration::is_ours(k)).cloned().collect();
-    // The file comes from the admin themselves – the slim version may contain its values.
-    let slim = migration::slim_env(&items, &others, false);
-    Ok(crate::http::json(&json!({
+    let slim = migration::slim_env(&items, &others, true);
+    json!({
         "kind": parsed.kind, "service": parsed.service, "env_files": parsed.env_files,
         "items": items, "slim_env": slim,
-    })))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,22 +175,26 @@ pub async fn export(State(state): State<AppState>, Caller(p): Caller, V2Json(bod
     let h = handle(&state);
     let fmt = body.format.as_deref().unwrap_or("json");
     if body.include_secrets {
-        confirm_password(&p, body.password.as_deref())?;
+        confirm_password(&p, body.password.as_deref()).await?;
         if fmt != "json" {
             return Err(SettingsError::field("format", "Secrets can only be exported as encrypted JSON."));
         }
     }
     match fmt {
         "json" => {
-            let mut conn = state.db().acquire().await.map_err(SettingsError::internal)?;
-            let doc = store::export(&mut conn, h.secret_box(), body.include_secrets).await.map_err(SettingsError::internal)?;
+            let doc = {
+                let mut conn = state.db().acquire().await.map_err(SettingsError::internal)?;
+                store::export(&mut conn, h.secret_box(), body.include_secrets).await.map_err(SettingsError::internal)?
+            };
             let out = if body.include_secrets {
                 let pass = body
                     .passphrase
                     .as_deref()
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| SettingsError::field("passphrase", "A passphrase is required to export secrets."))?;
-                pl_settings::transfer::encrypt(&doc, pass).map_err(|e| SettingsError::field("passphrase", e))?
+                // PR-139: the key derivation takes hundreds of milliseconds of CPU; it runs on the
+                // blocking pool (one at a time), not on a request worker, and without a pooled connection.
+                pl_settings::transfer::encrypt_in_background(doc, pass.to_string()).await.map_err(|e| SettingsError::field("passphrase", e))?
             } else {
                 doc
             };
@@ -217,7 +230,10 @@ pub async fn import(State(state): State<AppState>, Caller(p): Caller, V2Json(bod
             .passphrase
             .as_deref()
             .ok_or_else(|| SettingsError::field("passphrase", "This file is encrypted – enter the passphrase."))?;
-        pl_settings::transfer::decrypt(&body.data, pass).map_err(|e| SettingsError::field("passphrase", e))?
+        // PR-139: off the request workers, one at a time, with an upper bound for the rounds the file asks for
+        pl_settings::transfer::decrypt_in_background(body.data.clone(), pass.to_string())
+            .await
+            .map_err(|e| SettingsError::field("passphrase", e))?
     } else {
         body.data.clone()
     };
@@ -260,10 +276,37 @@ pub async fn import(State(state): State<AppState>, Caller(p): Caller, V2Json(bod
     if body.dry_run || apply.is_empty() {
         return Ok(crate::http::json(&json!({"dry_run": body.dry_run, "items": rows, "applied": 0, "rev": s.rev})));
     }
-    let opts = ApplyOptions { expected_rev: None, env: Some(env), if_unset: false };
+    // PR-012: same lock-out protection as PATCH (the import can switch the local login off or drop providers).
+    let expected = crate::settings::lockout_guard(&state, &s, &p, &apply, None).await?;
+    let opts = ApplyOptions { expected_rev: expected, env: Some(env), if_unset: false };
     let rev = store::apply(state.db(), h.secret_box(), &apply, &opts, &actor(&p), Action::Import).await?;
     if let Err(e) = h.reload(state.db()).await {
         tracing::warn!(error = %e, "settings reload after import failed");
     }
     Ok(crate::http::json(&json!({"dry_run": false, "items": rows, "applied": apply.len(), "rev": rev})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: the check-file response must not echo secrets (schema secrets, obsolete
+    /// PAPERLESS_PASSPHRASE, foreign DB passwords) in `items` or `slim_env`.
+    #[test]
+    fn check_file_masks_secrets() {
+        let file = "PAPERLESS_DBHOST=db\nPAPERLESS_DBPASS=dbpw-1\nPAPERLESS_SECRET_KEY=sk-2\nPAPERLESS_PASSPHRASE=gpg-3\n\
+                    POSTGRES_PASSWORD=pg-4\nPAPERLESS_TIME_ZONE=Europe/Zurich\n";
+        let body = check_file_body(file, None);
+        let out = body.to_string();
+        for secret in ["dbpw-1", "sk-2", "gpg-3", "pg-4"] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        let items = body["items"].as_array().cloned().unwrap_or_default();
+        let pass = items.iter().find(|i| i["name"] == "PAPERLESS_PASSPHRASE");
+        assert!(pass.is_some_and(|i| i["value"].is_null() && i["secret"] == true));
+        // non-secret values stay usable for "adopt"
+        let tz = items.iter().find(|i| i["name"] == "PAPERLESS_TIME_ZONE");
+        assert!(tz.is_some_and(|i| i["value"] == "Europe/Zurich"));
+        assert!(body["slim_env"].as_str().is_some_and(|s| s.contains("PAPERLESS_DBHOST=db")));
+    }
 }

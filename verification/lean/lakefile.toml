@@ -1,0 +1,5 @@
+name = "PaperRustProof"
+defaultTargets = ["PaperRustProof"]
+
+[[lean_lib]]
+name = "PaperRustProof"

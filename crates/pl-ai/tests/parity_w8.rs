@@ -374,7 +374,7 @@ async fn doc_snapshot(db: &sqlx::PgPool, doc: i64, max_ids: (i32, i32, i32)) -> 
     .await
     .unwrap();
     let new = |t: &'static str, m: i32| async move {
-        sqlx::query(&format!("SELECT name, owner_id FROM {t} WHERE id > $1 ORDER BY id"))
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT name, owner_id FROM {t} WHERE id > $1 ORDER BY id")))
             .bind(m)
             .fetch_all(db)
             .await
@@ -411,7 +411,7 @@ async fn prepare(fields: &str, create: bool, overwrite: bool) -> (pl_core::AppSt
     .await
     .unwrap();
     let m = |t: &'static str| async move {
-        sqlx::query_scalar::<_, i32>(&format!("SELECT COALESCE(max(id), 0) FROM {t}")).fetch_one(db).await.unwrap()
+        sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(&*format!("SELECT COALESCE(max(id), 0) FROM {t}"))).fetch_one(db).await.unwrap()
     };
     let max = (m("documents_tag").await, m("documents_correspondent").await, m("documents_documenttype").await);
     flush_cache(&state).await;

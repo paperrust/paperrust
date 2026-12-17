@@ -148,7 +148,8 @@ pub struct User {
     pub email: String,
     pub is_superuser: bool,
     pub is_active: bool,
-    /// true on session login (only then does the AuditlogMiddleware set the actor).
+    /// true on session login (only then does the upstream AuditlogMiddleware set the actor;
+    /// PaperRust records the actor for every authenticated request, audit PR-374).
     pub via_session: bool,
 }
 
@@ -182,6 +183,9 @@ pub struct Ctx {
     /// Query parameters in order (Django `QueryDict.get` = last value)
     pub query: Vec<(String, String)>,
     pub remote_ip: Option<String>,
+    /// `PAPERLESS_TRUSTED_PROXIES`: only from these peers are `X-Forwarded-*` headers taken for
+    /// the audit log (audit PR-305).
+    pub trusted_proxies: Vec<String>,
     pub share_link_bundle_dir: PathBuf,
 }
 
@@ -216,6 +220,7 @@ impl FromRequestParts<AppState> for Ctx {
             rc,
             auth,
             remote_ip,
+            trusted_proxies: state.inner.config.trusted_proxies.clone(),
             share_link_bundle_dir: state.inner.config.share_link_bundle_dir.clone(),
         })
     }
@@ -255,6 +260,13 @@ pub fn parse_body(headers: &HeaderMap, body: &[u8]) -> ApiResult<Value> {
         }
         _ => Err(ApiError::Core(pl_core::ApiError::unsupported_media_type(&ct))),
     }
+}
+
+/// DRF `html.is_html_input`: the body is form data (a `QueryDict`), not JSON. Of the formats
+/// [`parse_body`] accepts that is `application/x-www-form-urlencoded`.
+pub fn is_html_input(headers: &HeaderMap) -> bool {
+    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/x-www-form-urlencoded")
 }
 
 /// DRF `Serializer.to_internal_value`: body must be an object.
@@ -362,6 +374,10 @@ mod tests {
         let v = parse_body(&h, b"document_ids=1&document_ids=2").unwrap_or_default();
         assert_eq!(v["__list__document_ids"], json!(["1", "2"]));
         assert!(require_object(json!([1])).is_err());
+        assert!(is_html_input(&h));
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        assert!(!is_html_input(&h));
+        assert!(!is_html_input(&HeaderMap::new()));
     }
 
     /// W2 parity run 2026-11-08: Django's 500 page carries neither `Allow` nor `Vary: Accept`.

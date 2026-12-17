@@ -108,7 +108,10 @@ pub fn build_where(filters: &[DocFilter]) -> (String, Vec<WhereParam>) {
                     continue;
                 }
                 let op = if is_in { "IN" } else { "NOT IN" };
-                if v.len() > MAX_IN_VALUES {
+                // The inline budget counts every parameter bound so far, not only this list: two
+                // lists (permitted ids + an `ask` restriction) must not pass
+                // `SQLITE_MAX_VARIABLE_NUMBER` together (proof Ai.lean, finding AI-1).
+                if p.len().saturating_add(v.len()) > MAX_IN_VALUES {
                     // upstream fix 62d729e30: one JSON parameter instead of refusing
                     clauses.push(format!("document_id {op} (SELECT value FROM json_each(?))"));
                     p.push(WhereParam::Json(serde_json::to_string(v).unwrap_or_else(|_| "[]".into())));
@@ -347,6 +350,43 @@ impl VecStore {
         })
     }
 
+    /// Starts an atomic rebuild (audit PR-247): one write transaction that drops the old index.
+    /// Readers keep seeing the last complete index (WAL snapshot) until [`Self::commit_rebuild`];
+    /// [`Self::rollback_rebuild`], an error, a dropped store or a crash leave it untouched.
+    pub fn begin_rebuild(&self) -> SResult<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        if let Err(e) = self.drop_table() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// `add(nodes)` inside the rebuild transaction of [`Self::begin_rebuild`].
+    pub fn rebuild_add(&self, rows: &[Row]) -> SResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if !self.table_exists()? {
+            self.create_table(rows[0].embedding.len())?;
+        }
+        self.insert_rows(rows)
+    }
+
+    /// Activates the rebuilt index in one step.
+    pub fn commit_rebuild(&self) -> SResult<()> {
+        if let Err(e) = self.conn.execute_batch("COMMIT") {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Gives up the rebuild; the previous index stays active.
+    pub fn rollback_rebuild(&self) {
+        let _ = self.conn.execute_batch("ROLLBACK");
+    }
+
     /// `upsert_document(document_id, nodes)`.
     pub fn upsert_document(&self, document_id: i64, rows: &[Row]) -> SResult<()> {
         self.tx(|| {
@@ -547,6 +587,15 @@ mod tests {
         assert!(w.starts_with("(document_id IN (?,"));
         assert_eq!(p.len(), MAX_IN_VALUES);
 
+        // finding AI-1 (Ai.lean): a second list may not push the total over the SQLite limit
+        let (w, p) = build_where(&[DocFilter::In(big[..MAX_IN_VALUES].to_vec()), DocFilter::In((1..=500).collect())]);
+        assert!(w.ends_with("AND document_id IN (SELECT value FROM json_each(?)))"), "{w}");
+        assert_eq!(p.len(), MAX_IN_VALUES + 1);
+        assert!(p.len() + 2 <= 32766, "query adds the embedding and k");
+        // small lists stay inline as before
+        let (_, p) = build_where(&[DocFilter::NotIn(vec![1, 2]), DocFilter::In(vec![3])]);
+        assert_eq!(p, vec![WhereParam::Int(1), WhereParam::Int(2), WhereParam::Int(3)]);
+
         let dir = TmpDir::new("bigin");
         let st = VecStore::open(dir.path(), Some("m")).unwrap();
         st.upsert_document(1, &[row("1-a", 1)]).unwrap();
@@ -624,6 +673,62 @@ mod tests {
 
     fn chunk_count(st: &VecStore) -> i64 {
         st.conn().query_row("SELECT count(*) FROM document_chunks", [], |r| r.get(0)).unwrap()
+    }
+
+    fn docs_found(st: &VecStore) -> Vec<i64> {
+        let mut d: Vec<i64> =
+            st.query(&[0.1, 0.2, 0.3, 0.4], 10, &[]).unwrap().iter().filter_map(|h| h.node.ref_doc_id.as_deref()?.parse().ok()).collect();
+        d.sort_unstable();
+        d
+    }
+
+    /// PR-247: a rebuild that fails in the middle leaves the last complete index active; readers
+    /// see the old index until the successful rebuild is committed in one step.
+    #[test]
+    fn failed_rebuild_keeps_the_previous_index() {
+        let dir = TmpDir::new("rebuild");
+        let st = VecStore::open(dir.path(), Some("m")).unwrap();
+        for d in 1..=3 {
+            st.upsert_document(d, &[row(&format!("{d}-a"), d)]).unwrap();
+        }
+        assert_eq!(docs_found(&st), vec![1, 2, 3]);
+
+        // rebuild aborted after the first document (provider error)
+        st.begin_rebuild().unwrap();
+        st.rebuild_add(&[row("1-new", 1)]).unwrap();
+        {
+            // a concurrent reader (chat, similar documents) still gets the complete old index
+            let reader = VecStore::open(dir.path(), None).unwrap();
+            assert!(reader.table_exists().unwrap());
+            assert_eq!(docs_found(&reader), vec![1, 2, 3]);
+            assert_eq!(reader.stored_model_name().unwrap().as_deref(), Some("m"));
+        }
+        st.rollback_rebuild();
+        assert_eq!(docs_found(&st), vec![1, 2, 3]);
+        assert_eq!(chunk_count(&st), 3);
+        assert_eq!(st.get_modified_times().unwrap().len(), 3);
+
+        // a writer that goes away mid-rebuild (task cancelled, process killed) changes nothing either
+        {
+            let w = VecStore::open(dir.path(), Some("m2")).unwrap();
+            w.begin_rebuild().unwrap();
+            w.rebuild_add(&[row("2-new", 2)]).unwrap();
+        }
+        let st = VecStore::open(dir.path(), Some("m2")).unwrap();
+        assert_eq!(docs_found(&st), vec![1, 2, 3]);
+        assert_eq!(st.stored_model_name().unwrap().as_deref(), Some("m"));
+
+        // successful rebuild: activated atomically, old rows gone, new model name stored
+        st.begin_rebuild().unwrap();
+        st.rebuild_add(&[row("1-new", 1)]).unwrap();
+        st.rebuild_add(&[]).unwrap();
+        st.rebuild_add(&[row("3-new", 3)]).unwrap();
+        st.commit_rebuild().unwrap();
+        assert_eq!(docs_found(&st), vec![1, 3]);
+        assert_eq!(chunk_count(&st), 2);
+        assert_eq!(st.stored_model_name().unwrap().as_deref(), Some("m2"));
+        let reader = VecStore::open(dir.path(), None).unwrap();
+        assert_eq!(docs_found(&reader), vec![1, 3]);
     }
 
     #[test]

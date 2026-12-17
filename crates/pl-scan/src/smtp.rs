@@ -9,7 +9,15 @@
 //!   message has no matching attachment it is rejected (the device shows an error).
 //! * Limits: size (`SIZE`), messages per minute and device, failed logins per IP,
 //!   concurrent connections, timeouts. Sender IP list global and per device.
-//! * STARTTLS if certificate and key are given; optionally mandatory.
+//! * STARTTLS if certificate and key are given. On a network address (anything but loopback)
+//!   TLS is mandatory before login and mail: without a certificate the intake does not start,
+//!   unless `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT=on` deliberately allows unencrypted devices
+//!   (PR-421).
+//! * A message is acknowledged (`250`) only when **all** supported attachments are with the
+//!   pipeline; otherwise `451` and the device may send it again – attachments already taken
+//!   over are remembered and not imported twice (PR-116).
+//! * The device token is checked again before every message, so a revoked token or a
+//!   deactivated owner also ends an already authenticated session (PR-117).
 //! * Tokens never appear in the log (only device id/name and IP).
 
 use std::collections::HashMap;
@@ -24,7 +32,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio_rustls::rustls;
 
-use crate::intake::{Intake, IntakeDoc};
+use crate::intake::{Handover, Intake, IntakeDoc};
 use crate::net::{self, IpRule};
 use crate::store::{ActiveDevice, DeviceStore};
 use crate::token;
@@ -38,6 +46,9 @@ pub const SETTING_TLS_CERT: &str = "PAPERRUST_SMTP_INTAKE_TLS_CERT";
 pub const SETTING_TLS_KEY: &str = "PAPERRUST_SMTP_INTAKE_TLS_KEY";
 pub const SETTING_REQUIRE_TLS: &str = "PAPERRUST_SMTP_INTAKE_REQUIRE_TLS";
 pub const SETTING_IMPLICIT_TLS: &str = "PAPERRUST_SMTP_INTAKE_IMPLICIT_TLS";
+/// Deliberately accept logins and documents without TLS on a network address (old devices in a
+/// trusted LAN). Separate from switching the intake on (PR-421).
+pub const SETTING_ALLOW_PLAINTEXT: &str = "PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT";
 
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:2525";
 pub const DEFAULT_MAX_MB: u64 = 50;
@@ -61,9 +72,13 @@ pub struct SmtpConfig {
     pub allowed_ips: Vec<IpRule>,
     pub rate_per_minute: u32,
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Login and mail only on a TLS connection. Always `true` on a network address unless
+    /// `allow_plaintext`.
     pub require_tls: bool,
     /// Direct TLS from the first byte (SMTPS, usually port 465) instead of STARTTLS.
     pub implicit_tls: bool,
+    /// [`SETTING_ALLOW_PLAINTEXT`]: unencrypted logins/documents were explicitly allowed.
+    pub allow_plaintext: bool,
     pub hostname: String,
     pub scratch: PathBuf,
 }
@@ -78,6 +93,7 @@ impl std::fmt::Debug for SmtpConfig {
             .field("tls", &self.tls.is_some())
             .field("require_tls", &self.require_tls)
             .field("implicit_tls", &self.implicit_tls)
+            .field("allow_plaintext", &self.allow_plaintext)
             .finish()
     }
 }
@@ -144,13 +160,26 @@ impl SmtpConfig {
             (None, None) => None,
             _ => return Err(format!("{SETTING_TLS_CERT} and {SETTING_TLS_KEY} must be set together")),
         };
-        let require_tls = on(get(SETTING_REQUIRE_TLS));
+        let mut require_tls = on(get(SETTING_REQUIRE_TLS));
         if require_tls && tls.is_none() {
             return Err(format!("{SETTING_REQUIRE_TLS} needs {SETTING_TLS_CERT} and {SETTING_TLS_KEY}"));
         }
         let implicit_tls = on(get(SETTING_IMPLICIT_TLS));
         if implicit_tls && tls.is_none() {
             return Err(format!("{SETTING_IMPLICIT_TLS} needs {SETTING_TLS_CERT} and {SETTING_TLS_KEY}"));
+        }
+        // PR-421: on a network address the device token and the documents need a protected
+        // connection by default. Plaintext is a separate, explicit choice; loopback (local
+        // relay, tests) is exempt.
+        let allow_plaintext = on(get(SETTING_ALLOW_PLAINTEXT));
+        if !allow_plaintext && !listen.ip().is_loopback() {
+            if tls.is_none() {
+                return Err(format!(
+                    "{SETTING_LISTEN} {listen} is reachable from the network: set {SETTING_TLS_CERT} and {SETTING_TLS_KEY}, \
+                     or {SETTING_ALLOW_PLAINTEXT}=on to accept device tokens and documents unencrypted (trusted LAN only)"
+                ));
+            }
+            require_tls = true;
         }
         Ok(Some(SmtpConfig {
             listen,
@@ -160,6 +189,7 @@ impl SmtpConfig {
             tls,
             require_tls,
             implicit_tls,
+            allow_plaintext,
             hostname: pl_core::brand::BIN_NAME.into(),
             scratch,
         }))
@@ -168,21 +198,52 @@ impl SmtpConfig {
 
 // ------------------------------------------------------------------------------ Limits
 
-/// In-memory counters (failed logins per IP, messages per device).
+/// An attachment of a message that could not be acknowledged (PR-116), so that the device's
+/// retry neither imports it twice nor loses it.
+#[derive(Debug, Clone)]
+struct Remembered {
+    /// Task id of the hand-over; reused, so handing over again changes nothing in the queue.
+    task_id: uuid::Uuid,
+    /// `true`: the pipeline has it. `false`: outcome unknown, `path` is the kept file.
+    queued: bool,
+    path: Option<PathBuf>,
+    at: Instant,
+}
+
+/// How long attachments of an unacknowledged message are remembered (devices retry within
+/// minutes, mail servers for hours).
+const REMEMBER_FOR: Duration = Duration::from_secs(6 * 3600);
+/// Upper limit of remembered attachments (oldest beyond it are forgotten).
+const REMEMBER_MAX: usize = 2000;
+/// The per-device message counters are cleaned of idle devices above this size.
+const MESSAGE_COUNTERS_SOFT_MAX: usize = 1000;
+
+/// (device id, SHA-256 of the attachment)
+type AttachmentKey = (i64, [u8; 32]);
+
+/// In-memory counters (failed logins per IP, messages per device) and the attachments of
+/// messages that were answered with a temporary failure.
 #[derive(Default)]
 pub struct Limits {
     failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
     messages: Mutex<HashMap<i64, Vec<Instant>>>,
+    partial: Mutex<HashMap<AttachmentKey, Remembered>>,
 }
 
 impl Limits {
     fn prune(v: &mut Vec<Instant>, window: Duration) {
         v.retain(|t| t.elapsed() < window);
     }
+    /// Is the address locked out? PR-442: asking never stores anything – an address without
+    /// (current) failures has no entry, and an entry whose failures have expired is removed.
     pub fn blocked(&self, ip: IpAddr) -> bool {
         let Ok(mut m) = self.failures.lock() else { return true };
-        let v = m.entry(ip).or_default();
+        let Some(v) = m.get_mut(&ip) else { return false };
         Self::prune(v, FAIL_WINDOW);
+        if v.is_empty() {
+            m.remove(&ip);
+            return false;
+        }
         v.len() >= MAX_AUTH_FAILURES
     }
     pub fn fail(&self, ip: IpAddr) {
@@ -193,9 +254,48 @@ impl Limits {
             m.entry(ip).or_default().push(Instant::now());
         }
     }
+    /// Number of addresses with a stored failure history (tests, diagnostics).
+    pub fn tracked_addresses(&self) -> usize {
+        self.failures.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn remembered(&self, key: &AttachmentKey) -> Option<Remembered> {
+        let mut m = self.partial.lock().ok()?;
+        match m.get(key) {
+            Some(r) if r.at.elapsed() < REMEMBER_FOR => Some(r.clone()),
+            Some(_) => {
+                m.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn remember(&self, key: AttachmentKey, task_id: uuid::Uuid, queued: bool, path: Option<PathBuf>) {
+        let Ok(mut m) = self.partial.lock() else { return };
+        if m.len() >= REMEMBER_MAX {
+            m.retain(|_, r| r.at.elapsed() < REMEMBER_FOR);
+        }
+        if m.len() >= REMEMBER_MAX
+            && let Some(oldest) = m.iter().min_by_key(|(_, r)| r.at).map(|(k, _)| *k)
+        {
+            m.remove(&oldest);
+        }
+        m.insert(key, Remembered { task_id, queued, path, at: Instant::now() });
+    }
+
+    fn forget(&self, key: &AttachmentKey) {
+        if let Ok(mut m) = self.partial.lock() {
+            m.remove(key);
+        }
+    }
+
     /// Count a message; `false` if the device is over the limit.
     pub fn allow_message(&self, device: i64, per_minute: u32) -> bool {
         let Ok(mut m) = self.messages.lock() else { return false };
+        if m.len() > MESSAGE_COUNTERS_SOFT_MAX {
+            m.retain(|_, v| v.iter().any(|t| t.elapsed() < Duration::from_secs(60)));
+        }
         let v = m.entry(device).or_default();
         Self::prune(v, Duration::from_secs(60));
         if v.len() >= per_minute as usize {
@@ -342,6 +442,9 @@ struct Session {
     helo: bool,
     tls: bool,
     device: Option<ActiveDevice>,
+    /// Hash of the token that identified `device`; the device is looked up again with it before
+    /// every message (PR-117).
+    token_hash: Option<String>,
     authed: bool,
     tx: Tx,
     bad: u32,
@@ -384,10 +487,32 @@ pub enum Delivery {
     TempFail,
 }
 
+/// One supported attachment of a message on its way to the pipeline.
+struct Item {
+    key: AttachmentKey,
+    name: String,
+    payload: Vec<u8>,
+    task_id: uuid::Uuid,
+    path: Option<PathBuf>,
+    /// The file was spooled by this delivery attempt (may be removed by it).
+    fresh: bool,
+    done: bool,
+    /// Hand-over attempted with unknown outcome: the file stays.
+    unknown: bool,
+}
+
 /// Hand the attachments of a message to the pipeline.
+///
+/// PR-116: [`Delivery::Queued`] only if **every** supported attachment is with the pipeline.
+/// All files are spooled first (a full disk fails the message before anything is queued). If a
+/// hand-over fails, the message gets [`Delivery::TempFail`] and what happened so far is
+/// remembered per attachment (device + SHA-256 of the content): attachments already queued are
+/// skipped when the device sends the message again, and one whose hand-over has an unknown
+/// outcome keeps its file and task id, so the retry cannot import it twice.
 pub async fn deliver(ctx: &Context, device: &ActiveDevice, raw: &[u8]) -> Delivery {
+    use sha2::Digest as _;
     let mail = pl_parsers::mail::MailMessage::from_bytes(raw, 100);
-    let mut queued = 0usize;
+    let mut items: Vec<Item> = Vec::new();
     let mut skipped = 0usize;
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     for (n, a) in mail.attachments().into_iter().enumerate() {
@@ -403,44 +528,113 @@ pub async fn deliver(ctx: &Context, device: &ActiveDevice, raw: &[u8]) -> Delive
         {
             name = format!("{name}.{ext}");
         }
-        let path = match crate::intake::spool(&ctx.cfg.scratch, &name, &a.payload) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!(target: "paperrust.smtp", device = device.id, error = %e, "spooling failed");
-                return if queued > 0 { Delivery::Queued(queued) } else { Delivery::TempFail };
-            }
-        };
-        let doc = IntakeDoc {
-            path: path.clone(),
-            filename: name,
-            title: None,
-            owner_id: device.owner_id,
-            source: pl_consumer::DocumentSource::ApiUpload,
-        };
-        match ctx.intake.submit(doc).await {
-            Ok(task) => {
-                queued += 1;
-                tracing::info!(target: "paperrust.smtp", device = device.id, task = %task, "attachment handed to consumer");
-            }
-            Err(e) => {
-                crate::intake::discard(&path);
-                tracing::error!(target: "paperrust.smtp", device = device.id, error = %e, "enqueue failed");
-                return if queued > 0 { Delivery::Queued(queued) } else { Delivery::TempFail };
+        let key: AttachmentKey = (device.id, sha2::Sha256::digest(&a.payload).into());
+        let mut item =
+            Item { key, name, payload: a.payload, task_id: uuid::Uuid::new_v4(), path: None, fresh: false, done: false, unknown: false };
+        if let Some(prior) = ctx.limits.remembered(&key) {
+            item.task_id = prior.task_id;
+            match prior.path {
+                // the kept file is gone: only the consumer removes it, so the task was queued
+                Some(p) if !prior.queued && !p.exists() => item.done = true,
+                Some(p) if !prior.queued => item.path = Some(p),
+                _ => item.done = prior.queued,
             }
         }
+        items.push(item);
     }
     if skipped > 0 {
         tracing::info!(target: "paperrust.smtp", device = device.id, skipped, "attachments of other types ignored");
     }
-    if queued == 0 { Delivery::NoAttachment } else { Delivery::Queued(queued) }
+    if items.is_empty() {
+        return Delivery::NoAttachment;
+    }
+    // 1. Spool everything first: a disk problem fails the whole message before anything is queued.
+    for i in 0..items.len() {
+        if items[i].done || items[i].path.is_some() {
+            continue;
+        }
+        match crate::intake::spool(&ctx.cfg.scratch, &items[i].name, &items[i].payload) {
+            Ok(p) => {
+                items[i].path = Some(p);
+                items[i].fresh = true;
+            }
+            Err(e) => {
+                tracing::error!(target: "paperrust.smtp", device = device.id, error = %e, "spooling failed");
+                for it in items.iter().filter(|it| it.fresh) {
+                    if let Some(p) = &it.path {
+                        crate::intake::discard(p);
+                    }
+                }
+                return Delivery::TempFail;
+            }
+        }
+    }
+    // 2. Hand over one by one; stop at the first failure.
+    let mut failed = false;
+    for it in items.iter_mut() {
+        if it.done {
+            continue;
+        }
+        let Some(path) = it.path.clone() else { continue };
+        if failed {
+            continue;
+        }
+        let doc = IntakeDoc {
+            path: path.clone(),
+            filename: it.name.clone(),
+            title: None,
+            owner_id: device.owner_id,
+            source: pl_consumer::DocumentSource::ApiUpload,
+            task_id: Some(it.task_id),
+        };
+        match crate::intake::hand_over(ctx.intake.as_ref(), doc, 1, Duration::ZERO).await {
+            Handover::Queued(task) => {
+                it.done = true;
+                tracing::info!(target: "paperrust.smtp", device = device.id, task = %task, "attachment handed to consumer");
+            }
+            Handover::NotQueued(e) => {
+                crate::intake::discard(&path);
+                it.path = None;
+                failed = true;
+                tracing::error!(target: "paperrust.smtp", device = device.id, error = %e, "enqueue failed");
+            }
+            Handover::Unknown(e) => {
+                it.unknown = true;
+                failed = true;
+                tracing::error!(target: "paperrust.smtp", device = device.id, error = %e, "enqueue failed with unknown outcome, file kept for the retry");
+            }
+        }
+    }
+    if failed {
+        // Not acknowledged: the device sends the message again. Remember what must not be
+        // imported twice; remove the files nobody will pick up.
+        for it in &items {
+            if it.done {
+                ctx.limits.remember(it.key, it.task_id, true, None);
+            } else if it.unknown {
+                ctx.limits.remember(it.key, it.task_id, false, it.path.clone());
+            } else if it.fresh
+                && let Some(p) = &it.path
+            {
+                crate::intake::discard(p);
+            }
+        }
+        return Delivery::TempFail;
+    }
+    for it in &items {
+        ctx.limits.forget(&it.key);
+    }
+    Delivery::Queued(items.len())
 }
 
-async fn lookup(ctx: &Context, candidate: &str) -> Option<ActiveDevice> {
+/// Active device for a token candidate, with the token hash for later re-checks.
+async fn lookup(ctx: &Context, candidate: &str) -> Option<(ActiveDevice, String)> {
     if !token::is_well_formed(candidate) {
         return None;
     }
-    match ctx.devices.find_active(&token::hash(candidate)).await {
-        Ok(d) => d,
+    let hash = token::hash(candidate);
+    match ctx.devices.find_active(&hash).await {
+        Ok(d) => d.map(|d| (d, hash)),
         Err(e) => {
             tracing::error!(target: "paperrust.smtp", error = %e, "device lookup failed");
             None
@@ -476,7 +670,7 @@ async fn session(stream: Box<dyn Io>, ip: IpAddr, ctx: Arc<Context>, tls: bool) 
     if conn.send(&format!("220 {} ESMTP {} intake", ctx.cfg.hostname, pl_core::brand::PRODUCT_NAME)).await.is_err() {
         return;
     }
-    let mut s = Session { ip, helo: false, tls, device: None, authed: false, tx: Tx::default(), bad: 0 };
+    let mut s = Session { ip, helo: false, tls, device: None, token_hash: None, authed: false, tx: Tx::default(), bad: 0 };
     loop {
         match command(&mut conn, &mut s, &ctx).await {
             Step::Continue => {}
@@ -495,7 +689,7 @@ async fn session(stream: Box<dyn Io>, ip: IpAddr, ctx: Arc<Context>, tls: bool) 
                 };
                 conn = Conn { io: BufReader::new(Box::new(stream)) };
                 // RFC 3207: forget state
-                s = Session { ip, helo: false, tls: true, device: None, authed: false, tx: Tx::default(), bad: s.bad };
+                s = Session { ip, helo: false, tls: true, device: None, token_hash: None, authed: false, tx: Tx::default(), bad: s.bad };
             }
         }
     }
@@ -514,13 +708,15 @@ async fn auth_fail(conn: &mut Conn, s: &mut Session, ctx: &Context) -> Step {
     Step::Continue
 }
 
-async fn auth_ok(conn: &mut Conn, s: &mut Session, ctx: &Context, d: ActiveDevice) -> Step {
+async fn auth_ok(conn: &mut Conn, s: &mut Session, ctx: &Context, found: (ActiveDevice, String)) -> Step {
+    let (d, token_hash) = found;
     if !device_ip_ok(&d, s.ip) {
         tracing::info!(target: "paperrust.smtp", ip = %s.ip, device = d.id, "device used from address outside its allow-list");
         return auth_fail(conn, s, ctx).await;
     }
     tracing::info!(target: "paperrust.smtp", ip = %s.ip, device = d.id, name = %d.name, "device authenticated");
     s.device = Some(d);
+    s.token_hash = Some(token_hash);
     s.authed = true;
     if conn.send("235 2.7.0 Authentication successful").await.is_err() {
         return Step::Close;
@@ -709,6 +905,7 @@ async fn command(conn: &mut Conn, s: &mut Session, ctx: &Context) -> Step {
                     s.tx = Tx { mail_from: true, rcpt: 0 };
                     if !s.authed {
                         s.device = None;
+                        s.token_hash = None;
                     }
                     reply("250 2.1.0 OK")
                 }
@@ -730,12 +927,13 @@ async fn command(conn: &mut Conn, s: &mut Session, ctx: &Context) -> Step {
                 } else {
                     match token::from_address(&addr) {
                         Some(t) => match lookup(ctx, &t).await {
-                            Some(d) if device_ip_ok(&d, s.ip) => {
+                            Some((d, hash)) if device_ip_ok(&d, s.ip) => {
                                 if s.device.as_ref().is_some_and(|x| x.id != d.id) {
                                     reply("452 4.5.3 One device per message")
                                 } else {
                                     tracing::info!(target: "paperrust.smtp", ip = %s.ip, device = d.id, name = %d.name, "device identified by recipient address");
                                     s.device = Some(d);
+                                    s.token_hash = Some(hash);
                                     s.tx.rcpt += 1;
                                     reply("250 2.1.5 OK")
                                 }
@@ -752,18 +950,42 @@ async fn command(conn: &mut Conn, s: &mut Session, ctx: &Context) -> Step {
         "DATA" => {
             if !s.tx.mail_from || s.tx.rcpt == 0 {
                 reply("503 5.5.1 Need RCPT command first")
-            } else if let Some(device) = s.device.clone() {
-                if conn.send("354 End data with <CR><LF>.<CR><LF>").await.is_err() {
-                    return Step::Close;
-                }
-                let r = receive(conn, s, ctx, &device).await;
-                s.tx = Tx::default();
-                if !s.authed {
-                    s.device = None;
-                }
-                match r {
-                    Some(r) => r,
-                    None => return Step::Close,
+            } else if let (Some(known), Some(hash)) = (s.device.clone(), s.token_hash.clone()) {
+                // PR-117: the token and its owner are checked again for every message – the
+                // identity of the login (possibly long ago in this session) is not enough.
+                match ctx.devices.find_active(&hash).await {
+                    Ok(Some(device)) if device.id == known.id && device_ip_ok(&device, s.ip) => {
+                        if conn.send("354 End data with <CR><LF>.<CR><LF>").await.is_err() {
+                            return Step::Close;
+                        }
+                        let r = receive(conn, s, ctx, &device).await;
+                        s.tx = Tx::default();
+                        if !s.authed {
+                            s.device = None;
+                            s.token_hash = None;
+                        }
+                        match r {
+                            Some(r) => r,
+                            None => return Step::Close,
+                        }
+                    }
+                    Ok(_) => {
+                        tracing::info!(target: "paperrust.smtp", ip = %s.ip, device = known.id, "device token revoked or owner inactive, message refused");
+                        s.tx = Tx::default();
+                        s.device = None;
+                        s.token_hash = None;
+                        s.authed = false;
+                        reply("554 5.7.1 Device token is no longer valid")
+                    }
+                    Err(e) => {
+                        tracing::error!(target: "paperrust.smtp", error = %e, "device lookup failed");
+                        s.tx = Tx::default();
+                        if !s.authed {
+                            s.device = None;
+                            s.token_hash = None;
+                        }
+                        reply("451 4.3.0 Temporary failure, try again later")
+                    }
                 }
             } else {
                 reply("503 5.5.1 Need RCPT command first")
@@ -773,6 +995,7 @@ async fn command(conn: &mut Conn, s: &mut Session, ctx: &Context) -> Step {
             s.tx = Tx::default();
             if !s.authed {
                 s.device = None;
+                s.token_hash = None;
             }
             reply("250 2.0.0 OK")
         }
@@ -876,7 +1099,9 @@ pub async fn run_if_enabled(state: pl_core::AppState, stop: watch::Receiver<bool
         }
     };
     if cfg.tls.is_none() {
-        tracing::warn!(target: "paperrust.smtp", listen = %cfg.listen, "SMTP intake listening WITHOUT TLS – use only in a trusted LAN (docs/user/scanner.md)");
+        tracing::warn!(target: "paperrust.smtp", listen = %cfg.listen, allow_plaintext = cfg.allow_plaintext, "SMTP intake listening WITHOUT TLS – use only in a trusted LAN (docs/user/scanner.md)");
+    } else if !cfg.require_tls {
+        tracing::warn!(target: "paperrust.smtp", listen = %cfg.listen, allow_plaintext = cfg.allow_plaintext, "SMTP intake offers TLS but also accepts unencrypted logins and documents");
     } else {
         tracing::info!(target: "paperrust.smtp", listen = %cfg.listen, require_tls = cfg.require_tls, implicit_tls = cfg.implicit_tls, "SMTP intake listening with TLS");
     }
@@ -893,6 +1118,8 @@ pub struct Info {
     pub tls: bool,
     pub require_tls: bool,
     pub implicit_tls: bool,
+    /// Unencrypted logins/documents were explicitly allowed ([`SETTING_ALLOW_PLAINTEXT`]).
+    pub allow_plaintext: bool,
     pub max_mb: Option<u64>,
     pub error: Option<String>,
 }
@@ -906,6 +1133,7 @@ pub fn info() -> Info {
             tls: c.tls.is_some(),
             require_tls: c.require_tls,
             implicit_tls: c.implicit_tls,
+            allow_plaintext: c.allow_plaintext,
             max_mb: Some((c.max_bytes / (1024 * 1024)) as u64),
             error: None,
         },
@@ -916,6 +1144,7 @@ pub fn info() -> Info {
             tls: false,
             require_tls: false,
             implicit_tls: false,
+            allow_plaintext: false,
             max_mb: None,
             error: None,
         },
@@ -926,6 +1155,7 @@ pub fn info() -> Info {
             tls: false,
             require_tls: false,
             implicit_tls: false,
+            allow_plaintext: false,
             max_mb: None,
             error: Some(e),
         },
@@ -939,17 +1169,52 @@ mod tests {
     #[test]
     fn config_from_lookup() {
         let get = |m: &'static [(&'static str, &'static str)]| move |k: &str| m.iter().find(|(a, _)| *a == k).map(|(_, v)| v.to_string());
+        const LOCAL: (&str, &str) = (SETTING_LISTEN, "127.0.0.1:2525");
         assert!(SmtpConfig::from_lookup(get(&[]), PathBuf::new()).unwrap().is_none());
-        let c = SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on")]), PathBuf::new()).unwrap().unwrap();
+        let c = SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), (SETTING_ALLOW_PLAINTEXT, "on")]), PathBuf::new()).unwrap().unwrap();
         assert_eq!(c.listen.to_string(), DEFAULT_LISTEN);
         assert_eq!(c.max_bytes, 50 * 1024 * 1024);
         assert_eq!(c.rate_per_minute, 30);
         assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), (SETTING_LISTEN, "nope")]), PathBuf::new()).is_err());
-        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), (SETTING_MAX_MB, "0")]), PathBuf::new()).is_err());
-        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), (SETTING_ALLOWED_IPS, "1.2.3.400")]), PathBuf::new()).is_err());
-        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), (SETTING_TLS_CERT, "x.pem")]), PathBuf::new()).is_err());
-        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), (SETTING_REQUIRE_TLS, "on")]), PathBuf::new()).is_err());
-        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), (SETTING_IMPLICIT_TLS, "on")]), PathBuf::new()).is_err());
+        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_MAX_MB, "0")]), PathBuf::new()).is_err());
+        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_ALLOWED_IPS, "1.2.3.400")]), PathBuf::new()).is_err());
+        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_TLS_CERT, "x.pem")]), PathBuf::new()).is_err());
+        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_REQUIRE_TLS, "on")]), PathBuf::new()).is_err());
+        assert!(SmtpConfig::from_lookup(get(&[(SETTING_ENABLED, "on"), LOCAL, (SETTING_IMPLICIT_TLS, "on")]), PathBuf::new()).is_err());
+    }
+
+    /// PR-421: switching the intake on does not open an unencrypted network listener.
+    #[test]
+    fn network_listener_needs_tls_or_an_explicit_choice() {
+        fn cfg(pairs: &[(&str, String)]) -> Result<Option<SmtpConfig>, String> {
+            SmtpConfig::from_lookup(|k| pairs.iter().find(|(a, _)| *a == k).map(|(_, v)| v.clone()), PathBuf::new())
+        }
+        let on = |k: &'static str| (k, "on".to_string());
+        let data = |n: &str| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(n).to_string_lossy().into_owned();
+        let cert = (SETTING_TLS_CERT, data("test-cert.pem"));
+        let key = (SETTING_TLS_KEY, data("test-key.pem"));
+        // default address (all interfaces) and any other network address: no start without TLS
+        let e = cfg(&[on(SETTING_ENABLED)]).unwrap_err();
+        assert!(e.contains(SETTING_ALLOW_PLAINTEXT) && e.contains(SETTING_TLS_CERT), "{e}");
+        assert!(cfg(&[on(SETTING_ENABLED), (SETTING_LISTEN, "192.0.2.10:2525".into())]).is_err());
+        assert!(cfg(&[on(SETTING_ENABLED), (SETTING_LISTEN, "[::]:2525".into())]).is_err());
+        // with a certificate TLS is mandatory there, whatever REQUIRE_TLS says
+        let c = cfg(&[on(SETTING_ENABLED), cert.clone(), key.clone()]).unwrap().unwrap();
+        assert!(c.require_tls && c.tls.is_some() && !c.allow_plaintext);
+        let c = cfg(&[on(SETTING_ENABLED), cert.clone(), key.clone(), (SETTING_REQUIRE_TLS, "off".into())]).unwrap().unwrap();
+        assert!(c.require_tls);
+        // plaintext is its own explicit switch
+        let c = cfg(&[on(SETTING_ENABLED), on(SETTING_ALLOW_PLAINTEXT)]).unwrap().unwrap();
+        assert!(!c.require_tls && c.tls.is_none() && c.allow_plaintext);
+        let c = cfg(&[on(SETTING_ENABLED), on(SETTING_ALLOW_PLAINTEXT), cert.clone(), key.clone()]).unwrap().unwrap();
+        assert!(!c.require_tls && c.tls.is_some());
+        let c = cfg(&[on(SETTING_ENABLED), on(SETTING_ALLOW_PLAINTEXT), on(SETTING_REQUIRE_TLS), cert.clone(), key.clone()]).unwrap().unwrap();
+        assert!(c.require_tls);
+        // loopback is not a network interface
+        for l in ["127.0.0.1:2525", "[::1]:2525"] {
+            let c = cfg(&[on(SETTING_ENABLED), (SETTING_LISTEN, l.into())]).unwrap().unwrap();
+            assert!(!c.require_tls && !c.allow_plaintext, "{l}");
+        }
     }
 
     #[test]
@@ -975,6 +1240,48 @@ mod tests {
         assert!(!l.blocked("10.0.0.2".parse().unwrap()));
         assert!(l.allow_message(1, 2) && l.allow_message(1, 2) && !l.allow_message(1, 2));
         assert!(l.allow_message(2, 2));
+    }
+
+    /// PR-442: asking about an address stores nothing; only failures are tracked.
+    #[test]
+    fn checking_addresses_keeps_no_entries() {
+        let l = Limits::default();
+        for i in 0..5000u32 {
+            assert!(!l.blocked(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i))));
+        }
+        assert_eq!(l.tracked_addresses(), 0);
+        let ip: IpAddr = "10.9.9.9".parse().unwrap();
+        l.fail(ip);
+        assert_eq!(l.tracked_addresses(), 1);
+        assert!(!l.blocked(ip));
+        assert_eq!(l.tracked_addresses(), 1);
+        // an entry whose failures have all expired disappears on the next check
+        l.failures.lock().unwrap().insert("10.9.9.8".parse().unwrap(), Vec::new());
+        assert!(!l.blocked("10.9.9.8".parse().unwrap()));
+        assert_eq!(l.tracked_addresses(), 1);
+    }
+
+    /// PR-116: remembered attachments are bounded and replaceable.
+    #[test]
+    fn remembered_attachments() {
+        let l = Limits::default();
+        let key = |n: u32| -> AttachmentKey {
+            let mut h = [0u8; 32];
+            h[..4].copy_from_slice(&n.to_be_bytes());
+            (1, h)
+        };
+        assert!(l.remembered(&key(1)).is_none());
+        let id = uuid::Uuid::new_v4();
+        l.remember(key(1), id, true, None);
+        let r = l.remembered(&key(1)).unwrap();
+        assert!(r.queued && r.task_id == id && r.path.is_none());
+        l.forget(&key(1));
+        assert!(l.remembered(&key(1)).is_none());
+        for n in 0..(REMEMBER_MAX as u32 + 50) {
+            l.remember(key(n), id, true, None);
+        }
+        assert!(l.partial.lock().unwrap().len() <= REMEMBER_MAX);
+        assert!(l.remembered(&key(REMEMBER_MAX as u32 + 49)).is_some());
     }
 
     #[test]

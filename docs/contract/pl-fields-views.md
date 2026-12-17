@@ -155,9 +155,10 @@ nicht gelöschten Dokumente; inaktiv → keine). Bei update: Wert vor dem Speich
   delete (2). `object_repr` = `"<name> : <data_type>"`, `object_pk` = str(id), `object_id` = id,
   `content_type` = `documents.customfield`, `serialized_data` NULL, `additional_data` NULL,
   `changes_text` `""`, `cid` = Header `X-Correlation-ID` (sonst NULL),
+  `remote_addr`/`remote_port`/`actor`/`actor_email` siehe Known differences 19 (upstream:
   `remote_addr` = erstes Element `X-Forwarded-For` (Port entfernt) sonst Client-IP,
-  `remote_port` = `X-Forwarded-Port` (int) sonst NULL, `actor`/`actor_email` = Nutzer **nur bei
-  Session-Login** (AuditlogMiddleware sieht Token/Basic-Nutzer nicht), `timestamp` = jetzt.
+  `remote_port` = `X-Forwarded-Port` (int) sonst NULL, Akteur nur bei Session-Login),
+  `timestamp` = jetzt.
   `changes` (jsonb, `AUDITLOG_STORE_JSON_CHANGES=False` → Strings): `{feld: [alt, neu]}`;
   Werte als `str()`: `None`→`"None"`, datetime naiv in UTC (`"YYYY-MM-DD HH:MM:SS[.ffffff]"`),
   JSON per `json.dumps(sort_keys=True)` (`null` → `"null"`).
@@ -267,7 +268,8 @@ __gte, __date__lt, __date__lte, __lt, __lte`; `ordering` ∈ {`created`,`expirat
 Standard `created`.
 
 **create:** Felder `expiration` (optional, null), `document` (PK auf nicht gelöschte Dokumente;
-`blank=True` → **nicht required**; fehlt es → IntegrityError → 500 upstream), `file_version`
+`blank=True` → upstream **nicht required**; fehlt es → IntegrityError → 500 upstream, PaperRust 400
+`{"document":["This field is required."]}`, Known differences 2), `file_version`
 (Choice, Standard `archive`). `validate_document`: Nutzer braucht globales
 `documents.view_document` **und** `has_perms_owner_aware(view_document)` auf dem (Wurzel-)Dokument
 → sonst **403 `{"detail":"Insufficient permissions."}`** (geht vor andere Feldfehler).
@@ -302,22 +304,29 @@ Through-Tabelle inkl. gelöschter Dokumente; ist das 0 → Anzahl nicht gelösch
 **create:** Rechte: global `add_sharelinkbundle` **und** `documents.view_document`.
 Felder: `document_ids` (Liste Int ≥1, nicht leer, required, Duplikate →
 `{"document_ids":["Duplicate document identifiers are not allowed."]}`), `expiration_days`
-(Int ≥1, null, optional), `file_version` (Choice, Standard `archive`).
+(Int ≥1, **≤ 36500** (PaperRust, Known differences 11), null, optional), `file_version`
+(Choice, Standard `archive`).
 Dann: fehlende (oder gelöschte) Dokumente → **400 `{"document_ids":"Documents not found: 1, 2"}`**
 (sortiert, String); erstes (kleinste ID) nicht in `permitted_document_ids(user)` →
 **400 `{"document_ids":"Insufficient permissions to share document <id>."}`**.
 INSERT Bundle (`slug` = `get_random_string(50)`, `expiration` = jetzt + Tage oder NULL,
-`status = pending`, `owner` = Nutzer, `file_path = ''`), Dokumente verknüpfen, Status-Felder
-zurücksetzen (Datei entfernen), **Celery `documents.tasks.build_share_link_bundle(bundle_id=<id>)`**
+`status = pending`, `owner` = Nutzer, `file_path = ''`) und Dokumente verknüpfen in **einer**
+Transaktion (das Zurücksetzen der Status-Felder aus upstreams zweitem `save()` steckt im INSERT;
+es gibt noch keine Datei), dann **`documents.tasks.build_share_link_bundle(bundle_id=<id>)`**
 mit Header `trigger_source = "manual"` → **JSON-fähig** (Worker akzeptiert `application/json`).
 `before_task_publish_handler` legt `documents_paperlesstask` an (`task_type = build_share_link`,
 `trigger_source = manual`, `status = pending`, `input_data = {}`, `owner_id = NULL`).
-Response `document_count` = Anzahl der IDs.
+Response `document_count` = Anzahl der IDs. Einreihen scheitert → Bundle + Verknüpfungen wieder
+gelöscht, Fehler (500) – kein `pending`-Bundle ohne Aufgabe (Known differences 12).
 
 **rebuild:** global `add_sharelinkbundle` + Sichtbarkeit + Objektrecht (POST → `add_sharelinkbundle`).
 `status == processing` → **400 `{"detail":"Bundle is already being processed."}`**.
-Sonst Datei entfernen, `status = pending, last_error = NULL, size_bytes = NULL, built_at = NULL,
-file_path = ''`, Celery wie oben, 200 mit Bundle.
+Sonst unter Zeilensperre (`SELECT … FOR UPDATE`, `processing` dort nochmals geprüft)
+`status = pending, last_error = NULL, size_bytes = NULL, built_at = NULL`; **Datei und `file_path`
+bleiben** (die Aufgabe ersetzt die ZIP atomar; der Share antwortet bei `pending` ohnehin 202).
+Dann einreihen wie oben, 200 mit Bundle. Einreihen scheitert → vorherige Werte (`status`,
+`last_error`, `size_bytes`, `built_at`) zurückgeschrieben (nur solange noch `pending`), Fehler (500)
+(Known differences 12).
 
 **destroy:** Datei unter `MEDIA_ROOT/documents/share_link_bundles/<file_path>` entfernen
 (nur relative Pfade innerhalb des Ordners), M2M-Zeilen + Bundle löschen.
@@ -330,12 +339,19 @@ Seit 2026-11-14 gibt es keinen Celery-Weg mehr; ohne eingehängten Dispatcher (n
 
 **Worker-Aufgabe (W14, `bundle_task.rs`, nur Rust-Worker):** `build_share_link_bundle(bundle_id)` wie
 `documents/tasks.py`: Bundle fehlt → Warnung „Share link bundle <id> no longer exists.“, Erfolg ohne Ergebnis;
-sonst `remove_file()`, `status = processing` + Felder leeren, Dokumente `bundle.documents.all()` (ohne
-gelöschte) nach pk, ZIP_DEFLATED (`pl_files::zipw`) in `SCRATCH_DIR/tmpXXXXXXXX.zip`, Namen wie
+sonst `status = processing` + Felder leeren (**nicht** `file_path`; die alte Datei bleibt), Dokumente `bundle.documents.all()` (ohne
+gelöschte) nach pk – **nach erneuter Rechteprüfung des Besitzers** (Known differences 13) –, ZIP_DEFLATED
+(`pl_files::zipw`) in ein privates Arbeitsverzeichnis `SCRATCH_DIR/paperrust-bundle-<16 hex>/bundle.zip`
+(Known differences 16), Namen wie
 `_filename_only` (`get_public_filename`, Zähler bei Kollision), `file_version = archive` → Archiv-PDF falls
-vorhanden (ArchiveOnlyStrategy), sonst Original (OriginalsOnlyStrategy); verschieben nach
-`SHARE_LINK_BUNDLE_DIR/<slug>.zip`, `status = ready`, `size_bytes`, `built_at = now`. Fehler →
-`status = failed`, `last_error = {bundle_id, exception_type, message, timestamp}` und Aufgabe FAILURE.
+vorhanden (ArchiveOnlyStrategy), sonst Original (OriginalsOnlyStrategy); **atomar** (rename über die
+alte Datei; über Dateisystemgrenzen erst Kopie `.<slug>.zip.part-…` daneben, dann rename) nach
+`SHARE_LINK_BUNDLE_DIR/<slug>.zip`, `status = ready`, `size_bytes`, `built_at = now` (alte Datei mit
+anderem Namen danach entfernt). Fehler → Aufgabe FAILURE und immer ein Endstatus (nie hängendes
+`processing`): gibt es noch die letzte funktionierende ZIP, bleibt sie der Abrufstand (`status = ready`,
+`size_bytes`/`built_at` aus der Datei, `last_error` gesetzt); sonst `status = failed`, `file_path = ''`.
+`last_error = {bundle_id, exception_type, message, reference, timestamp}` mit allgemeinem Text
+(Known differences 14, 15, 17).
 
 ---
 
@@ -345,20 +361,30 @@ vorhanden (ArchiveOnlyStrategy), sonst Original (OriginalsOnlyStrategy); verschi
    (`deleted_at IS NULL`) und truthy `extra_data` `process_cf_select_update(custom_field=<Instanz>)`
    aus (signed-pickle, Python-Objekt → nicht JSON-fähig). PaperRust schreibt immer selbst und reiht
    nach dem Commit `process_cf_select_update(custom_field_id=<id>)` in die PaperRust-Warteschlange ein
-   (Rust-Worker, docs/STANDALONE-GAPS.md §4.3); Einreihfehler → nur Log. Seit 2026-11-14 keine
+   (Rust-Worker, docs/STANDALONE-GAPS.md §4.3). Seit 2026-11-14 keine
    Delegation an Django mehr (vorher ohne Dispatcher, d. h. im Celery-Mischbetrieb).
+   **Audit PR-144 (2026-11-29):** Die Aufgabe wird **in derselben Transaktion** wie die Feldänderung in
+   `paperrust_task_queue` geschrieben (`TaskQueue::enqueue_in_conn`, Savepoint) – Änderung und
+   Bereinigungsauftrag werden gemeinsam dauerhaft. Scheitert das Einreihen → 500, Feld unverändert.
+   Kann die Warteschlange das nicht (anderes Backend): Dispatcher fehlt → 500 **vor** dem Commit; Einreihen
+   nach dem Commit gescheitert → 500 statt Erfolg (die wiederholte, idempotente Anfrage reiht erneut ein).
+   **Audit PR-143:** `update`/`partial_update` sperren die Zeile (`SELECT … FOR UPDATE`) und lesen sie in
+   der Transaktion neu; Validierung, das Zusammenführen eines PATCH und der Audit-Eintrag (`changes`
+   alt → neu) beruhen auf diesem gesperrten Stand. Parallele Änderungen an verschiedenen Eigenschaften
+   bleiben beide erhalten (upstream: letzter Schreiber gewinnt mit veraltetem Rest).
 2. **500-Fälle** upstream (Python-Typfehler in `validate()`, fehlendes `document` bei Share-Link,
    `display_fields` mit Nicht-Strings): Rust antwortet ebenfalls 500 mit der Django-500-Seite
    aus `pl_core::ApiError::internal`, **ohne** `Allow`/`Vary: Accept` (Djangos Handler, nicht DRF;
    `shim::finish` beachtet `pl_core::DjangoHandlerResponse`, W2-Lauf 2026-11-08). Es wird vorher
-   nichts geschrieben. Share-Link ohne `document`: upstream scheitert erst das INSERT und
-   verbraucht dabei eine id der Identity-Sequenz – Rust zieht ebenfalls `nextval(...)`, damit
-   spätere ids gleich bleiben (W2-Fall `w2.sl.create.validation`).
+   nichts geschrieben. **Ausnahme Share-Link ohne `document` (Audit PR-150, 2026-11-29):** upstream
+   scheitert erst das INSERT (IntegrityError → 500) und verbraucht dabei eine id der Identity-Sequenz.
+   PaperRust weist die Anfrage vor jedem Schreibzugriff ab: 400 `{"document":["This field is required."]}`,
+   keine verbrauchte id (bis 2026-11-29 wurde das 500 samt `nextval(...)` nachgebildet; der W2-Fall
+   `w2.sl.create.validation` weicht hier jetzt bewusst ab).
 3. **Audit-Log:** `changes` für die Rückwärtsrelation `fields` und die CFI-Löschzeilen bei
    `custom_fields.destroy` sind aus dem auditlog-Quelltext nachgebaut und im W2-Schreiblauf per
    SQL gegen Django geprüft (`auditlog_logentry`, Fälle `w2.cf.*`). Reihenfolge der
-   CFI-Löschzeilen wie Djangos `Collector` (pk absteigend). Akteur nur bei Session-Login (wie
-   AuditlogMiddleware).
+   CFI-Löschzeilen wie Djangos `Collector` (pk absteigend). Akteur und Herkunft: siehe 19.
 4. **Reihenfolge bei Gleichstand** (z. B. `ordering=name` mit gleichen Namen, Bundle-`documents`
    nach `-created`): ORDER BY ohne Tiebreaker wie Django; PostgreSQL kann bei Gleichstand
    unterschiedlich liefern.
@@ -370,19 +396,90 @@ vorhanden (ArchiveOnlyStrategy), sonst Original (OriginalsOnlyStrategy); verschi
 6. **Request-Formate:** JSON und `application/x-www-form-urlencoded`; `multipart/form-data`
    → 415 (DRF würde es parsen). Verschachtelte Felder (`filter_rules`, `extra_data`,
    `set_permissions`) nur sinnvoll per JSON (wie das Frontend).
-7. **DateTimeField-Eingabe `""`** (`expiration`) wird als `null` behandelt; DRF tut das nur bei
-   Formulardaten, bei JSON wäre es ein Formatfehler.
+7. **DateTimeField-Eingabe `""`** (`expiration`, Audit PR-313, 2026-11-29): wie DRF nur bei Formulardaten
+   (`application/x-www-form-urlencoded`) `null`; in JSON ist `""` ein Feldfehler
+   (`Datetime has wrong format. …`), es wird kein Link angelegt. „Kein Ablauf“ in JSON = `null` oder Feld
+   weglassen. (Bis 2026-11-29 galt `""` auch in JSON als `null` – Abweichung behoben.)
 8. Celery-`task-sent`-Events gibt es nicht (Aufgaben in der PaperRust-Warteschlange).
 9. **OPTIONS** (DRF-Metadaten) nicht in Rust; seit 2026-11-14 keine Weiterleitung an Django mehr, die Antwort
    kommt von pl-server wie für jede nicht bediente Methode.
 10. `remove_file` (Bundle rebuild/destroy) nutzt `Config.share_link_bundle_dir` und kanonisiert
     Pfade; Symlinks außerhalb des Ordners werden wie upstream (`resolve()` + `relative_to`)
     nicht gelöscht.
+11. **`expiration_days` ≤ 36500** (Review 2026-11-27): upstream hat keine Obergrenze; ein riesiger Wert
+    lässt `timezone.now() + timedelta(days=…)` mit `OverflowError` scheitern (500), Rust löste vorher in
+    `chrono::Duration::days` eine Panik aus. Jetzt DRF-Fehler 400
+    `{"expiration_days":["Ensure this value is less than or equal to 36500."]}`; die Rechnung ist
+    zusätzlich überlaufsicher (`TimeDelta::try_days` + `checked_add_signed`).
+12. **Bundle create/rebuild bei Einreihfehler** (Review 2026-11-27): upstream entfernt beim rebuild zuerst
+    die ZIP und setzt `pending`, dann `apply_async` – scheitert das Einreihen, ist der funktionierende Share
+    weg und keine Aufgabe da; beim create bleibt ein `pending`-Bundle ohne Aufgabe. PaperRust: rebuild
+    löscht nichts mehr (die Aufgabe ersetzt die ZIP atomar und behält die alte bis zum Erfolg), der Status
+    wird bei Einreihfehler zurückgesetzt; create löscht das Bundle wieder. Antwort in beiden Fällen 500.
 
-- **W14 `build_share_link_bundle` (Rust-Worker):** Ausnahmetypen/-texte nur für die üblichen Fälle wie Python
-  (`FileNotFoundError: [Errno 2] No such file or directory: '<pfad>'`, `PermissionError`); andere I/O-Fehler
-  `OSError` mit Rust-Text, DB-Fehler `OperationalError`. Temp-Dateiname `tmp` + 8 Hex-Zeichen statt
-  `mkstemp`-Zufallsname. Kein Traceback im PaperlessTask.
+13. **Bundle-Build prüft die Rechte des Besitzers erneut** (Audit PR-140, 2026-11-29): upstream prüft die
+    Dokumentrechte nur beim Anlegen; `rebuild` und der Worker packen alle verknüpften Dokumente ohne
+    weitere Prüfung. PaperRust prüft bei **jedem** Build (erster Auftrag und Rebuild) im Worker, direkt vor
+    dem Packen: Besitzer vorhanden und aktiv, Modellrecht `documents.view_document`, alle verknüpften,
+    nicht gelöschten Dokumente in `permitted_document_ids(owner)` (Versionen über ihr Wurzeldokument).
+    Sonst wird nichts gebaut: `status = failed`, `exception_type = PermissionDenied`, die bisherige ZIP
+    wird **entfernt** (`file_path = ''`). Bundles ohne Besitzer (`owner_id IS NULL`) werden nicht gebaut.
+14. **Fehlerzustände des Builds** (Audit PR-146/PR-147): jeder Fehler nach dem Wechsel auf `processing`
+    (auch Rechteprüfung, Laden der Dokumente, Temp-Datei, Schluss-UPDATE) endet in einem Endstatus.
+    Ein fehlgeschlagener Neubau lässt die letzte funktionierende ZIP stehen und setzt `ready` +
+    `last_error` (upstream: Datei weg, `failed`). `destroy` löscht die Datei erst **nach** dem Commit
+    (upstream: davor). `rebuild` nimmt ein `processing`-Bundle an, wenn in `paperrust_task_queue` keine
+    wartende/laufende Build-Aufgabe mehr dafür existiert (verwaist nach Worker-Absturz/aufgegebener
+    Aufgabe); mit lebender Aufgabe weiter 400 „Bundle is already being processed.“ Ohne diese Tabelle
+    (anderes Queue-Backend) bleibt es beim upstream-Verhalten.
+15. **`last_error` ohne Interna** (Audit PR-149): `message` ist ein allgemeiner Text je Fehlerart plus
+    `reference` (12 Hex-Zeichen, auch als eigenes Feld); Pfade und Datenbanktexte stehen nur im Serverlog
+    unter derselben Referenz. Gleiches gilt für das Ergebnis der Aufgabe (PaperlessTask). Upstream speichert
+    `str(exc)` (mit Pfaden).
+16. **Temp-Datei** (Audit PR-148): statt `mkstemp` in `SCRATCH_DIR` ein exklusiv angelegtes
+    Arbeitsverzeichnis (Unix 0700) mit exklusiv angelegter Datei (Unix 0600); geschrieben wird über
+    denselben Handle, das Verzeichnis wird danach entfernt.
+17. **Slug als Dateiname** (Audit PR-141): der Worker baut nur für Slugs aus `[A-Za-z0-9_]{1,50}` (kein
+    Windows-Gerätename) eine Datei; das Ziel ist genau eine Komponente im aufgelösten
+    `SHARE_LINK_BUNDLE_DIR`. Andere (importierte) Slugs → Build `failed` (`ValueError`), nichts wird
+    geschrieben. Der Import (pl-cli `document_importer`) lehnt solche Slugs jetzt vor jeder Änderung ab
+    (`bundle_task::is_safe_slug`, auch für `documents.sharelink`).
+18. **Saved Views atomar** (Audit PR-142/PR-145): `create`/`update`/`partial_update` schreiben Ansicht,
+    Rechte (`set_permissions`), Filterregeln und die Sichtbarkeitslisten in **einer** Transaktion; die
+    Eindeutigkeitsprüfung (owner, name) läuft darin unter einem Advisory-Lock. Eine abgelehnte Anfrage
+    ändert nichts (upstream: Rechte bleiben gesetzt, Regeln können fehlen). `documents_uisettings` wird
+    mit `ON CONFLICT (user_id) DO NOTHING` angelegt und unter `FOR UPDATE` gelesen und geschrieben; nur
+    die beiden Listen `saved_views.*_visible_ids` werden geändert.
+
+19. **Audit: Akteur und Herkunft** (Audit PR-374/PR-305, 2026-11-29, bewusst anders als upstream):
+    `actor`/`actor_email` = der angemeldete Nutzer bei **jeder** Anmeldeart
+    (`pl_core::client::audit_actor_attributed`; upstream: nur bei Session-Login, sonst NULL).
+    `remote_addr` = TCP-Gegenstelle; `X-Forwarded-For` (von rechts, erste nicht vertrauenswürdige
+    Adresse) und `X-Forwarded-Port` zählen nur, wenn die Gegenstelle in `PAPERLESS_TRUSTED_PROXIES`
+    steht (`pl_core::client::audit_remote_addr_trusted`/`_port_trusted`; upstream übernimmt die Header
+    von jedem). Hinter einem Reverse-Proxy ohne diese Einstellung steht die Proxy-Adresse im Audit.
+20. **Bundle-Build und gelöschte Bundles** (Audit PR-412): trifft der Wechsel auf `processing` keine
+    Zeile mehr, wird nichts gebaut (wie „Bundle existiert nicht mehr“). Trifft das Schluss-UPDATE
+    (`ready`) keine Zeile – das Bundle ist während des Baus abgelaufen/gelöscht worden –, wird die
+    eben installierte ZIP wieder entfernt und die Aufgabe scheitert mit `DoesNotExist`
+    (`bundle_task::BUNDLE_GONE`); upstream meldet Erfolg und lässt die Datei liegen.
+21. **Links unterhalb des Medienordners** (Audit PR-123): eine Quelldatei, die ihren Medienordner
+    (Originale bzw. Archiv) über einen Link verlässt, wird nicht ins ZIP gepackt; der Build scheitert
+    mit `ValueError` „path of document N rejected“. Ein als Ganzes verlinkter Medienordner geht weiter.
+22. **Bundles per owner and bundle size bounded** (audit 2026-12 C): `create` refuses a new bundle
+    when the owner already has `MAX_LIVE_BUNDLES_PER_OWNER` = 20 bundles that are not expired
+    (400 `{"detail": "You already have 20 active share link bundles. Delete one or wait until one
+    expires before creating another."}`; checked before the insert, so two creates at the same moment
+    can end at 21). The build task sums the source file sizes (metadata) before the ZIP is written and
+    fails with `BundleTooLarge` above `PAPERRUST_BULK_DOWNLOAD_MAX_BYTES` (same setting and default,
+    8 GiB, `0` = none; public text "The documents of this bundle are larger than the bundle size
+    limit. ..."); a rebuild that fails this way keeps the previous ZIP like other failed rebuilds.
+    upstream has neither limit. Tests `bundles::tests::live_bundle_limit`,
+    `bundle_task::tests::source_byte_limit`.
+
+- **W14 `build_share_link_bundle` (Rust-Worker):** Ausnahmetypen wie Python für die üblichen Fälle
+  (`FileNotFoundError`, `PermissionError`); andere I/O-Fehler `OSError`, DB-Fehler `OperationalError`,
+  Rechteentzug `PermissionDenied`. Texte siehe 15. Kein Traceback im PaperlessTask.
 
 ## Paritäts-Stand
 

@@ -46,6 +46,10 @@ rand.workspace = true
 flate2.workspace = true
 # Fernet (AES-128-CBC) for --passphrase; version is already in Cargo.lock (CORE-REQUEST).
 aes.workspace = true
+# PR-415: MD5 only to verify checksums of exports from before the SHA-256 migration (importer).
+md-5.workspace = true
+# PR-141: `bundle_task::is_safe_slug` (share link / bundle slugs of an import)
+pl-fields-views.workspace = true
 
 # Trash cascade for `document_fuzzy_match --delete` (like bulk_edit/worker)
 pl-documents-write.workspace = true
@@ -56,6 +60,10 @@ bzip2.workspace = true
 xz2.workspace = true
 zstd.workspace = true
 
+# PR-310: termios (echo off) for the hidden password input of createsuperuser/changepassword
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [features]
 default = ["ai"]
 ai = ["dep:pl-ai"]
@@ -64,4 +72,3 @@ ai = ["dep:pl-ai"]
 tempfile.workspace = true
 sea-query.workspace = true
 sea-query-binder.workspace = true
-pl-fields-views.workspace = true

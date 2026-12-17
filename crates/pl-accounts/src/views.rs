@@ -75,6 +75,12 @@ pub async fn limit_or_429(ctx: &Ctx, action: &str) -> R<Option<Response>> {
     if !ctx.is_post() {
         return Ok(None);
     }
+    limit_any_method_or_429(ctx, action).await
+}
+
+/// [`limit_or_429`] for every method (PaperRust, DoS audit 2026-12: the social login callback is
+/// a GET that fetches provider documents).
+pub async fn limit_any_method_or_429(ctx: &Ctx, action: &str) -> R<Option<Response>> {
     let Some(ip) = ctx.client_ip()? else {
         return Ok(Some(crate::web::forbidden()));
     };
@@ -268,6 +274,12 @@ async fn mfa_view(ctx: &mut Ctx) -> R<Response> {
     if !flow::mfa_required(ctx, uid).await? {
         return Ok(redirect(&page::url(ctx, "account_login")));
     }
+    // PR-033: the password was changed (reset, profile) after the first factor was checked, so
+    // the parked login is void: start again at the first factor.
+    if !login.password_unchanged(&user, &ctx.s.secret_key) {
+        flow::clear_login(ctx);
+        return Ok(redirect(&page::url(ctx, "account_login")));
+    }
     if !matches!(ctx.method.as_str(), "GET" | "HEAD" | "POST") {
         return Ok(not_allowed("GET, POST, HEAD, OPTIONS"));
     }
@@ -302,7 +314,9 @@ async fn mfa_view(ctx: &mut Ctx) -> R<Response> {
 
 /// `BaseAuthenticateForm.clean_code`: limiting, TOTP (+ reuse lock), recovery codes.
 async fn clean_code(ctx: &mut Ctx, uid: i64, code: &str) -> R<Result<(i64, String), String>> {
-    let key = format!("mfa-auth-user-{uid}");
+    // Audit 2026-12 finding B: this per-user `5/300s/key` counter is the one budget that
+    // `/api/token/` and the device API consume as well (`pl_auth_api::mfa_budget`).
+    let key = pl_auth_api::mfa_budget::source_key(uid);
     let Some(ip) = ctx.client_ip()? else { return Err(Internal("Unable to determine client IP address".into())) };
     let subj = Subject { ip: Some(&ip), key: Some(&key), user_id: None };
     if ratelimit::consume(&ctx.cache, "login_failed", Settings::rate_limits("login_failed"), &subj, false)
@@ -356,8 +370,11 @@ async fn validate_recovery_code(ctx: &Ctx, id: i64, code: &str) -> R<bool> {
         }
         return Ok(false);
     }
-    let seed = data.get("seed").and_then(Value::as_str).unwrap_or("").to_string();
-    let mask = data.get("used_mask").and_then(Value::as_u64).unwrap_or(0);
+    // PR-362: a damaged record (no/short seed, no/invalid mask) never validates a code
+    let Some((seed, mask)) = recovery_state(&data) else {
+        tracing::warn!(target: "paperless.auth", authenticator = id, "recovery codes record is damaged; code rejected");
+        return Ok(false);
+    };
     for (i, c) in pl_auth_api::totp::generate_recovery_codes(&seed).iter().enumerate() {
         if mask & (1 << i) != 0 {
             continue;
@@ -372,4 +389,49 @@ async fn validate_recovery_code(ctx: &Ctx, id: i64, code: &str) -> R<bool> {
     Ok(false)
 }
 
+/// Seed and used-mask of a `recovery_codes` authenticator, or `None` when the record is not one
+/// that allauth/PaperRust writes: the seed is `secrets.token_hex(40)` (80 hex digits; at least 40
+/// are required here), the mask a non-negative integer with one bit per code.
+fn recovery_state(data: &Value) -> Option<(String, u64)> {
+    let seed = data.get("seed")?.as_str()?;
+    if seed.len() < 40 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mask = data.get("used_mask")?.as_u64()?;
+    if mask >> pl_auth_api::totp::RECOVERY_CODE_COUNT != 0 {
+        return None;
+    }
+    Some((seed.to_string(), mask))
+}
+
 use crate::social;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-362: missing, empty or malformed seeds and masks close the recovery check.
+    #[test]
+    fn recovery_state_fails_closed() {
+        let seed = pl_auth_api::totp::generate_recovery_seed();
+        assert_eq!(recovery_state(&json!({"seed": seed, "used_mask": 0})), Some((seed.clone(), 0)));
+        assert_eq!(recovery_state(&json!({"seed": seed, "used_mask": 5})), Some((seed.clone(), 5)));
+        for bad in [
+            json!({}),
+            json!({"used_mask": 0}),
+            json!({"seed": "", "used_mask": 0}),
+            json!({"seed": null, "used_mask": 0}),
+            json!({"seed": 12, "used_mask": 0}),
+            json!({"seed": "abc", "used_mask": 0}),
+            json!({"seed": "z".repeat(80), "used_mask": 0}),
+            json!({"seed": seed}),
+            json!({"seed": seed, "used_mask": null}),
+            json!({"seed": seed, "used_mask": -1}),
+            json!({"seed": seed, "used_mask": "0"}),
+            json!({"seed": seed, "used_mask": 1.5}),
+            json!({"seed": seed, "used_mask": 1u64 << pl_auth_api::totp::RECOVERY_CODE_COUNT}),
+        ] {
+            assert_eq!(recovery_state(&bad), None, "{bad}");
+        }
+    }
+}

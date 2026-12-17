@@ -18,6 +18,10 @@ const ZIP_FILECOUNT_LIMIT: usize = (1 << 16) - 1;
 const MAX_CENTRAL_DIR: u64 = 256 << 20;
 /// Smallest entry in the central directory (fixed part).
 const CD_ENTRY_MIN: u64 = 46;
+/// Most entries an archive may have (audit AUD-1e). The central directory may be 256 MiB, room for
+/// over five million entries, each a file to create on import; a real export holds a few files per
+/// document, so a million entries is far above any real export.
+pub const MAX_ENTRIES: usize = 1_000_000;
 /// Unzip limit without `PAPERRUST_IMPORT_MAX_UNZIPPED_BYTES`: 1 GiB + 100 × archive size.
 const UNZIP_BASE: u64 = 1 << 30;
 const UNZIP_RATIO: u64 = 100;
@@ -148,6 +152,13 @@ impl ZipWriter {
     /// without a level (preset 6).
     pub fn create(path: &Path, method: Method, level: Option<i32>, tz: chrono_tz::Tz) -> io::Result<ZipWriter> {
         let f = File::create(path)?;
+        Ok(ZipWriter { out: BufWriter::new(f), entries: Vec::new(), method, level, tz })
+    }
+
+    /// Like [`ZipWriter::create`], but fails if `path` already exists instead of truncating it
+    /// (temp files of the exporter, review finding 1).
+    pub fn create_new(path: &Path, method: Method, level: Option<i32>, tz: chrono_tz::Tz) -> io::Result<ZipWriter> {
+        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
         Ok(ZipWriter { out: BufWriter::new(f), entries: Vec::new(), method, level, tz })
     }
 
@@ -431,6 +442,11 @@ pub fn is_zipfile(path: &Path) -> bool {
 
 impl ZipReader {
     pub fn open(path: &Path) -> io::Result<ZipReader> {
+        Self::open_capped(path, MAX_ENTRIES)
+    }
+
+    /// [`ZipReader::open`] with an explicit entry cap (tests).
+    fn open_capped(path: &Path, max_entries: usize) -> io::Result<ZipReader> {
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "File is not a zip file");
@@ -475,6 +491,10 @@ impl ZipReader {
         if count > cd_size / CD_ENTRY_MIN {
             return Err(bad());
         }
+        let too_many = || io::Error::new(io::ErrorKind::InvalidData, format!("ZIP archive has more than {max_entries} entries"));
+        if count > max_entries as u64 {
+            return Err(too_many());
+        }
         file.seek(SeekFrom::Start(cd_off))?;
         let mut cd = vec![0u8; usize::try_from(cd_size).map_err(|_| bad())?];
         file.read_exact(&mut cd)?;
@@ -482,6 +502,10 @@ impl ZipReader {
         let mut entries = Vec::new();
         let mut p = 0usize;
         while p + 46 <= cd.len() && u32le(&cd, p) == 0x02014b50 {
+            // the end record's count may be capped at 0xFFFF or wrong: count what is really there
+            if entries.len() >= max_entries {
+                return Err(too_many());
+            }
             let flags = u16le(&cd, p + 8);
             let method = u16le(&cd, p + 10);
             let crc = u32le(&cd, p + 16);
@@ -553,20 +577,27 @@ impl ZipReader {
     /// Like [`ZipReader::extract_all`], sum of the unpacked sizes ≤ `max_total` (zip bombs,
     /// review M6). Each entry must yield exactly its stated size.
     pub fn extract_all_limited(&mut self, dir: &Path, max_total: u64) -> io::Result<()> {
+        self.extract_filtered(dir, max_total, &|_| true)
+    }
+
+    /// Like [`ZipReader::extract_all_limited`], but only the entries `keep(name)` accepts are
+    /// unpacked and counted against `max_total` (PR-427: a `--data-only` import reads the
+    /// manifests, not the whole media stock).
+    pub fn extract_filtered(&mut self, dir: &Path, max_total: u64, keep: &dyn Fn(&str) -> bool) -> io::Result<()> {
         let too_big = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("ZIP archive expands to more than {max_total} bytes (limit, see PAPERRUST_IMPORT_MAX_UNZIPPED_BYTES)"),
             )
         };
+        let entries: Vec<ReadEntry> = self.entries.iter().filter(|e| keep(&e.name)).cloned().collect();
         let mut total: u64 = 0;
-        for e in &self.entries {
+        for e in &entries {
             total = total.checked_add(e.file_size).ok_or_else(too_big)?;
         }
         if total > max_total {
             return Err(too_big());
         }
-        let entries = self.entries.clone();
         for e in entries {
             let Some(target) = sanitize_member(dir, &e.name) else { continue };
             if e.name.ends_with('/') {
@@ -586,7 +617,11 @@ impl ZipReader {
             self.file.seek(SeekFrom::Current(skip as i64))?;
             let limited = (&mut self.file).take(e.compress_size);
             let mut reader = decoder(limited, &e)?;
-            let mut out = BufWriter::new(File::create(&target)?);
+            // PR-425: owner-only from the start; a name used twice in the archive is replaced
+            if target.symlink_metadata().is_ok() {
+                std::fs::remove_file(&target)?;
+            }
+            let mut out = BufWriter::new(super::private::create_file(&target)?);
             let mut crc = flate2::Crc::new();
             let mut buf = vec![0u8; 1 << 16];
             let mut written: u64 = 0;
@@ -633,7 +668,9 @@ fn decoder<'a, R: Read + 'a>(mut r: R, e: &ReadEntry) -> io::Result<Box<dyn Read
             r.read_exact(&mut alone[..5])?;
             let size = if e.flags & 0x02 != 0 { u64::MAX } else { e.file_size };
             alone[5..].copy_from_slice(&size.to_le_bytes());
-            let stream = xz2::stream::Stream::new_lzma_decoder(u64::MAX).map_err(io::Error::other)?;
+            // The dictionary size comes from the archive: bound the decoder's memory instead of
+            // letting a crafted header ask for gigabytes (our writer uses preset 6, 8 MiB).
+            let stream = xz2::stream::Stream::new_lzma_decoder(LZMA_DECODER_MEMLIMIT).map_err(io::Error::other)?;
             Box::new(xz2::read::XzDecoder::new_stream(io::Cursor::new(alone).chain(r), stream))
         }
         ZIP_ZSTANDARD => Box::new(zstd::stream::read::Decoder::new(r)?),
@@ -643,6 +680,9 @@ fn decoder<'a, R: Read + 'a>(mut r: R, e: &ReadEntry) -> io::Result<Box<dyn Read
 
 /// `ZipFile._extract_member`: drive/absolute parts, remove `.`/`..`; on Windows
 /// replace invalid characters with `_`.
+/// Memory limit of the LZMA decoder for one ZIP entry (512 MiB; preset 9 needs about 65 MiB).
+const LZMA_DECODER_MEMLIMIT: u64 = 512 * 1024 * 1024;
+
 fn sanitize_member(dir: &Path, name: &str) -> Option<PathBuf> {
     let norm = name.replace('\\', "/");
     let mut out = dir.to_path_buf();
@@ -654,7 +694,8 @@ fn sanitize_member(dir: &Path, name: &str) -> Option<PathBuf> {
         }
         let clean: String = if cfg!(windows) {
             let s: String = part.chars().map(|c| if ":<>|\"?*".contains(c) { '_' } else { c }).collect();
-            s.trim_end_matches('.').to_string()
+            // Win32 drops trailing dots and spaces of a component, so ".. " would become "..".
+            s.trim_end_matches(['.', ' ']).to_string()
         } else {
             part.to_string()
         };
@@ -672,9 +713,29 @@ fn cp437(b: u8) -> char {
     if b < 0x80 { b as char } else { HI.chars().nth(usize::from(b - 0x80)).unwrap_or('?') }
 }
 
+/// Entries a `--data-only` import needs from a ZIP export (PR-427): the manifests (main and
+/// split parts), the metadata and the PaperRust extras – no originals, archives or thumbnails.
+pub fn is_data_entry(name: &str) -> bool {
+    let norm = name.replace('\\', "/");
+    let base = norm.rsplit('/').next().unwrap_or_default();
+    matches!(base, "manifest.json" | "metadata.json" | "version.json" | super::extras::FILE_NAME) || base.ends_with("-manifest.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_with_trailing_space_cannot_climb() {
+        let dir = Path::new("target-dir");
+        // ".. " is a plain name on Unix; on Windows it must not survive as a parent reference.
+        let out = sanitize_member(dir, ".. /.. ./x.txt").unwrap();
+        assert!(out.starts_with(dir));
+        if cfg!(windows) {
+            assert_eq!(out, dir.join("x.txt"));
+        }
+        assert!(out.components().all(|c| !matches!(c, std::path::Component::ParentDir)));
+    }
 
     #[test]
     fn all_methods_round_trip() {
@@ -800,6 +861,23 @@ mod tests {
         assert!(!is_zipfile(&p));
     }
 
+    /// AUD-1e: an archive with more entries than the cap is refused before anything is unpacked;
+    /// the cap counts the real central directory entries, not the declared number.
+    #[test]
+    fn entry_count_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let zpath = dir.path().join("many.zip");
+        let mut w = ZipWriter::create(&zpath, Method::Stored, None, chrono_tz::UTC).unwrap();
+        for i in 0..3 {
+            w.write_bytes(&format!("f{i}.txt"), b"x").unwrap();
+        }
+        w.finish().unwrap();
+        assert_eq!(ZipReader::open_capped(&zpath, 3).unwrap().entries.len(), 3);
+        let e = ZipReader::open_capped(&zpath, 2).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("more than 2 entries"), "{e}");
+        assert!(MAX_ENTRIES as u64 <= MAX_CENTRAL_DIR / CD_ENTRY_MIN);
+    }
+
     #[test]
     fn unzip_limit_and_declared_size_enforced() {
         let dir = tempfile::tempdir().unwrap();
@@ -821,5 +899,30 @@ mod tests {
         r.entries[0].file_size = 2 << 20;
         let e = r.extract_all_limited(&dir.path().join("o4"), 1 << 30).unwrap_err();
         assert!(e.to_string().contains("truncated"), "{e}");
+    }
+
+    /// PR-427: with a filter only the selected entries are written and counted against the limit.
+    #[test]
+    fn filtered_extraction_skips_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let zp = dir.path().join("e.zip");
+        let mut w = ZipWriter::create_new(&zp, Method::Stored, None, chrono_tz::UTC).unwrap();
+        w.write_bytes("manifest.json", b"[]").unwrap();
+        w.write_bytes("metadata.json", b"{}").unwrap();
+        w.write_bytes("json/a-manifest.json", b"[]").unwrap();
+        w.write_bytes("originals/a.pdf", &[7u8; 50_000]).unwrap();
+        w.write_bytes("thumbnails/a-thumbnail.webp", &[8u8; 50_000]).unwrap();
+        w.finish().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut r = ZipReader::open(&zp).unwrap();
+        // the limit is far below the media size: only the data entries count
+        r.extract_filtered(&out, 1000, &is_data_entry).unwrap();
+        assert!(out.join("manifest.json").is_file() && out.join("metadata.json").is_file());
+        assert!(out.join("json").join("a-manifest.json").is_file());
+        assert!(!out.join("originals").exists() && !out.join("thumbnails").exists());
+        assert!(r.extract_all_limited(&dir.path().join("all"), 1000).is_err());
+        assert!(is_data_entry("paperrust-extras.json") && is_data_entry("version.json"));
+        assert!(!is_data_entry("originals/x.pdf") && !is_data_entry("x-archive.pdf") && !is_data_entry("json/"));
     }
 }

@@ -10,8 +10,8 @@
 
 use std::path::Path;
 
-use crate::limits::TextSink;
-use crate::{DocumentParser, MetadataEntry, ParseContext, ParsedDocument, Result, read_limited};
+use crate::limits::{TextSink, Truncation};
+use crate::{DocumentParser, MetadataEntry, ParseContext, ParseError, ParsedDocument, Result, read_limited};
 
 const BLOCK: &[&str] = &[
     "p",
@@ -118,24 +118,58 @@ fn decode_entity(s: &str) -> Option<(String, usize)> {
 
 /// Text with decoded character references.
 pub fn decode_entities(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    decode_entities_capped(s, usize::MAX).0
+}
+
+/// [`decode_entities`] that stops once `max` bytes are decoded (cut at a character boundary).
+/// Returns the text and whether it was cut. The buffer never grows beyond `max` (PR-451).
+fn decode_entities_capped(s: &str, max: usize) -> (String, bool) {
+    let mut out = String::with_capacity(s.len().min(max));
+    // appends what still fits; `false` when the piece had to be cut
+    fn put(out: &mut String, piece: &str, max: usize) -> bool {
+        let room = max.saturating_sub(out.len());
+        if piece.len() <= room {
+            out.push_str(piece);
+            return true;
+        }
+        let mut cut = room;
+        while cut > 0 && !piece.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.push_str(&piece[..cut]);
+        false
+    }
     let mut rest = s;
     while let Some(p) = rest.find('&') {
-        out.push_str(&rest[..p]);
+        if !put(&mut out, &rest[..p], max) {
+            return (out, true);
+        }
         let after = &rest[p + 1..];
         match decode_entity(after) {
             Some((t, n)) => {
-                out.push_str(&t);
+                if !put(&mut out, &t, max) {
+                    return (out, true);
+                }
                 rest = &after[n..];
             }
             None => {
-                out.push('&');
+                if !put(&mut out, "&", max) {
+                    return (out, true);
+                }
                 rest = after;
             }
         }
     }
-    out.push_str(rest);
-    out
+    let complete = put(&mut out, rest, max);
+    (out, !complete)
+}
+
+/// Title text collected by [`walk`], bounded by the text budget.
+struct Title {
+    text: String,
+    /// the decoded title was longer than `max` bytes and was cut
+    cut: bool,
+    max: usize,
 }
 
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
@@ -183,17 +217,82 @@ impl Out {
         }
         Ok(())
     }
+
+    /// [`Out::text`] for markup text with character references. The text is decoded piece by
+    /// piece straight into the bounded sink: no intermediate copy of the whole run, and decoding
+    /// stops as soon as the sink is full (PR-451). Same output as decoding first.
+    fn text_decoded(&mut self, t: &str, pre: bool) -> Result<()> {
+        let mut rest = t;
+        while let Some(p) = rest.find('&') {
+            if p > 0 {
+                self.text(&rest[..p], pre)?;
+            }
+            let after = &rest[p + 1..];
+            match decode_entity(after) {
+                Some((d, n)) => {
+                    if !d.is_empty() {
+                        self.text(&d, pre)?;
+                    }
+                    rest = &after[n..];
+                }
+                None => {
+                    self.text("&", pre)?;
+                    rest = after;
+                }
+            }
+        }
+        if !rest.is_empty() {
+            self.text(rest, pre)?;
+        }
+        Ok(())
+    }
 }
 
 /// HTML → text. Malformed markup is tolerated (like TagSoup in Tika).
+///
+/// Fails with [`ParseError::LimitExceeded`] when the text exceeds `max_chars`; see
+/// [`html_to_text_report`] for keeping the part read so far.
 pub fn html_to_text(html: &str, max_chars: usize) -> Result<String> {
+    let (text, truncated) = html_to_text_report(html, max_chars)?;
+    match truncated {
+        Some(_) => Err(ParseError::LimitExceeded(format!("extracted text > {max_chars} bytes"))),
+        None => Ok(text),
+    }
+}
+
+/// [`html_to_text`] that keeps the text read so far when `max_chars` is reached and reports
+/// that as [`Truncation::Text`] (PaperRust: "some text beats no document", never silently).
+pub fn html_to_text_report(html: &str, max_chars: usize) -> Result<(String, Option<Truncation>)> {
     let mut out = Out { sink: TextSink::new(max_chars), at_line_start: true, pending_space: false };
-    let mut title = String::new();
+    let mut title = Title { text: String::new(), cut: false, max: max_chars };
     let mut body = Out { sink: TextSink::new(max_chars), at_line_start: true, pending_space: false };
+    let walked = walk(html, &mut body, &mut title);
+    let mut truncated = body.sink.truncation(walked)?;
+    if title.cut && truncated.is_none() {
+        let t = Truncation::Text { limit: max_chars };
+        tracing::warn!(target: "paperless.parsers.utils", "Extracted text is incomplete: {t}");
+        truncated = Some(t);
+    }
+    let title = crate::pystr::py_strip(&title.text).to_owned();
+    let mut assemble = || -> Result<()> {
+        if !title.is_empty() {
+            out.sink.push_str(&title)?;
+            out.newline()?;
+        }
+        out.sink.push_str(&body.sink.buf)
+    };
+    let assembled = assemble();
+    if let Some(t) = out.sink.truncation(assembled)? {
+        truncated = Some(t);
+    }
+    Ok((out.sink.buf, truncated))
+}
+
+/// Walks the markup: the title into `title`, the visible text into `body`.
+fn walk(s: &str, body: &mut Out, title: &mut Title) -> Result<()> {
     let mut pre_depth = 0usize;
     let mut in_head = false;
     let mut i = 0usize;
-    let s = html;
     let b = s.as_bytes();
     while i < b.len() {
         if b[i] == b'<' {
@@ -267,8 +366,11 @@ pub fn html_to_text(html: &str, max_chars: usize) -> Result<String> {
                 "title" => {
                     let after = &s[i..];
                     let end = find_ci(after, "</title").unwrap_or(after.len());
-                    if title.is_empty() {
-                        title = crate::pystr::collapse_whitespace(&decode_entities(&after[..end]));
+                    if title.text.is_empty() {
+                        // decoded and collapsed inside the text budget (PR-451)
+                        let (decoded, cut) = decode_entities_capped(&after[..end], title.max);
+                        title.text = crate::pystr::collapse_whitespace(&decoded);
+                        title.cut = cut;
                     }
                     i += end;
                     continue;
@@ -290,18 +392,11 @@ pub fn html_to_text(html: &str, max_chars: usize) -> Result<String> {
         // Text up to the next '<'
         let next = s[i..].find('<').map(|p| p + i).unwrap_or(s.len());
         if !in_head {
-            let t = decode_entities(&s[i..next]);
-            body.text(&t, pre_depth > 0)?;
+            body.text_decoded(&s[i..next], pre_depth > 0)?;
         }
         i = next;
     }
-    let title = crate::pystr::py_strip(&title).to_owned();
-    if !title.is_empty() {
-        out.sink.push_str(&title)?;
-        out.newline()?;
-    }
-    out.sink.push_str(&body.sink.buf)?;
-    Ok(out.sink.buf)
+    Ok(())
 }
 
 /// Extension: `text/html` as a document (upstream: not supported → "Unsupported mime type").
@@ -332,8 +427,13 @@ impl DocumentParser for HtmlDocumentParser {
     fn parse(&self, path: &Path, _m: &str, ctx: &ParseContext) -> Result<ParsedDocument> {
         let raw = read_limited(path, &ctx.limits)?;
         let html = crate::text::decode_text_bytes(&raw);
-        let text = html_to_text(&html, ctx.limits.max_text_chars)?;
-        Ok(ParsedDocument { text: crate::pystr::py_strip(&text).to_owned(), date: None, archive_path: None })
+        let (text, truncated) = html_to_text_report(&html, ctx.limits.max_text_chars)?;
+        Ok(ParsedDocument {
+            text: crate::pystr::py_strip(&text).to_owned(),
+            date: None,
+            archive_path: None,
+            truncated: truncated.into_iter().collect(),
+        })
     }
     fn page_count(&self, _p: &Path, _m: &str, _c: &ParseContext) -> Option<u32> {
         None
@@ -361,5 +461,62 @@ mod tests {
         let t = html_to_text("a < b <p class=\"x>y\">c", 1000).unwrap();
         assert_eq!(t, "a < b\nc");
         assert!(html_to_text("<p>xxxxxxxxxx</p>", 4).is_err());
+    }
+
+    #[test]
+    fn text_size_limit_keeps_prefix_and_reports_truncation() {
+        let h = "<title>T</title><p>Hallo Welt \u{e4}\u{f6}\u{fc} und noch viel mehr</p>";
+        let (t, tr) = html_to_text_report(h, 1 << 20).unwrap();
+        assert_eq!(t, "T\nHallo Welt \u{e4}\u{f6}\u{fc} und noch viel mehr\n");
+        assert_eq!(tr, None, "complete text: nothing reported");
+        // 15 bytes end inside the 2-byte "\u{f6}": cut at the character boundary before it
+        let (t, tr) = html_to_text_report(h, 15).unwrap();
+        assert_eq!(t, "T\nHallo Welt \u{e4}");
+        assert_eq!(tr, Some(Truncation::Text { limit: 15 }));
+        // the strict variant still fails
+        assert!(matches!(html_to_text(h, 15), Err(ParseError::LimitExceeded(_))));
+    }
+
+    /// PR-451: a long title and one long run of text are decoded inside the budget; the kept
+    /// prefix is the same as with unbounded decoding, and the cut is reported.
+    #[test]
+    fn long_title_and_text_run_are_bounded() {
+        let run = "x&amp;y &lt;z&gt;  w&#252;\n".repeat(2000);
+        let h = format!("<title>{}</title><p>{run}</p><pre>{run}</pre>", "T&amp;t ".repeat(2000));
+        let (full, tr) = html_to_text_report(&h, 1 << 22).unwrap();
+        assert_eq!(tr, None);
+        assert!(full.starts_with("T&t T&t "), "{}", &full[..20]);
+        assert!(full.contains("\nx&y <z> w\u{fc} x&y <z> w\u{fc} x&y"), "collapsed text run");
+        assert!(full.contains("x&y <z>  w\u{fc}\nx&y"), "pre keeps whitespace");
+        for limit in [10usize, 100, 5000, 20_000, 50_000] {
+            let (t, tr) = html_to_text_report(&h, limit).unwrap();
+            assert_eq!(tr, Some(Truncation::Text { limit }));
+            assert!(t.len() <= limit);
+            // the title is stripped after the cut, so only compare where the cut is in the body
+            if limit > 20_000 {
+                assert_eq!(t, &full[..t.len()], "{limit}");
+                assert!(t.len() + 4 > limit);
+            }
+        }
+        let (d, cut) = decode_entities_capped("ab&amp;&uuml;cd", 4);
+        assert_eq!((d.as_str(), cut), ("ab&", true), "cut before the 2-byte character");
+        assert_eq!(decode_entities_capped("ab&amp;", 3), ("ab&".to_string(), false));
+        assert_eq!(decode_entities("a &foo; &amp b"), "a &foo; & b");
+    }
+
+    #[test]
+    fn html_parser_sets_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.html");
+        std::fs::write(&p, "<p>eins zwei drei vier</p>").unwrap();
+        let mut ctx = ParseContext::default();
+        let full = HtmlDocumentParser.parse(&p, "text/html", &ctx).unwrap();
+        assert!(full.truncated.is_empty());
+        assert_eq!(full.truncation_message(), None);
+        ctx.limits.max_text_chars = 9;
+        let d = HtmlDocumentParser.parse(&p, "text/html", &ctx).unwrap();
+        assert_eq!(d.text, "eins zwei");
+        assert_eq!(d.truncated, vec![Truncation::Text { limit: 9 }]);
+        assert!(d.truncation_message().is_some_and(|m| m.contains("text size limit (9 bytes)")));
     }
 }

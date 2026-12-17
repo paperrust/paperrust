@@ -63,7 +63,7 @@ pub async fn view_grantees(conn: &mut PgConnection, document_id: i64) -> Result<
              WHERE o.object_pk = $1 AND p.codename = 'view_document' \
                AND c.app_label = 'documents' AND c.model = 'document' ORDER BY 1"
         );
-        let ids: Vec<i32> = sqlx::query_scalar(&sql).bind(document_id.to_string()).fetch_all(&mut *conn).await?;
+        let ids: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(document_id.to_string()).fetch_all(&mut *conn).await?;
         out.push(ids.into_iter().map(i64::from).collect::<Vec<_>>());
     }
     let groups = out.pop().unwrap_or_default();

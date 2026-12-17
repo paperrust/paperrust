@@ -13,6 +13,8 @@ einem Crate zu. Regeln:
   grobe crate-weite Zuordnung aus `docs/ARCHITECTURE.md` und wird durch feinere Zeilen ergänzt
   (nicht löschen – sie fängt neue Dateien auf).
 - Nicht zugeordnete geänderte Dateien meldet `upstream-diff.sh` separat.
+- Crates ohne upstream-Quelle stehen im Abschnitt „Eigene Erweiterungen ohne upstream-Quelle“
+  (Spalte *Python* ohne Backtick-Muster, damit nichts zugeordnet wird).
 
 ## pl-core
 
@@ -110,6 +112,118 @@ einem Crate zu. Regeln:
 | Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
 |---|---|---|---|
 | pl-mail | - | `src/paperless_mail/**` | - |
+
+## Weitere portierte Crates (crate-weite Zuordnung)
+
+Grobe Zuordnung aus den upstream-Verweisen im Quelltext der Crates (Kopfkommentare
+`upstream: …@v3.4.2`); alle genannten Pfade existieren in `upstream/` v3.4.2. Feinere Zeilen je
+Modul und Routen-ids ergänzt die jeweilige Crate.
+
+### pl-accounts
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-accounts | - | `src/paperless/adapter.py`, `src/paperless/urls.py`, `src/paperless/views.py`, `src/paperless/signals.py`, `src/paperless/auth.py`, `src/paperless/middleware.py`, `src/paperless/settings/__init__.py`, `src/paperless/settings/custom.py`, `src/documents/context_processors.py` | - |
+
+### pl-ai
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-ai | - | `src/paperless_ai/**`, `src/documents/workflows/ai.py`, `src/documents/views.py`, `src/documents/tasks.py`, `src/documents/caching.py`, `src/paperless/config.py`, `src/paperless/network.py` | - |
+
+### pl-classifier
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-classifier | - | `src/documents/classifier.py`, `src/documents/_snowball_stopwords.py`, `src/documents/tasks.py` | - |
+
+### pl-cli
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-cli | - | `src/documents/management/commands/**`, `src/paperless_mail/management/commands/**`, `src/documents/export/**`, `src/documents/sanity_checker.py`, `src/paperless/checks.py`, `src/documents/tasks.py` | - |
+
+### pl-consumer
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-consumer | - | `src/documents/consumer.py`, `src/documents/barcodes.py`, `src/documents/double_sided.py`, `src/documents/data_models.py`, `src/documents/tasks.py`, `src/documents/signals/handlers.py`, `src/documents/file_handling.py`, `src/documents/management/commands/document_consumer.py`, `src/paperless/parsers/registry.py` | - |
+
+### pl-dbmigrate
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-dbmigrate | - | `src/documents/models.py`, `src/documents/sanity_checker.py`, `src/documents/management/commands/document_exporter.py`, `src/paperless/settings/custom.py` | - |
+
+### pl-indexer
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-indexer | - | `src/documents/search/**`, `src/documents/versioning.py`, `src/documents/management/commands/document_index.py`, `src/documents/tasks.py` | - |
+
+### pl-matching
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-matching | - | `src/documents/matching.py`, `src/documents/regex.py`, `src/documents/plugins/date_parsing/**`, `src/paperless/utils.py` | - |
+
+### pl-ocr
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-ocr | - | `src/paperless/parsers/tesseract.py`, `src/paperless/parsers/remote.py`, `src/paperless/parsers/utils.py`, `src/documents/parsers.py`, `src/paperless/settings/parsers.py`, `src/paperless/config.py`, `src/paperless/models.py` | - |
+
+### pl-parsers
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-parsers | - | `src/paperless/parsers/**`, `src/documents/parsers.py` | - |
+
+### pl-pdfops
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-pdfops | - | `src/documents/pdf_ops.py`, `src/documents/bulk_edit.py`, `src/documents/barcodes.py`, `src/documents/double_sided.py`, `src/documents/converters.py`, `src/documents/utils.py` | - |
+
+### pl-queue
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-queue | - | `src/documents/tasks.py`, `src/paperless_mail/tasks.py`, `src/paperless/celery.py`, `src/paperless/settings/__init__.py`, `src/paperless/settings/custom.py`, `src/documents/plugins/helpers.py`, `src/paperless/consumers.py` | - |
+
+### pl-settings
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-settings | - | `src/paperless/config.py`, `src/paperless/models.py`, `src/paperless/serialisers.py`, `src/paperless/validators.py` | - |
+
+### pl-templating
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-templating | - | `src/documents/templating/**`, `src/documents/file_handling.py` | - |
+
+## Eigene Erweiterungen ohne upstream-Quelle
+
+Diese Crates sind PaperRust-eigen und haben kein upstream-Gegenstück; `upstream-diff.sh` ordnet
+ihnen deshalb nie eine geänderte Datei zu (die Spalte *Python* enthält absichtlich kein Muster).
+Einzelne Stellen lehnen sich an upstream an und sind dort im Kopfkommentar genannt.
+
+| Crate | Rust-Modul | Python (upstream v3.4.2) | Routen |
+|---|---|---|---|
+| pl-api-v2 | - | – (eigen: API v2 unter /rs/api/v2/) | - |
+| pl-automation | - | – (eigen: Bereich Automatik) | - |
+| pl-domain | - | – (eigen: Domänenkern der API v2) | - |
+| pl-envlive | - | – (eigen: Einstellungs-Overlay) | - |
+| pl-guard | - | – (eigen: Ransomware-Schutz, Backups) | - |
+| pl-labels | - | – (eigen: ASN-Etiketten; gelesen werden sie über pl-pdfops) | - |
+| pl-pdftools | - | – (eigen: PDF-Werkzeuge in einem Kindprozess) | - |
+| pl-ppocr | - | – (eigen: PP-OCR-Texterkennung) | - |
+| pl-scan | - | – (eigen: Scanner-Anbindung eSCL/AirScan) | - |
+| pl-store | - | – (eigen: Datenzugriff der API v2 auf die upstream-Tabellen, siehe Abschnitt Schema) | - |
+| pl-sync | - | – (eigen: Änderungserfassung für den Abgleich) | - |
+| pl-sync-client | - | – (eigen: Abgleich-Client der Desktop-App) | - |
+| pl-timeline | - | – (eigen: Fristen und Zeitleiste) | - |
 
 ## Schema (alle Crates)
 

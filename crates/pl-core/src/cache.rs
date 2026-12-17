@@ -12,9 +12,10 @@
 //!   `allauth:rl:*`, [`is_guarded_key`]) **always** live in the shared table
 //!   `paperrust_cache` – as in ngx, where Redis is shared by all processes, so that separate
 //!   HTTP/worker processes see the same locks. If the table is missing, it is created with the
-//!   (idempotent) migration; if that is not possible (permissions), the keys stay in process memory
-//!   with a warning in the log, there in an area without LRU eviction (see
-//!   [`LocalCache`]).
+//!   (idempotent) migration; if the role may not create it, the keys stay in process memory
+//!   with a warning in the log, there in an area without LRU eviction (see [`LocalCache`]), and
+//!   the table is looked for again every [`GUARD_TABLE_RETRY`]. Any other failure of the creation
+//!   is an error for that access and is not remembered (PR-071).
 //! * [`Backend::Postgres`] (`PAPERRUST_CACHE=postgres`): table `paperrust_cache` (UNLOGGED),
 //!   shared by all processes of the same installation. Required in **multi-process operation** (HTTP
 //!   process and worker separate, several instances behind a load balancer): otherwise the
@@ -26,7 +27,7 @@
 //! Django); the prefix is set by [`DjangoCache`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -172,8 +173,14 @@ impl LocalInner {
 /// Key prefixes (without `KEY_PREFIX:1:`) whose entries are locks/throttles and therefore are
 /// **not** subject to LRU eviction (security review final M1): TOTP replay lock
 /// (allauth `_mark_code_used`), DRF throttles (`throttle_<scope>_<ident>`), allauth rate limits
-/// including `cache_lock` (`allauth:rl:…`, `…:lock`).
-pub const GUARDED_KEY_PREFIXES: &[&str] = &["allauth.mfa.totp.used", "throttle_", "allauth:rl:"];
+/// including `cache_lock` (`allauth:rl:…`, `…:lock`), and one-time markers of PaperRust itself
+/// (`paperrust:once:…`, e.g. the replay marker of an OIDC token id – PR-384).
+pub const GUARDED_KEY_PREFIXES: &[&str] = &["allauth.mfa.totp.used", "throttle_", "allauth:rl:", GUARDED_ONCE_PREFIX];
+
+/// Guarded prefix for one-time markers that are not rate limits (replay protection such as a
+/// consumed OIDC `jti`): `paperrust:once:<purpose>:<digest>`. Same guarantees as the other
+/// [`GUARDED_KEY_PREFIXES`] (shared table, no eviction).
+pub const GUARDED_ONCE_PREFIX: &str = "paperrust:once:";
 
 /// Hard upper limit of the protected area. Entries are small (key + short pickle list,
 /// roughly 200–400 bytes), so 100,000 entries are a few tens of MiB. On overflow it **throttles**
@@ -186,6 +193,30 @@ pub const GUARDED_MAX_ENTRIES: usize = 100_000;
 pub fn is_guarded_key(full_key: &str) -> bool {
     let guarded = |k: &str| GUARDED_KEY_PREFIXES.iter().any(|p| k.starts_with(p));
     guarded(full_key) || full_key.match_indices(":1:").any(|(i, _)| guarded(&full_key[i + 3..]))
+}
+
+/// Longest protected-area key (in bytes) that is stored as is. Longer keys are replaced by
+/// [`bounded_key`] (security audit 2026-12, finding A): no caller can make the protected area
+/// (which never evicts) hold huge keys.
+pub const GUARDED_MAX_KEY_LEN: usize = 200;
+
+/// Readable part kept in front of the digest of an overlong protected key.
+const GUARDED_KEY_KEEP: usize = 96;
+
+/// Storage key for `full_key`: unchanged unless it is a protected key ([`is_guarded_key`])
+/// longer than [`GUARDED_MAX_KEY_LEN`] bytes; then `<first 96 bytes>:sha256:<hex digest of the
+/// whole key>`. The result is itself short and still guarded, so applying it twice changes nothing.
+pub fn bounded_key(full_key: &str) -> std::borrow::Cow<'_, str> {
+    use sha2::{Digest, Sha256};
+    if full_key.len() <= GUARDED_MAX_KEY_LEN || !is_guarded_key(full_key) {
+        return std::borrow::Cow::Borrowed(full_key);
+    }
+    let mut cut = GUARDED_KEY_KEEP.min(full_key.len());
+    while !full_key.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let digest: String = Sha256::digest(full_key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    std::borrow::Cow::Owned(format!("{}:sha256:{digest}", &full_key[..cut]))
 }
 
 struct GEntry {
@@ -287,9 +318,25 @@ impl Default for LocalCache {
     }
 }
 
-/// `get_backend_timeout`: `None` = never, `0` = immediately expired.
+/// Longest lifetime either backend stores (about 100 years). Larger timeouts – e.g. an absurd
+/// `exp`/`expires_in` of an identity provider – are clamped to it instead of overflowing
+/// `Instant + Duration` (panic) or `make_interval` (PR-072).
+pub const MAX_TIMEOUT_SECS: u64 = 3_153_600_000;
+
+/// `get_backend_timeout`: `None` = never, `0` = immediately expired. Checked arithmetic: the
+/// timeout is clamped to [`MAX_TIMEOUT_SECS`]; if even that is not representable on this
+/// platform, the longest representable span is used (never a panic).
 fn expiry(now: Instant, timeout: Option<u64>) -> Option<Instant> {
-    timeout.map(|t| if t == 0 { now } else { now + Duration::from_secs(t) })
+    timeout.map(|t| {
+        let mut secs = t.min(MAX_TIMEOUT_SECS);
+        while secs > 0 {
+            if let Some(at) = now.checked_add(Duration::from_secs(secs)) {
+                return at;
+            }
+            secs /= 2;
+        }
+        now
+    })
 }
 
 fn guarded_full(max: usize) {
@@ -325,6 +372,8 @@ impl LocalCache {
 
     /// `get`: expired → delete, otherwise move to the back of the LRU.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        let key = bounded_key(key);
+        let key = key.as_ref();
         let now = Instant::now();
         let (mut g, guarded) = self.lock_for(key, now);
         if guarded {
@@ -341,6 +390,8 @@ impl LocalCache {
 
     /// `set`. Protected area full and key new → not stored (warning).
     pub fn set(&self, key: &str, value: &[u8], timeout: Option<u64>) {
+        let key = bounded_key(key);
+        let key = key.as_ref();
         let now = Instant::now();
         let (m, c, gm) = (self.max_entries, self.cull_frequency, self.guarded_max);
         let (mut g, guarded) = self.lock_for(key, now);
@@ -356,6 +407,8 @@ impl LocalCache {
     /// `add`: only if absent or expired. Protected area full → `false`
     /// (fail-closed: TOTP code counts as used, lock as taken).
     pub fn add(&self, key: &str, value: &[u8], timeout: Option<u64>) -> bool {
+        let key = bounded_key(key);
+        let key = key.as_ref();
         let now = Instant::now();
         let (m, c, gm) = (self.max_entries, self.cull_frequency, self.guarded_max);
         let (mut g, guarded) = self.lock_for(key, now);
@@ -378,6 +431,8 @@ impl LocalCache {
 
     /// `touch`.
     pub fn touch(&self, key: &str, timeout: Option<u64>) -> bool {
+        let key = bounded_key(key);
+        let key = key.as_ref();
         let now = Instant::now();
         let (mut g, guarded) = self.lock_for(key, now);
         if guarded {
@@ -398,6 +453,8 @@ impl LocalCache {
 
     /// `delete` (like `LocMemCache._delete`: present – even expired – → `true`).
     pub fn delete(&self, key: &str) -> bool {
+        let key = bounded_key(key);
+        let key = key.as_ref();
         let mut g = self.lock();
         if is_guarded_key(key) { g.guarded.remove(key) } else { g.lru.remove(key) }
     }
@@ -405,6 +462,8 @@ impl LocalCache {
     /// `incr`: missing/expired → `None` (Django: `ValueError`). Values as digits (like
     /// `RedisSerializer` for `int`).
     pub fn incr(&self, key: &str, delta: i64) -> Option<Result<i64, String>> {
+        let key = bounded_key(key);
+        let key = key.as_ref();
         let now = Instant::now();
         let (mut g, guarded) = self.lock_for(key, now);
         let cur = if guarded {
@@ -439,6 +498,8 @@ impl LocalCache {
     /// Compare and set in one step (`expected = None`: key must not exist).
     /// Protected area full and key new → `false` (callers throttle).
     pub fn compare_and_set(&self, key: &str, expected: Option<&[u8]>, new: &[u8], timeout: Option<u64>) -> bool {
+        let key = bounded_key(key);
+        let key = key.as_ref();
         let now = Instant::now();
         let (m, c, gm) = (self.max_entries, self.cull_frequency, self.guarded_max);
         let (mut g, guarded) = self.lock_for(key, now);
@@ -499,20 +560,60 @@ const PG_LIVE: &str = "(expires IS NULL OR expires > now())";
 
 fn pg_timeout(timeout: Option<u64>) -> Option<i64> {
     // make_interval(secs) is double precision; limit very large values (~100 years)
-    timeout.map(|t| i64::try_from(t).unwrap_or(i64::MAX).min(3_153_600_000))
+    timeout.map(|t| i64::try_from(t.min(MAX_TIMEOUT_SECS)).unwrap_or(i64::MAX))
+}
+
+/// How long protected keys stay in process memory after the shared table could not be created
+/// for lack of permissions, before the table is looked for again (PR-071).
+pub const GUARD_TABLE_RETRY: Duration = Duration::from_secs(60);
+
+/// Milliseconds since the first call in this process (monotonic).
+fn process_millis() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// PostgreSQL refuses the statement for this role/session for good: `insufficient_privilege`
+/// (42501) or `read_only_sql_transaction` (25006, e.g. a standby).
+fn is_not_permitted(e: &sqlx::Error) -> bool {
+    e.as_database_error().and_then(|d| d.code()).is_some_and(|c| c == "42501" || c == "25006")
 }
 
 /// State of the shared table for protected keys with the local backend (gap S4).
+///
+/// PR-071: a failed creation is never remembered for the lifetime of the process. Lack of
+/// permissions keeps the keys local only for [`GUARD_TABLE_RETRY`], then the table is looked for
+/// again (somebody may have run the migration meanwhile); any other failure is returned to the
+/// caller as an error (fail-closed) and nothing is remembered.
 #[derive(Debug, Default)]
-pub struct GuardTable(AtomicU8);
+pub struct GuardTable(AtomicU8, AtomicU64);
 
 impl GuardTable {
     const SHARED: u8 = 1;
     const LOCAL: u8 = 2;
+    /// Local until the time in the second field ([`process_millis`]), then check again.
+    const LOCAL_RETRY: u8 = 3;
 
     /// Keep protected keys in process memory (table not usable, unit tests without DB).
     pub fn set_local(&self) {
         self.0.store(Self::LOCAL, Ordering::Relaxed);
+    }
+
+    /// Keep protected keys local until `now_ms + retry`, then look for the table again.
+    fn defer_local(&self, now_ms: u64, retry: Duration) {
+        let until = now_ms.saturating_add(u64::try_from(retry.as_millis()).unwrap_or(u64::MAX));
+        self.1.store(until, Ordering::Relaxed);
+        self.0.store(Self::LOCAL_RETRY, Ordering::Relaxed);
+    }
+
+    /// Backend already decided for protected keys at `now_ms`; `None` = (re)check the table.
+    fn decided(&self, now_ms: u64) -> Option<Backend> {
+        match self.0.load(Ordering::Relaxed) {
+            Self::SHARED => Some(Backend::Postgres),
+            Self::LOCAL => Some(Backend::Local),
+            Self::LOCAL_RETRY if now_ms < self.1.load(Ordering::Relaxed) => Some(Backend::Local),
+            _ => None,
+        }
     }
 }
 
@@ -536,9 +637,14 @@ impl<'a> DjangoCache<'a> {
         self.backend == Backend::Postgres
     }
 
-    /// Full key (`make_key`).
+    /// Full key (`make_key`); an overlong protected key is shortened by [`bounded_key`] so that
+    /// both backends (process memory and `paperrust_cache`) store the same short key.
     pub fn key(&self, key: &str) -> String {
-        make_key(KEY_PREFIX, key)
+        let full = make_key(KEY_PREFIX, key);
+        match bounded_key(&full) {
+            std::borrow::Cow::Borrowed(_) => full,
+            std::borrow::Cow::Owned(short) => short,
+        }
     }
 
     /// The process-local cache (only in use for [`Backend::Local`]).
@@ -548,29 +654,43 @@ impl<'a> DjangoCache<'a> {
 
     /// Backend for a full key: protected keys ([`is_guarded_key`]) go to `paperrust_cache` even with the
     /// local backend (S4). The table is checked on first access and created if
-    /// needed; if that is not possible, they stay local (warning in the log). A
-    /// connection error during the check is an error (like any other cache access to the DB).
+    /// needed. A connection error during the check is an error (like any other cache access to
+    /// the DB).
+    ///
+    /// PR-071, if the creation fails:
+    /// * the table exists after all (another process created it at the same moment) → shared;
+    /// * the role may not create it (or the database is read-only) → the keys stay local for
+    ///   [`GUARD_TABLE_RETRY`] with a warning in the log, then the table is looked for again;
+    /// * anything else (temporary failure) → error for this access, nothing is remembered, so
+    ///   the next access tries again and no lock silently becomes per-process.
     async fn backend_for(&self, full: &str) -> Result<Backend, ApiError> {
         if self.backend == Backend::Postgres || !is_guarded_key(full) {
             return Ok(self.backend);
         }
-        match self.guard.0.load(Ordering::Relaxed) {
-            GuardTable::SHARED => return Ok(Backend::Postgres),
-            GuardTable::LOCAL => return Ok(Backend::Local),
-            _ => {}
+        if let Some(b) = self.guard.decided(process_millis()) {
+            return Ok(b);
         }
-        let exists: bool = sqlx::query_scalar("SELECT to_regclass('paperrust_cache') IS NOT NULL").fetch_one(self.db).await?;
+        const EXISTS: &str = "SELECT to_regclass('paperrust_cache') IS NOT NULL";
+        let exists: bool = sqlx::query_scalar(EXISTS).fetch_one(self.db).await?;
         if !exists {
             for (name, sql) in migrations::ALL {
-                if let Err(e) = sqlx::raw_sql(sql).execute(self.db).await {
+                let Err(e) = sqlx::raw_sql(*sql).execute(self.db).await else { continue };
+                if sqlx::query_scalar::<_, bool>(EXISTS).fetch_one(self.db).await? {
+                    // lost the race against another process creating the same table
+                    break;
+                }
+                if is_not_permitted(&e) {
                     tracing::warn!(
                         migration = %name,
                         error = %e,
-                        "cache: login throttling and TOTP replay locks stay per process, the shared table paperrust_cache could not be created"
+                        retry_secs = GUARD_TABLE_RETRY.as_secs(),
+                        "cache: login throttling and TOTP replay locks stay per process for now, the shared table paperrust_cache could not be created (run the migration with a role that may create tables)"
                     );
-                    self.guard.0.store(GuardTable::LOCAL, Ordering::Relaxed);
+                    self.guard.defer_local(process_millis(), GUARD_TABLE_RETRY);
                     return Ok(Backend::Local);
                 }
+                tracing::warn!(migration = %name, error = %e, "cache: creating the shared table paperrust_cache failed, retrying on the next access");
+                return Err(e.into());
             }
         }
         self.guard.0.store(GuardTable::SHARED, Ordering::Relaxed);
@@ -604,7 +724,7 @@ impl<'a> DjangoCache<'a> {
         let full = self.key(key);
         match self.backend_for(&full).await? {
             Backend::Local => Ok(self.local.get(&full)),
-            Backend::Postgres => Ok(sqlx::query_scalar(&format!("SELECT value FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE}"))
+            Backend::Postgres => Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT value FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE}")))
                 .bind(&full)
                 .fetch_optional(self.db)
                 .await?),
@@ -625,7 +745,7 @@ impl<'a> DjangoCache<'a> {
             }
         }
         if !pg.is_empty() {
-            let rows = sqlx::query(&format!("SELECT cache_key, value FROM paperrust_cache WHERE cache_key = ANY($1) AND {PG_LIVE}"))
+            let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT cache_key, value FROM paperrust_cache WHERE cache_key = ANY($1) AND {PG_LIVE}")))
                 .bind(&pg)
                 .fetch_all(self.db)
                 .await?;
@@ -650,10 +770,10 @@ impl<'a> DjangoCache<'a> {
                     sqlx::query("DELETE FROM paperrust_cache WHERE cache_key = $1").bind(&full).execute(self.db).await?;
                     return Ok(());
                 }
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(&*format!(
                     "INSERT INTO paperrust_cache (cache_key, value, expires) VALUES ($1, $2, {PG_EXPIRES}) \
                      ON CONFLICT (cache_key) DO UPDATE SET value = EXCLUDED.value, expires = EXCLUDED.expires"
-                ))
+                )))
                 .bind(&full)
                 .bind(value)
                 .bind(pg_timeout(timeout))
@@ -674,17 +794,17 @@ impl<'a> DjangoCache<'a> {
                 if timeout == Some(0) {
                     // set and immediately expired: only "would it have been new?"
                     let live: bool =
-                        sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE})"))
+                        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT EXISTS (SELECT 1 FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE})")))
                             .bind(&full)
                             .fetch_one(self.db)
                             .await?;
                     return Ok(!live);
                 }
-                let added = sqlx::query(&format!(
+                let added = sqlx::query(sqlx::AssertSqlSafe(&*format!(
                     "INSERT INTO paperrust_cache (cache_key, value, expires) VALUES ($1, $2, {PG_EXPIRES}) \
                      ON CONFLICT (cache_key) DO UPDATE SET value = EXCLUDED.value, expires = EXCLUDED.expires \
                      WHERE paperrust_cache.expires IS NOT NULL AND paperrust_cache.expires <= now() RETURNING 1"
-                ))
+                )))
                 .bind(&full)
                 .bind(value)
                 .bind(pg_timeout(timeout))
@@ -702,9 +822,9 @@ impl<'a> DjangoCache<'a> {
         let full = self.key(key);
         match self.backend_for(&full).await? {
             Backend::Local => Ok(self.local.touch(&full, timeout)),
-            Backend::Postgres => Ok(sqlx::query(&format!(
+            Backend::Postgres => Ok(sqlx::query(sqlx::AssertSqlSafe(&*format!(
                 "UPDATE paperrust_cache SET expires = {PG_EXPIRES_2} WHERE cache_key = $1 AND {PG_LIVE} RETURNING 1"
-            ))
+            )))
             .bind(&full)
             .bind(pg_timeout(timeout))
             .fetch_optional(self.db)
@@ -727,7 +847,7 @@ impl<'a> DjangoCache<'a> {
         let (local, pg) = self.split_backend(&fulls).await?;
         let mut n = local.into_iter().filter(|k| self.local.delete(k)).count();
         if !pg.is_empty() {
-            let live: Vec<bool> = sqlx::query_scalar(&format!("DELETE FROM paperrust_cache WHERE cache_key = ANY($1) RETURNING {PG_LIVE}"))
+            let live: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("DELETE FROM paperrust_cache WHERE cache_key = ANY($1) RETURNING {PG_LIVE}")))
                 .bind(&pg)
                 .fetch_all(self.db)
                 .await?;
@@ -748,7 +868,7 @@ impl<'a> DjangoCache<'a> {
             Backend::Postgres => {
                 let mut tx = self.db.begin().await?;
                 let cur: Option<Vec<u8>> =
-                    sqlx::query_scalar(&format!("SELECT value FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE} FOR UPDATE"))
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT value FROM paperrust_cache WHERE cache_key = $1 AND {PG_LIVE} FOR UPDATE")))
                         .bind(&full)
                         .fetch_optional(&mut *tx)
                         .await?;
@@ -780,16 +900,16 @@ impl<'a> DjangoCache<'a> {
             Backend::Local => Ok(self.local.compare_and_set(&full, expected, new, timeout)),
             Backend::Postgres => {
                 let mut tx = self.db.begin().await?;
-                let row = sqlx::query(&format!("SELECT value, {PG_LIVE} AS live FROM paperrust_cache WHERE cache_key = $1 FOR UPDATE"))
+                let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT value, {PG_LIVE} AS live FROM paperrust_cache WHERE cache_key = $1 FOR UPDATE")))
                     .bind(&full)
                     .fetch_optional(&mut *tx)
                     .await?;
                 let ok = match row {
                     // no row: insert; if a parallel inserter wins, it is a conflict
-                    None if expected.is_none() => sqlx::query(&format!(
+                    None if expected.is_none() => sqlx::query(sqlx::AssertSqlSafe(&*format!(
                         "INSERT INTO paperrust_cache (cache_key, value, expires) VALUES ($1, $2, {PG_EXPIRES}) \
                          ON CONFLICT (cache_key) DO NOTHING RETURNING 1"
-                    ))
+                    )))
                     .bind(&full)
                     .bind(new)
                     .bind(pg_timeout(timeout))
@@ -802,7 +922,7 @@ impl<'a> DjangoCache<'a> {
                         let cur: Vec<u8> = r.try_get("value")?;
                         let cur = live.then_some(cur.as_slice());
                         if cur == expected {
-                            sqlx::query(&format!("UPDATE paperrust_cache SET value = $2, expires = {PG_EXPIRES} WHERE cache_key = $1"))
+                            sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE paperrust_cache SET value = $2, expires = {PG_EXPIRES} WHERE cache_key = $1")))
                                 .bind(&full)
                                 .bind(new)
                                 .bind(pg_timeout(timeout))
@@ -918,6 +1038,82 @@ mod tests {
         assert!(!is_guarded_key("p:1:doc_1_metadata"));
         assert!(!is_guarded_key("p:1:treenode_list"));
         assert!(!is_guarded_key("throttle"));
+        // PR-384: dedicated guarded prefix for one-time markers
+        assert!(is_guarded_key(":1:paperrust:once:oidc-jti:abc"));
+        assert!(!is_guarded_key(":1:paperrust:other"));
+    }
+
+    /// Audit 2026-12 finding A: an overlong protected key is stored as a short digest key that
+    /// stays guarded; normal keys and short protected keys are untouched; distinct long keys stay
+    /// distinct; applying the bound twice changes nothing.
+    #[test]
+    fn overlong_guarded_keys_are_digested() {
+        let long = format!(":1:throttle_login_{}", "1.2.3.4,".repeat(500));
+        let short = bounded_key(&long);
+        assert!(short.len() <= GUARDED_MAX_KEY_LEN, "{}", short.len());
+        assert!(short.starts_with(":1:throttle_login_1.2.3.4,") && short.contains(":sha256:"));
+        assert!(is_guarded_key(&short));
+        assert_eq!(bounded_key(&short), short.clone());
+        let other = format!("{long}x");
+        assert_ne!(bounded_key(&other), short.clone());
+        assert_eq!(bounded_key(":1:throttle_login_1.2.3.4"), ":1:throttle_login_1.2.3.4");
+        let normal = format!(":1:doc_{}", "x".repeat(500));
+        assert_eq!(bounded_key(&normal), normal.as_str());
+        // multi-byte characters at the cut never panic
+        let umlauts = format!(":1:throttle_login_{}", "ä".repeat(300));
+        assert!(bounded_key(&umlauts).len() <= GUARDED_MAX_KEY_LEN);
+        // LocalCache stores and finds the entry under the short key
+        let c = LocalCache::default();
+        assert!(c.compare_and_set(&long, None, b"h", Some(60)));
+        assert_eq!(c.get(&long).as_deref(), Some(&b"h"[..]));
+        assert_eq!(c.get(&short).as_deref(), Some(&b"h"[..]));
+        assert_eq!(c.guarded_len(), 1);
+        assert!(c.delete(&long));
+    }
+
+    /// PR-072: absurd timeouts neither panic (`Instant + Duration`) nor wrap; both backends
+    /// clamp to the same limit.
+    #[test]
+    fn huge_timeouts_are_clamped() {
+        let now = Instant::now();
+        for t in [MAX_TIMEOUT_SECS + 1, i64::MAX as u64, u64::MAX] {
+            let at = expiry(now, Some(t)).unwrap();
+            assert!(at > now && at <= now + Duration::from_secs(MAX_TIMEOUT_SECS), "{t}");
+            assert_eq!(pg_timeout(Some(t)), Some(MAX_TIMEOUT_SECS as i64), "{t}");
+        }
+        assert_eq!(expiry(now, Some(0)), Some(now));
+        assert_eq!(expiry(now, None), None);
+        assert_eq!(pg_timeout(Some(30)), Some(30));
+        let c = LocalCache::default();
+        assert!(c.add("throttle_x", b"1", Some(u64::MAX)));
+        c.set("doc_1", b"1", Some(u64::MAX));
+        assert!(c.touch("doc_1", Some(u64::MAX)) && c.get("doc_1").is_some());
+        assert!(c.compare_and_set("allauth:rl:x", None, b"1", Some(u64::MAX)));
+    }
+
+    /// PR-071: a failed creation of the shared table is not remembered for good.
+    #[test]
+    fn guard_table_local_fallback_expires() {
+        let g = GuardTable::default();
+        assert_eq!(g.decided(0), None);
+        g.defer_local(1_000, Duration::from_secs(60));
+        assert_eq!(g.decided(1_000), Some(Backend::Local));
+        assert_eq!(g.decided(60_999), Some(Backend::Local));
+        // afterwards the table is looked for again
+        assert_eq!(g.decided(61_000), None);
+        g.0.store(GuardTable::SHARED, Ordering::Relaxed);
+        assert_eq!(g.decided(0), Some(Backend::Postgres));
+        // explicit choice (tests, `keep_guarded_keys_local`) stays
+        let g = GuardTable::default();
+        g.set_local();
+        assert_eq!(g.decided(u64::MAX), Some(Backend::Local));
+    }
+
+    /// PR-071: only "not permitted" keeps the keys local; a temporary error must not.
+    #[test]
+    fn only_permission_errors_allow_the_local_fallback() {
+        assert!(!is_not_permitted(&sqlx::Error::PoolTimedOut));
+        assert!(!is_not_permitted(&sqlx::Error::Io(std::io::Error::other("reset"))));
     }
 
     /// M1: an eviction attack with many new keys (LRU area and throttle keys
@@ -1025,7 +1221,7 @@ mod tests {
         let url = std::env::var("PL_TEST_DB").expect("PL_TEST_DB");
         let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
         for (_, sql) in migrations::ALL {
-            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+            sqlx::raw_sql(*sql).execute(&pool).await.unwrap();
         }
         sqlx::query("DELETE FROM paperrust_cache").execute(&pool).await.unwrap();
         let st = crate::AppState::with_pool(cfg(&[("PAPERRUST_CACHE", "postgres")]), pool.clone()).unwrap();

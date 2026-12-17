@@ -14,7 +14,6 @@
 //!   json_valid), UUID = char(32).
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
-use serde_json::Value as Json;
 use std::fmt::Write as _;
 
 /// Column kind in the target (derived from `udt_name` of the Django schema on PostgreSQL).
@@ -190,9 +189,14 @@ pub fn convert(kind: Kind, raw: &Raw, policy: Policy) -> Conv {
                 Ok(x) => x,
                 Err(e) => return Conv::Err(e),
             };
-            let mut v: Json = match serde_json::from_str(&s) {
+            // validity by serde_json; the values themselves are kept as written (numbers are not
+            // forced through f64, audit PR-303)
+            if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(&s) {
+                return Conv::Err(format!("ungültiges JSON ({e}): {}", preview_str(&s)));
+            }
+            let mut v = match parse_json(&s) {
                 Ok(v) => v,
-                Err(e) => return Conv::Err(format!("ungültiges JSON ({e}): {}", preview_str(&s))),
+                Err(e) => return Conv::Err(format!("JSON nicht verlustfrei übernehmbar ({e}): {}", preview_str(&s))),
             };
             let mut n = 0usize;
             count_json_nul(&v, &mut n);
@@ -297,13 +301,13 @@ fn apply_nul(s: String, p: NulPolicy) -> Result<(String, Option<String>), String
 
 fn count_json_nul(v: &Json, n: &mut usize) {
     match v {
-        Json::String(s) => {
+        Json::Str(s) => {
             if s.contains('\0') {
                 *n += 1
             }
         }
-        Json::Array(a) => a.iter().for_each(|x| count_json_nul(x, n)),
-        Json::Object(o) => {
+        Json::Arr(a) => a.iter().for_each(|x| count_json_nul(x, n)),
+        Json::Obj(o) => {
             for (k, x) in o {
                 if k.contains('\0') {
                     *n += 1;
@@ -324,9 +328,9 @@ fn fix_str(s: &str, p: NulPolicy) -> String {
 
 fn fix_json_nul(v: &mut Json, p: NulPolicy) {
     match v {
-        Json::String(s) => *s = fix_str(s, p),
-        Json::Array(a) => a.iter_mut().for_each(|x| fix_json_nul(x, p)),
-        Json::Object(o) => {
+        Json::Str(s) => *s = fix_str(s, p),
+        Json::Arr(a) => a.iter_mut().for_each(|x| fix_json_nul(x, p)),
+        Json::Obj(o) => {
             let old = std::mem::take(o);
             for (k, mut x) in old {
                 fix_json_nul(&mut x, p);
@@ -414,6 +418,197 @@ fn parse_time(s: &str) -> Option<NaiveTime> {
     NaiveTime::parse_from_str(s, "%H:%M:%S%.f").or_else(|_| NaiveTime::parse_from_str(s, "%H:%M")).ok()
 }
 
+/// JSON value for the canonical form. Unlike `serde_json::Value` a number keeps its exact decimal
+/// value (audit PR-303: `serde_json` without `arbitrary_precision` turns everything that is not
+/// an i64/u64 into f64, which rounds long decimals and large integers – and the rounded text was
+/// both written to the target and used as the "expected" checksum). Keys are sorted, of
+/// duplicate keys the last one wins (like jsonb and serde_json).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    /// canonical decimal text, see [`canon_json_number`]
+    Num(String),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(std::collections::BTreeMap<String, Json>),
+}
+
+/// Longest decimal expansion of a JSON number that is still carried over (digits). PostgreSQL
+/// `numeric` allows 16383 digits after the decimal point; a number that needs more (an absurd
+/// exponent) is reported instead of being rounded.
+const MAX_JSON_NUMBER_DIGITS: usize = 16_000;
+
+/// Exact, canonical decimal form of a JSON number literal: no exponent (`1e2` → `100`, like jsonb
+/// prints its numeric), no leading zeros, no trailing fractional zeros, no negative zero. The
+/// mathematical value is unchanged; nothing goes through f64.
+pub fn canon_json_number(tok: &str) -> Result<String, String> {
+    let bad = || format!("keine JSON-Zahl: {}", preview_str(tok));
+    let (neg, body) = match tok.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, tok),
+    };
+    let (mant, exp) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.strip_prefix('+').unwrap_or(e).parse::<i64>().map_err(|_| format!("Exponent zu groß: {}", preview_str(tok)))?),
+        None => (body, 0),
+    };
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    if int.is_empty() || !int.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    // value = 0.<digits> × 10^point
+    let all = format!("{int}{frac}");
+    let digits = all.trim_start_matches('0');
+    let point = (int.len() as i64).saturating_add(exp).saturating_sub((all.len() - digits.len()) as i64);
+    let digits = digits.trim_end_matches('0');
+    if digits.is_empty() {
+        return Ok("0".into());
+    }
+    let n = digits.len() as i64;
+    let len = if point <= 0 { n.saturating_sub(point) } else { n.max(point) };
+    if len > MAX_JSON_NUMBER_DIGITS as i64 {
+        return Err(format!("Zahl mit mehr als {MAX_JSON_NUMBER_DIGITS} Stellen: {}", preview_str(tok)));
+    }
+    let mut out = String::with_capacity(len as usize + 3);
+    if neg {
+        out.push('-');
+    }
+    if point <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-point) as usize));
+        out.push_str(digits);
+    } else if point >= n {
+        out.push_str(digits);
+        out.extend(std::iter::repeat_n('0', (point - n) as usize));
+    } else {
+        out.push_str(&digits[..point as usize]);
+        out.push('.');
+        out.push_str(&digits[point as usize..]);
+    }
+    Ok(out)
+}
+
+/// Parse JSON text that `serde_json` has already accepted. Never panics on other input; it
+/// returns an error instead.
+pub fn parse_json(s: &str) -> Result<Json, String> {
+    let mut p = JsonParser { s, b: s.as_bytes(), i: 0 };
+    let v = p.value(0)?;
+    p.ws();
+    if p.i != p.b.len() { Err("Zeichen nach dem JSON-Wert".into()) } else { Ok(v) }
+}
+
+struct JsonParser<'a> {
+    s: &'a str,
+    b: &'a [u8],
+    i: usize,
+}
+
+impl JsonParser<'_> {
+    fn ws(&mut self) {
+        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn lit(&mut self, word: &str, v: Json) -> Result<Json, String> {
+        if self.s[self.i..].starts_with(word) {
+            self.i += word.len();
+            Ok(v)
+        } else {
+            Err(format!("unerwartetes Zeichen an Stelle {}", self.i))
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let start = self.i;
+        let mut j = self.i + 1;
+        loop {
+            match self.b.get(j) {
+                Some(b'"') => break,
+                Some(b'\\') => j += 2,
+                Some(_) => j += 1,
+                None => return Err("Zeichenkette nicht beendet".into()),
+            }
+        }
+        self.i = j + 1;
+        serde_json::from_str::<String>(&self.s[start..=j]).map_err(|e| e.to_string())
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > 512 {
+            return Err("zu tief verschachtelt".into());
+        }
+        self.ws();
+        match self.b.get(self.i) {
+            Some(b'n') => self.lit("null", Json::Null),
+            Some(b't') => self.lit("true", Json::Bool(true)),
+            Some(b'f') => self.lit("false", Json::Bool(false)),
+            Some(b'"') => self.string().map(Json::Str),
+            Some(b'[') => {
+                self.i += 1;
+                let mut a = Vec::new();
+                self.ws();
+                if self.b.get(self.i) == Some(&b']') {
+                    self.i += 1;
+                    return Ok(Json::Arr(a));
+                }
+                loop {
+                    a.push(self.value(depth + 1)?);
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(Json::Arr(a));
+                        }
+                        _ => return Err(format!("unerwartetes Zeichen an Stelle {}", self.i)),
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.i += 1;
+                let mut o = std::collections::BTreeMap::new();
+                self.ws();
+                if self.b.get(self.i) == Some(&b'}') {
+                    self.i += 1;
+                    return Ok(Json::Obj(o));
+                }
+                loop {
+                    self.ws();
+                    if self.b.get(self.i) != Some(&b'"') {
+                        return Err(format!("Schlüssel erwartet an Stelle {}", self.i));
+                    }
+                    let k = self.string()?;
+                    self.ws();
+                    if self.b.get(self.i) != Some(&b':') {
+                        return Err(format!("':' erwartet an Stelle {}", self.i));
+                    }
+                    self.i += 1;
+                    let v = self.value(depth + 1)?;
+                    o.insert(k, v);
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(Json::Obj(o));
+                        }
+                        _ => return Err(format!("unerwartetes Zeichen an Stelle {}", self.i)),
+                    }
+                }
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.i;
+                while matches!(self.b.get(self.i), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+                    self.i += 1;
+                }
+                canon_json_number(&self.s[start..self.i]).map(Json::Num)
+            }
+            _ => Err(format!("unerwartetes Zeichen an Stelle {}", self.i)),
+        }
+    }
+}
+
 /// JSON with recursively sorted keys, compact. jsonb reorders keys itself and
 /// discards duplicates (last wins – like serde_json); therefore we compare only this form.
 pub fn canon_json(v: &Json) -> String {
@@ -424,21 +619,19 @@ pub fn canon_json(v: &Json) -> String {
 
 fn write_json(v: &Json, out: &mut String) {
     match v {
-        Json::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
-            keys.sort();
+        Json::Obj(o) => {
             out.push('{');
-            for (i, k) in keys.iter().enumerate() {
+            for (i, (k, x)) in o.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&Json::String((*k).clone()).to_string());
+                out.push_str(&serde_json::Value::from(k.as_str()).to_string());
                 out.push(':');
-                write_json(&o[*k], out);
+                write_json(x, out);
             }
             out.push('}');
         }
-        Json::Array(a) => {
+        Json::Arr(a) => {
             out.push('[');
             for (i, x) in a.iter().enumerate() {
                 if i > 0 {
@@ -448,19 +641,13 @@ fn write_json(v: &Json, out: &mut String) {
             }
             out.push(']');
         }
-        Json::Number(n) => {
-            // jsonb stores numbers as numeric: 1.0 stays "1.0", 1e2 becomes "100".
-            // Comparison via f64 if not an integer.
-            if n.is_i64() || n.is_u64() {
-                out.push_str(&n.to_string());
-            } else if let Some(f) = n.as_f64() {
-                // jsonb (numeric) has no negative zero: -0.0 becomes 0.0 → compare as 0
-                out.push_str(&fmt_float(if f == 0.0 { 0.0 } else { f }));
-            } else {
-                out.push_str(&n.to_string());
-            }
-        }
-        other => out.push_str(&other.to_string()),
+        // jsonb stores numbers as numeric: the exact decimal value, `1e2` printed as `100`. The
+        // canonical text is that value without trailing fractional zeros and without negative zero.
+        Json::Num(n) => out.push_str(n),
+        Json::Str(s) => out.push_str(&serde_json::Value::from(s.as_str()).to_string()),
+        Json::Bool(true) => out.push_str("true"),
+        Json::Bool(false) => out.push_str("false"),
+        Json::Null => out.push_str("null"),
     }
 }
 
@@ -533,7 +720,7 @@ pub fn canon_from_pg(kind: Kind, s: &str) -> Result<String, String> {
         Kind::Ts | Kind::TsNaive => fmt_ts(&parse_ts(s).ok_or_else(bad)?, kind == Kind::Ts),
         Kind::Date => parse_date(s).ok_or_else(bad)?.format("%Y-%m-%d").to_string(),
         Kind::Time => fmt_time(&parse_time(s).ok_or_else(bad)?),
-        Kind::Json => canon_json(&serde_json::from_str::<Json>(s).map_err(|_| bad())?),
+        Kind::Json => canon_json(&parse_json(s).map_err(|_| bad())?),
         Kind::Uuid => canon_uuid(s).ok_or_else(bad)?,
         Kind::Bytea => s.to_ascii_lowercase(),
         Kind::Numeric => canon_numeric(s).ok_or_else(bad)?,
@@ -680,6 +867,59 @@ mod tests {
             Conv::Fixed(Some(v), _) => assert_eq!(v, r#"{"a":"x"}"#),
             o => panic!("{o:?}"),
         }
+        // duplicate keys: the last one wins; escapes and non-ASCII text survive
+        assert_eq!(ok(Kind::Json, t(r#"{"a":1,"b":"\u00e4\n\"x","a":[true,false,null,{}]}"#)).unwrap(), r#"{"a":[true,false,null,{}],"b":"ä\n\"x"}"#);
+        assert!(matches!(convert(Kind::Json, &t("[1,]"), P), Conv::Err(_)));
+        assert!(matches!(convert(Kind::Json, &t(""), P), Conv::Err(_)));
+    }
+
+    /// Audit PR-303: JSON numbers keep their exact value – written text and checksum are no longer
+    /// the f64 rounding of the source value.
+    #[test]
+    fn json_numbers_are_exact() {
+        // f64 would turn these into 0.12345678901234568, 12345678901234567000 and 9007199254740992
+        let src = r#"{"amount": 0.1234567890123456789012345, "big": 12345678901234567890.12345, "id": 9007199254740993.0, "n": -18446744073709551617}"#;
+        let got = ok(Kind::Json, t(src)).unwrap();
+        assert_eq!(
+            got,
+            r#"{"amount":0.1234567890123456789012345,"big":12345678901234567890.12345,"id":9007199254740993,"n":-18446744073709551617}"#
+        );
+        // what PostgreSQL returns for the written value compares equal …
+        let pg = r#"{"n": -18446744073709551617, "id": 9007199254740993, "big": 12345678901234567890.12345, "amount": 0.1234567890123456789012345}"#;
+        assert_eq!(canon_from_pg(Kind::Json, pg).unwrap(), got);
+        // … and a value rounded on the way (what the f64 path used to write) does not
+        let rounded = r#"{"n": -18446744073709551617, "id": 9007199254740992, "big": 12345678901234567000, "amount": 0.12345678901234568}"#;
+        assert_ne!(canon_from_pg(Kind::Json, rounded).unwrap(), got);
+
+        for (lit, want) in [
+            ("0", "0"),
+            ("-0", "0"),
+            ("-0.0e5", "0"),
+            ("1.0", "1"),
+            ("1.50", "1.5"),
+            ("1e2", "100"),
+            ("1.5E+3", "1500"),
+            ("12.5e-1", "1.25"),
+            ("1e-3", "0.001"),
+            ("-120e-2", "-1.2"),
+            ("0.000", "0"),
+            ("100", "100"),
+        ] {
+            assert_eq!(canon_json_number(lit).unwrap(), want, "{lit}");
+        }
+        assert_eq!(canon_json_number("1e400").unwrap().len(), 401, "beyond f64, still exact");
+        // not transferable without loss: reported, never confirmed as identical
+        assert!(canon_json_number("1e100000").is_err());
+        assert!(canon_json_number("1e99999999999999999999").is_err());
+        assert!(canon_json_number("1e9223372036854775807").is_err());
+        assert!(canon_json_number("1e-9223372036854775808").is_err());
+        match convert(Kind::Json, &t("[1e-100000]"), P) {
+            Conv::Err(m) => assert!(m.contains("verlustfrei"), "{m}"),
+            o => panic!("{o:?}"),
+        }
+        // numbers stored as SQLite REAL/INTEGER in a JSON column
+        assert_eq!(ok(Kind::Json, Raw::Real(1.5)).unwrap(), "1.5");
+        assert_eq!(ok(Kind::Json, Raw::Int(7)).unwrap(), "7");
     }
 
     #[test]

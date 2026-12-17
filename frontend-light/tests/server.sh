@@ -53,7 +53,17 @@ reset() {
 
 start() {
   if alive; then echo "[f0] läuft bereits (PID $(cat "$PIDF"))"; return 0; fi
-  [[ -f "$STATIC/base.css" ]] || bash "$REPO_DIR/scripts/build-static.sh" "$STATIC" || return 1
+  if [[ ! -f "$STATIC/base.css" ]]; then
+    # scripts/build-static.sh empties its target and therefore refuses a non-empty folder it did not
+    # create (no marker .paperrust-static). Say so here instead of failing inside the build: the
+    # test never empties a foreign folder on its own.
+    if [[ -d "$STATIC" && -n "$(ls -A "$STATIC" 2>/dev/null)" && ! -f "$STATIC/.paperrust-static" ]]; then
+      echo "[f0] F0_STATIC=$STATIC ist nicht leer und stammt nicht von scripts/build-static.sh (.paperrust-static fehlt)."
+      echo "[f0] Leeren Ordner angeben oder F0_STATIC weglassen (Standard: results/static)."
+      return 1
+    fi
+    bash "$REPO_DIR/scripts/build-static.sh" "$STATIC" || return 1
+  fi
   [[ -f "$(cygpath -u "$PAPERRUST_LIGHT_UI_DIR")/index.html" ]] || { echo "[f0] Oberfläche fehlt (node node_modules/vite/bin/vite.js build in frontend-light)"; return 1; }
   # Like Docker/Desktop: migrate before every start (idempotent). Otherwise the server no longer starts
   # on a DB without PaperRust migrations (test log 2026-11-16 A-181/B-312). Test copy →

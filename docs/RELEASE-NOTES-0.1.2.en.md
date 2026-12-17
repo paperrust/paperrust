@@ -44,7 +44,8 @@ database.
 - **Uploading into a folder that is being deleted** ends in "Unsorted" instead of failing.
 - An unreadable settings file of the desktop app is no longer overwritten when changing the mode (before, all
   server profiles would have been lost).
-- Linux packages are built on Debian 12 again (glibc 2.36) and run on Debian 12 and Ubuntu 22.04.
+- Linux packages are built on Debian 12 again (glibc 2.36) and run on Debian 12 and Ubuntu 24.04
+  (Ubuntu 22.04 has glibc 2.35, which is not enough).
 
 ## Known limits
 

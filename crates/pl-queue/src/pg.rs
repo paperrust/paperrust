@@ -118,6 +118,35 @@ pub struct PgQueue {
 const JOB_COLUMNS: &str = "q.id, q.task_id, q.task_name, q.queue, q.args, q.kwargs, q.headers, q.attempts, q.fence_token, q.retries, \
      q.expires, q.time_limit, q.revoke_requested, q.link, q.link_error, q.group_id, q.group_index, q.locked_by";
 
+/// See [`PgQueue::purge_finished`].
+const PURGE_FINISHED_SQL: &str = "DELETE FROM paperrust_task_queue q \
+     WHERE q.state IN ('done', 'failed', 'revoked') AND q.finished_at < $1 \
+       AND (q.group_id IS NULL OR NOT EXISTS \
+            (SELECT 1 FROM paperrust_task_group g WHERE g.group_id = q.group_id AND g.finished_at IS NULL))";
+
+/// See [`PgQueue::enqueue_unless_waiting`]: one transaction-level advisory lock per
+/// `(queue, task, args, kwargs)`. `jsonb::text` is canonical (sorted keys), so equal arguments
+/// give the same lock in every process whatever the key order of the caller's map.
+const WAITING_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended( \
+     'paperrust:queue:once:' || $1 || chr(31) || $2 || chr(31) || ($3::jsonb)::text || chr(31) || ($4::jsonb)::text, 0))";
+
+/// See [`PgQueue::enqueue_unless_waiting`]: a not yet started, due task with the same name,
+/// queue, args and kwargs.
+const WAITING_TWIN_SQL: &str = "SELECT task_id FROM paperrust_task_queue \
+     WHERE task_name = $2 AND queue = $1 AND state = 'queued' AND attempts = 0 AND eta <= now() \
+       AND expires IS NULL AND NOT revoke_requested AND NOT terminate_requested \
+       AND args = $3::jsonb AND kwargs = $4::jsonb \
+     ORDER BY id LIMIT 1";
+
+/// `now + secs`, saturating instead of panicking: beyond the calendar the largest instant, before
+/// it `now` (a time that far back only ever means "already over"). Lean finding Q-F3:
+/// `(secs * 1e6) as i64` saturates at about 292 000 years and `now + Duration` panics outside
+/// chrono's range, so a huge (finite) countdown or expiry aborted the caller.
+fn instant_after(now: DateTime<Utc>, secs: f64) -> DateTime<Utc> {
+    now.checked_add_signed(Duration::microseconds((secs * 1e6) as i64))
+        .unwrap_or(if secs < 0.0 { now } else { DateTime::<Utc>::MAX_UTC })
+}
+
 fn sigs(v: Value) -> Vec<Signature> {
     serde_json::from_value(v).unwrap_or_default()
 }
@@ -202,6 +231,38 @@ impl PgQueue {
         self.enqueue_member(conn, task_name, kwargs, opts, Membership::default(), Utc::now()).await
     }
 
+    /// Enqueue unless an identical task is already waiting (audit PR-205): atomic across
+    /// processes. "Identical" = same task name, queue, `args` and `kwargs`; "waiting" = `queued`,
+    /// never delivered (`attempts = 0`), due (`eta <= now()`), without expiry or revocation – a
+    /// running task does not count, it may already have read the state the caller just changed.
+    ///
+    /// One transaction: a transaction-level advisory lock per `(queue, task, args, kwargs)`
+    /// orders concurrent callers, so the second one checks only after the first one's task is
+    /// committed. `Ok(None)` = an identical task is waiting, nothing enqueued; `Ok(Some(id))` =
+    /// enqueued. `opts.countdown`/`eta`/`expires` are honoured for the new task, but a task
+    /// enqueued with a future `eta` or an expiry is not found as "waiting" by later callers.
+    pub async fn enqueue_unless_waiting(
+        &self,
+        task_name: &str,
+        kwargs: Map<String, Value>,
+        opts: EnqueueOptions,
+    ) -> Result<Option<Uuid>, QueueError> {
+        let queue = opts.queue.clone().unwrap_or_else(|| crate::DEFAULT_QUEUE.to_string());
+        let args = Value::Array(opts.args.clone());
+        let kw = Value::Object(kwargs.clone());
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(WAITING_LOCK_SQL).bind(&queue).bind(task_name).bind(&args).bind(&kw).execute(&mut *tx).await?;
+        let twin: Option<String> =
+            sqlx::query_scalar(WAITING_TWIN_SQL).bind(&queue).bind(task_name).bind(&args).bind(&kw).fetch_optional(&mut *tx).await?;
+        if twin.is_some() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let id = self.enqueue_in(&mut tx, task_name, kwargs, opts).await?;
+        tx.commit().await?;
+        Ok(Some(id))
+    }
+
     async fn enqueue_member(
         &self,
         conn: &mut PgConnection,
@@ -223,10 +284,10 @@ impl PgQueue {
         let headers = opts.all_headers();
         let eta = match (opts.eta, opts.countdown) {
             (Some(eta), _) => eta,
-            (None, Some(c)) if c.is_finite() && c > 0.0 => now + Duration::microseconds((c * 1e6) as i64),
+            (None, Some(c)) if c.is_finite() && c > 0.0 => instant_after(now, c),
             _ => now,
         };
-        let expires = opts.expires.filter(|e| e.is_finite()).map(|e| now + Duration::microseconds((e * 1e6) as i64));
+        let expires = opts.expires.filter(|e| e.is_finite()).map(|e| instant_after(now, e));
         let queue = opts.queue.clone().unwrap_or_else(|| crate::DEFAULT_QUEUE.to_string());
         // before_task_publish → PaperlessTask (upstream: error only logged; here in the same
         // transaction, an error aborts the enqueue so that both stay consistent).
@@ -275,17 +336,22 @@ impl PgQueue {
         // Same moment as `now`: the lease written below starts here (not when the rows return).
         let sent = std::time::Instant::now();
         // Raw SQL: SKIP LOCKED (see module comment). Ordering priority (0 first), eta, id.
+        // Audit PR-115: the lease end is written from the database clock (`clock_timestamp()`),
+        // the one clock all worker hosts share, and the cleaner compares against the same clock.
+        // The worker measures its own share of the lease with a monotonic `Instant` started before
+        // the query was sent, so the database lease never ends before the worker's view of it and
+        // an offset between host clocks no longer matters. (`eta` stays on the caller's clock.)
         let sql = format!(
             "WITH next AS ( \
                SELECT id FROM paperrust_task_queue \
                WHERE state = 'queued' AND eta <= $1 AND queue = ANY($2) AND ($3::text[] IS NULL OR task_name = ANY($3)) \
                ORDER BY priority, eta, id LIMIT $4 FOR UPDATE SKIP LOCKED) \
              UPDATE paperrust_task_queue q SET state = 'running', locked_by = $5, \
-               locked_until = $1 + ($6 * interval '1 second'), heartbeat_at = $1, attempts = q.attempts + 1, \
+               locked_until = clock_timestamp() + ($6 * interval '1 second'), heartbeat_at = $1, attempts = q.attempts + 1, \
                fence_token = q.fence_token + 1, started_at = $1 \
              FROM next WHERE q.id = next.id RETURNING {JOB_COLUMNS}"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
             .bind(now)
             .bind(queues)
             .bind(task_names)
@@ -320,7 +386,7 @@ impl PgQueue {
         Ok(hb)
     }
 
-    /// Extend the lease.
+    /// Extend the lease (lease end from the database clock, see [`Self::claim`]).
     pub async fn heartbeat(&self, job: &Job, visibility_secs: f64) -> Result<Heartbeat, QueueError> {
         let mut conn = self.pool.acquire().await?;
         Self::extend_lease(&mut conn, job, visibility_secs, Utc::now()).await
@@ -330,7 +396,8 @@ impl PgQueue {
     /// back a row the cleaner put back (`queued`, token unchanged).
     async fn extend_lease(conn: &mut PgConnection, job: &Job, visibility_secs: f64, now: DateTime<Utc>) -> Result<Heartbeat, QueueError> {
         let row = sqlx::query(
-            "UPDATE paperrust_task_queue SET state = 'running', locked_by = $4, locked_until = $1 + ($2 * interval '1 second'), heartbeat_at = $1 \
+            "UPDATE paperrust_task_queue SET state = 'running', locked_by = $4, \
+             locked_until = clock_timestamp() + ($2 * interval '1 second'), heartbeat_at = $1 \
              WHERE id = $3 AND fence_token = $5 AND ((state = 'running' AND locked_by = $4) OR state = 'queued') RETURNING terminate_requested",
         )
         .bind(now)
@@ -427,7 +494,7 @@ impl PgQueue {
     /// this delivery's token so no late call of it matches the queued row.
     pub async fn retry(&self, job: &Job, countdown_secs: f64, failure: &Failure) -> Result<bool, QueueError> {
         let now = Utc::now();
-        let eta = now + Duration::microseconds((countdown_secs.max(0.0) * 1e6) as i64);
+        let eta = instant_after(now, countdown_secs.max(0.0));
         let n = sqlx::query(
             "UPDATE paperrust_task_queue SET state = 'queued', eta = $1, retries = retries + 1, attempts = 0, \
              fence_token = fence_token + 1, locked_by = NULL, locked_until = NULL, error = $2 \
@@ -482,13 +549,14 @@ impl PgQueue {
     }
 
     /// Expired leases (crashed workers): re-enqueue or – after `max_deliveries`
-    /// deliveries – fail as `WorkerLostError`.
+    /// deliveries – fail as `WorkerLostError`. "Expired" is judged on the database clock, the
+    /// same one that wrote `locked_until` (audit PR-115).
     pub async fn reap_expired_leases(&self) -> Result<ReapReport, QueueError> {
         let now = Utc::now();
         let mut report = ReapReport::default();
         let mut tx = self.pool.begin().await?;
         let requeued = sqlx::query(
-            "WITH lost AS (SELECT id FROM paperrust_task_queue WHERE state = 'running' AND locked_until < $1 AND attempts < $2 \
+            "WITH lost AS (SELECT id FROM paperrust_task_queue WHERE state = 'running' AND locked_until < clock_timestamp() AND attempts < $2 \
                FOR UPDATE SKIP LOCKED) \
              UPDATE paperrust_task_queue q SET state = 'queued', eta = $1, locked_by = NULL, locked_until = NULL \
              FROM lost WHERE q.id = lost.id RETURNING q.task_id",
@@ -501,10 +569,10 @@ impl PgQueue {
             report.requeued.push(r.try_get("task_id")?);
         }
         let sql = format!(
-            "SELECT {JOB_COLUMNS} FROM paperrust_task_queue q WHERE q.state = 'running' AND q.locked_until < $1 AND q.attempts >= $2 \
+            "SELECT {JOB_COLUMNS} FROM paperrust_task_queue q WHERE q.state = 'running' AND q.locked_until < clock_timestamp() AND q.attempts >= $1 \
              FOR UPDATE SKIP LOCKED"
         );
-        let dead = sqlx::query(&sql).bind(now).bind(self.max_deliveries).fetch_all(&mut *tx).await?;
+        let dead = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(self.max_deliveries).fetch_all(&mut *tx).await?;
         for r in &dead {
             let job = job_from_row(r)?;
             let f = Failure::new(
@@ -526,13 +594,13 @@ impl PgQueue {
     }
 
     /// Delete finished rows older than `older_than_secs` (`CELERY_RESULT_EXPIRES`).
+    ///
+    /// Audit PR-114: rows of a group/chord that is not finished yet stay, however old they are:
+    /// the chord body reads the results of **all** members from these rows when the last member
+    /// finishes. They go once the group is finished and the retention has passed.
     pub async fn purge_finished(&self, older_than_secs: f64) -> Result<u64, QueueError> {
         let cutoff = Utc::now() - Duration::microseconds((older_than_secs * 1e6) as i64);
-        let n = sqlx::query("DELETE FROM paperrust_task_queue WHERE state IN ('done', 'failed', 'revoked') AND finished_at < $1")
-            .bind(cutoff)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
+        let n = sqlx::query(PURGE_FINISHED_SQL).bind(cutoff).execute(&self.pool).await?.rows_affected();
         sqlx::query("DELETE FROM paperrust_task_group WHERE finished_at < $1").bind(cutoff).execute(&self.pool).await?;
         Ok(n)
     }
@@ -691,7 +759,7 @@ impl PgQueue {
         let id = task_id.to_string();
         let mut tx = self.pool.begin().await?;
         let sql = format!("SELECT {JOB_COLUMNS}, q.state FROM paperrust_task_queue q WHERE q.task_id = $1 FOR UPDATE");
-        let Some(row) = sqlx::query(&sql).bind(&id).fetch_optional(&mut *tx).await? else {
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(&id).fetch_optional(&mut *tx).await? else {
             tx.rollback().await?;
             return Ok(false);
         };
@@ -744,6 +812,25 @@ impl TaskQueue for PgQueue {
         })
     }
 
+    fn enqueue_in_conn<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        task_name: &'a str,
+        kwargs: Map<String, Value>,
+        opts: EnqueueOptions,
+    ) -> BoxFuture<'a, Result<Uuid, QueueError>> {
+        Box::pin(self.enqueue_in(conn, task_name, kwargs, opts))
+    }
+
+    fn enqueue_unless_waiting<'a>(
+        &'a self,
+        task_name: &'a str,
+        kwargs: Map<String, Value>,
+        opts: EnqueueOptions,
+    ) -> BoxFuture<'a, Result<Option<Uuid>, QueueError>> {
+        Box::pin(PgQueue::enqueue_unless_waiting(self, task_name, kwargs, opts))
+    }
+
     fn status(&self, task_id: Uuid) -> BoxFuture<'_, Result<Option<TaskInfo>, QueueError>> {
         Box::pin(self.status_impl(task_id))
     }
@@ -763,5 +850,51 @@ impl TaskQueue for PgQueue {
         on_error: Option<Signature>,
     ) -> BoxFuture<'_, Result<Uuid, QueueError>> {
         Box::pin(self.create_group(header, Some(body), on_error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lean finding Q-F3: a huge countdown/expiry gives the far future, a normal one the exact sum,
+    /// neither panics.
+    #[test]
+    fn instant_after_saturates() {
+        let now = Utc::now();
+        assert_eq!(instant_after(now, 60.0), now + Duration::seconds(60));
+        assert_eq!(instant_after(now, 0.0), now);
+        for secs in [1e13, 1e300, f64::MAX, f64::INFINITY] {
+            assert_eq!(instant_after(now, secs), DateTime::<Utc>::MAX_UTC, "{secs}");
+        }
+        assert_eq!(instant_after(now, -5.0), now - Duration::seconds(5));
+        assert_eq!(instant_after(now, -1e300), now);
+    }
+
+    /// Audit PR-114: the purge must spare members of unfinished groups.
+    #[test]
+    fn purge_spares_members_of_unfinished_groups() {
+        assert!(PURGE_FINISHED_SQL.contains("q.group_id IS NULL OR NOT EXISTS"));
+        assert!(PURGE_FINISHED_SQL.contains("g.finished_at IS NULL"));
+    }
+
+    /// Audit PR-205: check and lock look at the same four values; a running or already delivered
+    /// task is not a "waiting twin".
+    #[test]
+    fn waiting_twin_only_matches_not_started_tasks() {
+        assert!(WAITING_TWIN_SQL.contains("state = 'queued' AND attempts = 0"));
+        assert!(WAITING_TWIN_SQL.contains("args = $3::jsonb AND kwargs = $4::jsonb"));
+        assert!(WAITING_LOCK_SQL.contains("pg_advisory_xact_lock"));
+    }
+
+    /// Audit PR-115: no lease statement may compare or write `locked_until` with a host clock.
+    #[test]
+    fn lease_bounds_use_the_database_clock() {
+        let src = include_str!("pg.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(!code.contains("locked_until = $1"));
+        assert!(!code.contains("locked_until < $1"));
+        assert_eq!(code.matches("locked_until = clock_timestamp() + ").count(), 2);
+        assert_eq!(code.matches("locked_until < clock_timestamp()").count(), 2);
     }
 }

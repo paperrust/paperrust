@@ -76,10 +76,32 @@ fn service(state: &AppState) -> Option<Arc<Svc>> {
                 tool_groups: cfg.rs.mcp_tool_groups.clone(),
                 allow_url_fetch: cfg.rs.mcp_allow_url_fetch,
                 max_upload_bytes: cfg.rs.mcp_max_upload_bytes as usize,
+                // PR-328: `/mcp` bodies pass pl-server's body gate (2.5 MiB)
+                max_inline_upload_bytes: Some(crate::config::mcp_inline_upload_max(cfg.rs.mcp_max_upload_bytes as usize)),
                 max_ingests_per_hour: cfg.rs.mcp_max_ingests_per_hour,
                 ..Default::default()
             };
-            let store = Arc::new(PgSideStore::new(state.db().clone()));
+            if cfg.rs.mcp_max_upload_bytes as usize > crate::config::MCP_INLINE_UPLOAD_MAX_BYTES {
+                tracing::warn!(
+                    target: "pl_ai",
+                    configured = cfg.rs.mcp_max_upload_bytes,
+                    effective_inline = crate::config::MCP_INLINE_UPLOAD_MAX_BYTES,
+                    "PAPERRUST_AI_MCP_MAX_UPLOAD_BYTES is larger than what fits into one MCP request; file_base64/text are limited to the effective value, the configured value only applies to URL fetches"
+                );
+            }
+            // PR-253: audit entries the database does not take are spooled in the data directory
+            let store = Arc::new(
+                PgSideStore::new(state.db().clone()).with_audit_spool(state.config().data_dir.join(crate::pg::AUDIT_SPOOL_DIR)),
+            );
+            {
+                // entries spooled by an earlier run
+                let s = store.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = s.replay_audit_spool().await {
+                        tracing::warn!(target: "pl_ai::audit", error = %e, "replaying the ai audit spool failed");
+                    }
+                });
+            }
             let backend = Arc::new(ApiBackend::new(&api_base(), store));
             Some(Arc::new(
                 McpService::new(backend, settings, llm, Arc::new(TiktokenTruncator))
@@ -106,10 +128,12 @@ impl crate::mcp::LlmSource for DbLlmSource {
     }
 }
 
-/// Body limit for `POST /mcp`: base64 of the largest file + JSON framing.
+/// Body limit for `POST /mcp`: base64 of the largest inline file + JSON framing, never more than
+/// the server buffers anyway (PR-328: one effective limit in every layer).
 fn mcp_body_limit() -> usize {
     let max = AiConfig::from_env().map(|c| c.rs.mcp_max_upload_bytes as usize).unwrap_or(1_572_864);
-    max.saturating_mul(4) / 3 + 256 * 1024
+    let inline = crate::config::mcp_inline_upload_max(max);
+    (inline.div_ceil(3) * 4 + crate::config::MCP_REQUEST_FRAMING_BYTES).min(crate::config::MCP_REQUEST_BODY_MAX_BYTES)
 }
 
 fn disabled() -> Response {

@@ -36,6 +36,47 @@ CONSUME = os.path.join(BASE, "consume")
 STAGING = os.path.join(BASE, "staging")
 DOCS = os.path.join(BASE, "docs")
 LOCK = os.path.expanduser("~/jobs/paperrust_bench.lock")
+_LOCK_FD = None  # holds the kernel lock while this process owns the reservation
+
+
+def take_lock(tag):
+    """Reserve the machine for this run (same protocol as tools/bench-arm/lib.sh).
+
+    Started from run_all.sh the parent already holds the lock (PRBENCH_LOCK_HELD is set) and this
+    process leaves it alone. Started directly, the kernel lock on LOCK + ".flock" decides: a second
+    benchmark fails at once instead of overwriting the reservation.
+    """
+    global _LOCK_FD
+    if os.environ.get("PRBENCH_LOCK_HELD"):
+        return
+    import fcntl
+
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    fd = os.open(LOCK + ".flock", os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        sys.exit(f"Sperre {LOCK} ist vergeben - Abbruch")
+    _LOCK_FD = fd
+    with open(LOCK, "w") as f:
+        f.write(f"{os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S')} PAPERRUST BENCHMARK {tag}\n")
+
+
+def release_lock():
+    """Remove the reservation - only if this process wrote it."""
+    global _LOCK_FD
+    if _LOCK_FD is None:
+        return
+    try:
+        with open(LOCK) as f:
+            owner = f.read().split(" ", 1)[0]
+        if owner == str(os.getpid()):
+            os.remove(LOCK)
+    except OSError:
+        pass
+    os.close(_LOCK_FD)
+    _LOCK_FD = None
 PORT = 18000
 NET = "prbench_net"
 TZ = "Europe/Zurich"
@@ -902,8 +943,7 @@ def prepare(tag):
     for suffix in ("", ".stop", ".abort"):
         if os.path.exists(samples + suffix):
             os.remove(samples + suffix)
-    with open(LOCK, "w") as f:
-        f.write(f"{os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S')} PAPERRUST BENCHMARK {tag}\n")
+    take_lock(tag)
     while mem_avail() < 2000:
         log(f"warte auf RAM ({mem_avail()} MB)")
         time.sleep(30)
@@ -938,8 +978,7 @@ def finish(sp, res, out, sampler, samples):
     teardown(sp)
     with open(out, "w") as f:
         json.dump(res, f, indent=1, ensure_ascii=False)
-    if os.path.exists(LOCK):
-        os.remove(LOCK)
+    release_lock()
     log("fertig", out)
 
 

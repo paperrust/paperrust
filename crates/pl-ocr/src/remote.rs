@@ -41,6 +41,10 @@ pub const MAX_POLL: Duration = Duration::from_secs(30 * 60);
 /// Maximum size of a response from Azure (JSON or archive PDF), security review 2026-11-19 F10.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Largest document that is sent to Azure (PR-076): the service itself accepts at most 500 MB,
+/// and the request body (Base64 in JSON) is built in memory. Checked before the file is read.
+pub const MAX_UPLOAD_BYTES: u64 = 500 * 1024 * 1024;
+
 /// Pinned address: host name and checked socket address.
 pub type Pin = (String, std::net::SocketAddr);
 
@@ -207,6 +211,18 @@ pub fn parse(
         Some(RemoteDecision::CallAzure) => {
             let endpoint = cfg.endpoint.clone().unwrap_or_default();
             let key = cfg.api_key.clone().unwrap_or_default();
+            // PR-446: refuse a plain-HTTP endpoint before the document is even read.
+            let (url, _) = validate_and_pin(&endpoint, true).map_err(|e| OcrError::Parse(format!("Invalid remote OCR endpoint: {e}")))?;
+            require_https(&url).map_err(|e| OcrError::Parse(format!("Invalid remote OCR endpoint: {e}")))?;
+            // PR-076: size limit before reading (the worker keeps running, the task fails cleanly).
+            let size = std::fs::metadata(document)?.len();
+            if size > MAX_UPLOAD_BYTES {
+                return Err(OcrError::Parse(format!(
+                    "Azure AI Vision parsing failed: the document ({} MiB) exceeds the remote OCR upload limit of {} MiB",
+                    size / (1024 * 1024),
+                    MAX_UPLOAD_BYTES / (1024 * 1024)
+                )));
+            }
             let data = std::fs::read(document)?;
             let (text, pdf) = azure_analyze(&endpoint, &key, data, cfg.allow_internal_endpoints)?;
             std::fs::create_dir_all(tempdir)?;
@@ -218,11 +234,54 @@ pub fn parse(
     }
 }
 
+/// PR-446: the document and the subscription key only travel encrypted. Plain `http` is accepted
+/// for the local machine alone (loopback address, `localhost`), which is what tests and a local
+/// mock use; every other endpoint must be `https`. PaperRust rule, upstream accepts any `http`.
+pub fn require_https(url: &reqwest::Url) -> std::result::Result<(), String> {
+    if url.scheme().eq_ignore_ascii_case("https") {
+        return Ok(());
+    }
+    let local = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        None => false,
+    };
+    if local { Ok(()) } else { Err("Remote OCR needs an https:// endpoint (plain http is only allowed for localhost).".into()) }
+}
+
+/// Request body `{"base64Source":"…"}` written in one buffer of the final size (PR-076: no JSON
+/// value and no second serialized copy; Base64 needs no JSON escaping).
+fn analyze_body(document: &[u8]) -> String {
+    use base64::Engine as _;
+    const HEAD: &str = "{\"base64Source\":\"";
+    let mut body = String::with_capacity(HEAD.len() + document.len().div_ceil(3) * 4 + 2);
+    body.push_str(HEAD);
+    base64::engine::general_purpose::STANDARD.encode_string(document, &mut body);
+    body.push_str("\"}");
+    body
+}
+
+/// Does the archive answer look like a PDF (PR-077)? An HTML error page with status 200 does not.
+fn looks_like_pdf(body: &[u8]) -> bool {
+    body.windows(5).take(1024).any(|w| w == b"%PDF-")
+}
+
 /// Azure call (blocking). Runs in its own thread with its own Tokio runtime so that it can be
 /// called from synchronous as well as asynchronous context.
 pub fn azure_analyze(endpoint: &str, api_key: &str, document: Vec<u8>, allow_internal: bool) -> Result<(String, Vec<u8>)> {
     let (base, pin) =
         validate_and_pin(endpoint, allow_internal).map_err(|e| OcrError::Parse(format!("Invalid remote OCR endpoint: {e}")))?;
+    require_https(&base).map_err(|e| OcrError::Parse(format!("Invalid remote OCR endpoint: {e}")))?;
+    if document.len() as u64 > MAX_UPLOAD_BYTES {
+        return Err(OcrError::Parse(format!(
+            "Azure AI Vision parsing failed: the document exceeds the remote OCR upload limit of {} MiB",
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        )));
+    }
     run_azure(base, endpoint, api_key, document, allow_internal, pin)
 }
 
@@ -317,7 +376,6 @@ async fn azure_flow(
     allow_internal: bool,
     pin: Option<Pin>,
 ) -> std::result::Result<(String, Vec<u8>), String> {
-    use base64::Engine as _;
     let origin = base.clone();
     let pinned = pin.is_some();
     // Redirects only within the same host (the key stays there) and checked again.
@@ -348,12 +406,13 @@ async fn azure_flow(
     let analyze = format!(
         "{endpoint}/documentintelligence/documentModels/{MODEL_ID}:analyze?api-version={API_VERSION}&outputContentFormat=text&output=pdf"
     );
-    let body = serde_json::json!({ "base64Source": base64::engine::general_purpose::STANDARD.encode(&document) });
+    let body = analyze_body(&document);
+    drop(document);
     let resp = client
         .post(&analyze)
         .header("Ocp-Apim-Subscription-Key", &key)
         .header("Content-Type", "application/json")
-        .body(body.to_string())
+        .body(body)
         .send()
         .await
         .map_err(|e| e.without_url().to_string())?;
@@ -392,7 +451,11 @@ async fn azure_flow(
         }
         let v: serde_json::Value = serde_json::from_slice(&b).map_err(|e| format!("invalid JSON from Azure: {e}"))?;
         match v["status"].as_str() {
-            Some("succeeded") => break v["analyzeResult"]["content"].as_str().unwrap_or_default().to_string(),
+            // PR-077: a "succeeded" answer without the text field is not a result.
+            Some("succeeded") => match v["analyzeResult"]["content"].as_str() {
+                Some(c) => break c.to_string(),
+                None => return Err("analysis result has no text content (analyzeResult.content)".into()),
+            },
             Some("failed") | Some("canceled") => return Err(azure_error(status, &b)),
             _ => {}
         }
@@ -408,6 +471,9 @@ async fn azure_flow(
     let b = read_limited(r).await?;
     if !status.is_success() {
         return Err(azure_error(status, &b));
+    }
+    if !looks_like_pdf(&b) {
+        return Err("the archive answer is not a PDF".into());
     }
     Ok((content, b))
 }
@@ -429,6 +495,53 @@ mod tests {
         assert!(is_public_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_public_ip("100.64.1.1".parse().unwrap()));
         assert!(!is_public_ip("::ffff:10.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn https_required_outside_localhost() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(require_https(&u("https://x.cognitiveservices.azure.com/")).is_ok());
+        assert!(require_https(&u("http://127.0.0.1:9/")).is_ok());
+        assert!(require_https(&u("http://[::1]:9/")).is_ok());
+        assert!(require_https(&u("http://localhost:9/")).is_ok());
+        assert!(require_https(&u("http://x.cognitiveservices.azure.com/")).is_err());
+        assert!(require_https(&u("http://192.0.2.10/")).is_err());
+        assert!(require_https(&u("http://localhost.example.com/")).is_err());
+        // refused before any request, with a clear text and without the key
+        let e = azure_analyze("http://192.0.2.10/", "secret-key", b"x".to_vec(), true).unwrap_err();
+        assert!(e.message().contains("https://") && !e.message().contains("secret-key"), "{}", e.message());
+    }
+
+    #[test]
+    fn body_and_pdf_check() {
+        use base64::Engine as _;
+        let v: serde_json::Value = serde_json::from_str(&analyze_body(b"\x89PNG \"fake\"")).unwrap();
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(v["base64Source"].as_str().unwrap()).unwrap(), b"\x89PNG \"fake\"");
+        assert_eq!(analyze_body(b""), "{\"base64Source\":\"\"}");
+        assert!(looks_like_pdf(b"%PDF-1.7\n"));
+        assert!(!looks_like_pdf(b"<html><body>502 Bad Gateway</body></html>"));
+        assert!(!looks_like_pdf(b""));
+    }
+
+    #[test]
+    fn oversized_upload_is_refused_before_reading() {
+        let dir = std::env::temp_dir().join(format!("pl-ocr-remote-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("big.pdf");
+        // sparse file: only the length counts, nothing is read
+        let f = std::fs::File::create(&doc).unwrap();
+        f.set_len(MAX_UPLOAD_BYTES + 1).unwrap();
+        drop(f);
+        let cfg = RemoteOcrConfig {
+            engine: Some("azureai".into()),
+            api_key: Some("k".into()),
+            endpoint: Some("http://127.0.0.1:9".into()),
+            mode: crate::config::RemoteOcrMode::Always,
+            allow_internal_endpoints: true,
+        };
+        let e = parse(&cfg, &dir, &doc, "application/pdf", true, &|_| None).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(e.message().contains("upload limit"), "{}", e.message());
     }
 
     #[test]

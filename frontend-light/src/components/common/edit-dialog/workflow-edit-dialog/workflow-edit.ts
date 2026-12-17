@@ -185,6 +185,22 @@ export function applyFilters(trigger: Record<string, any>, filters: FilterForm[]
   return trigger
 }
 
+/**
+ * Audit PR-175: the server shows stored secrets (document passwords of an action, values of webhook
+ * headers) only as this mask. Sent back unchanged it means "keep the stored value" – passwords by
+ * position (same number of lines), header values by name. The editors therefore pass it through as is.
+ */
+export const SECRET_MASK = '**********'
+
+/** Does the action (API shape or form shape) show a stored secret as {@link SECRET_MASK}? */
+export function hasMaskedSecret(a: { passwords?: unknown; webhook?: { headers?: unknown } | null } | null | undefined): boolean {
+  const pw = a?.passwords
+  const lines = Array.isArray(pw) ? pw : typeof pw === 'string' ? pw.split(/[\n,]+/) : []
+  if (lines.some((l) => typeof l === 'string' && l.trim() === SECRET_MASK)) return true
+  const h = a?.webhook?.headers
+  return !!h && typeof h === 'object' && Object.values(h as Record<string, unknown>).includes(SECRET_MASK)
+}
+
 export const formatPasswords = (p: string[] = []) => p.join('\n')
 export const parsePasswords = (v: string | string[] = '') =>
   (Array.isArray(v) ? v : (v ?? '').split(/[\n,]+/)).map((e) => e.trim()).filter((e) => e.length > 0)

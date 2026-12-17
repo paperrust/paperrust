@@ -81,7 +81,7 @@ async fn folded_equals_django_form() {
                 .from_values(texts().into_iter().map(|s| sea_query::ValueTuple::One(s.into())), Alias::new("v"));
             let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
             let sql = sql.replace(r#"AS "v""#, r#"AS "v" ("t")"#);
-            let rows = sqlx::query_with(&sql, values).fetch_all(&pool).await.expect(&sql);
+            let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&pool).await.expect(&sql);
             for r in rows {
                 let text: String = r.get("t");
                 let old: Option<bool> = r.get("old");

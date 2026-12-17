@@ -32,7 +32,7 @@ async fn fresh_db() -> PgPool {
     pl_consumer::workflow_ext::forget_ready_for_tests();
     let admin = PgPool::connect(&format!("{}/postgres", server())).await.expect("connect postgres");
     drop_force(&admin).await.expect("drop");
-    sqlx::query(&format!("CREATE DATABASE {DB} TEMPLATE paperless_snapshot")).execute(&admin).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {DB} TEMPLATE paperless_snapshot"))).execute(&admin).await.expect("create");
     admin.close().await;
     sqlx::postgres::PgPoolOptions::new().max_connections(6).connect(&format!("{}/{DB}", server())).await.expect("connect test db")
 }
@@ -50,7 +50,7 @@ async fn drop_force(admin: &PgPool) -> Result<(), sqlx::Error> {
     let sql = format!("DROP DATABASE IF EXISTS {DB} WITH (FORCE)");
     let mut tries = 0;
     loop {
-        match sqlx::query(&sql).execute(admin).await {
+        match sqlx::query(sqlx::AssertSqlSafe(&*sql)).execute(admin).await {
             Ok(_) => return Ok(()),
             Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501") && tries < 60 => {
                 tries += 1;
@@ -93,7 +93,7 @@ async fn call(r: &Router, method: &str, path: &str, token: &str, body: Option<Va
 }
 
 async fn scalar_i64(pool: &PgPool, sql: &str) -> i64 {
-    sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await.unwrap()
+    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).fetch_one(pool).await.unwrap()
 }
 
 struct Fixture {

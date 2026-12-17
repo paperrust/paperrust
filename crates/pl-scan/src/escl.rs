@@ -10,10 +10,21 @@
 //!
 //! `base` always ends with `/` (e.g. `http://192.168.1.20:8080/eSCL/`). `Location` may only point to
 //! the same host/port (otherwise an error, so that a device cannot redirect the server).
+//!
+//! HTTPS (PR-168): printers have self-signed certificates, so the chain of a public CA proves
+//! nothing here. Instead the device is bound to **its** certificate ([`TlsTrust`]): when an
+//! administrator registers the scanner, the SHA-256 fingerprint of the certificate it presents is
+//! stored; afterwards only exactly this certificate is accepted (and the handshake signature is
+//! verified, so the peer must own its key). A different certificate fails the request before
+//! anything is sent or read ([`ScanError::CertificateChanged`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use tokio_rustls::rustls;
 use url::Url;
 
 use crate::xml::{self, Node};
@@ -41,10 +52,31 @@ pub enum ScanError {
     Protocol(String),
     #[error("page too large")]
     TooLarge,
+    /// The device delivered more pages than allowed per job (limit in the field).
+    #[error("scan has more than {0} pages; nothing was imported")]
+    TooManyPages(usize),
+    /// The pages of one job together exceed the byte budget (limit in bytes in the field).
+    #[error("scan is larger than {} MiB in total; nothing was imported", mib(*.0))]
+    JobTooLarge(u64),
     #[error("could not build the PDF: {0}")]
     Pdf(String),
     #[error("could not hand the scan to the consumer: {0}")]
     Intake(String),
+    /// The https scanner presents another certificate than the one confirmed for it.
+    #[error("the scanner presents a different TLS certificate than the confirmed one; nothing was scanned")]
+    CertificateChanged,
+    /// The https scanner has no confirmed certificate yet (registered before certificates were
+    /// bound to devices).
+    #[error("the TLS certificate of this scanner has not been confirmed yet; an administrator has to confirm it (or remove and add the scanner again)")]
+    CertificateUnconfirmed,
+    /// The memory budget shared by all running scan jobs is used up (limit in bytes in the field).
+    #[error("the server is busy with other scans (shared memory budget of {} MiB); nothing was imported", mib(*.0))]
+    MemoryBudget(u64),
+}
+
+/// Bytes → MiB for messages (at least 1, so that tiny test limits do not read as "0 MiB").
+fn mib(bytes: u64) -> u64 {
+    bytes.div_ceil(1024 * 1024).max(1)
 }
 
 impl ScanError {
@@ -59,8 +91,13 @@ impl ScanError {
             ScanError::Unsupported(_) => "unsupported",
             ScanError::Protocol(_) => "protocol",
             ScanError::TooLarge => "too_large",
+            ScanError::TooManyPages(_) => "too_many_pages",
+            ScanError::JobTooLarge(_) => "job_too_large",
             ScanError::Pdf(_) => "pdf",
             ScanError::Intake(_) => "intake",
+            ScanError::CertificateChanged => "certificate_changed",
+            ScanError::CertificateUnconfirmed => "certificate_unconfirmed",
+            ScanError::MemoryBudget(_) => "server_busy",
         }
     }
 }
@@ -285,10 +322,17 @@ impl Status {
     pub fn adf_empty(&self) -> bool {
         self.adf_state.as_deref() == Some("ScannerAdfEmpty")
     }
-    /// State of a job (the path end must match).
+    /// State of a job (the last path segment must match).
+    ///
+    /// S-1: the segment must match as a whole. A plain suffix test let job `…/ScanJobs/1` match
+    /// another job `…/ScanJobs/21` listed first (devices with numeric job ids), so the state or
+    /// jam reasons of an older job were taken for this one.
     pub fn job(&self, job_url: &str) -> Option<&(String, String, Vec<String>)> {
         let tail = job_url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-        self.jobs.iter().find(|(uri, _, _)| !tail.is_empty() && uri.trim_end_matches('/').ends_with(tail))
+        if tail.is_empty() {
+            return None;
+        }
+        self.jobs.iter().find(|(uri, _, _)| uri.trim_end_matches('/').rsplit('/').next() == Some(tail))
     }
 }
 
@@ -452,54 +496,168 @@ pub fn normalize_base(input: &str) -> Result<Url, String> {
     Ok(u)
 }
 
+/// SHA-256 of a certificate (DER) as lower-case hex – the stored identity of an https scanner.
+pub fn cert_fingerprint(der: &[u8]) -> String {
+    Sha256::digest(der).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How an https scanner proves that it is the registered device (PR-168).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsTrust {
+    /// Accept the certificate the device presents and remember its fingerprint
+    /// ([`Client::seen_fingerprint`]). Only for the explicit act of an administrator: registering
+    /// a scanner or confirming a new certificate.
+    Capture,
+    /// Accept only the certificate with this fingerprint ([`cert_fingerprint`]).
+    Pinned(String),
+}
+
+/// Certificate check of the eSCL client: the leaf certificate must be the pinned one (or is
+/// recorded in capture mode); the handshake signature is verified with the normal algorithms.
+#[derive(Debug)]
+struct PinVerifier {
+    /// `None` = no certificate confirmed and not capturing → every certificate is refused.
+    trust: Option<TlsTrust>,
+    seen: Mutex<Option<String>>,
+    refused: AtomicBool,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let fp = cert_fingerprint(end_entity.as_ref());
+        let ok = match &self.trust {
+            Some(TlsTrust::Capture) => true,
+            Some(TlsTrust::Pinned(want)) => want.eq_ignore_ascii_case(&fp),
+            None => false,
+        };
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = Some(fp);
+        }
+        if ok {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            self.refused.store(true, Ordering::SeqCst);
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base: Url,
-}
-
-fn net_err(e: reqwest::Error) -> ScanError {
-    // No URL in the text (could carry internal addresses in error pages) – only the kind.
-    let kind = if e.is_timeout() {
-        "timeout"
-    } else if e.is_connect() {
-        "connection failed"
-    } else {
-        "request failed"
-    };
-    ScanError::Unreachable(kind.into())
+    tls: Arc<PinVerifier>,
 }
 
 impl Client {
+    /// Client without a confirmed certificate: plain `http` works, every `https` request fails
+    /// with [`ScanError::CertificateUnconfirmed`]. For https use [`Client::with_trust`].
     pub fn new(base: Url) -> Result<Client, ScanError> {
+        Self::build(base, None)
+    }
+
+    /// Client for a scanner whose https identity is `trust` (ignored for plain `http`).
+    pub fn with_trust(base: Url, trust: TlsTrust) -> Result<Client, ScanError> {
+        Self::build(base, Some(trust))
+    }
+
+    fn build(base: Url, trust: Option<TlsTrust>) -> Result<Client, ScanError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = Arc::new(PinVerifier { trust, seen: Mutex::new(None), refused: AtomicBool::new(false), provider: provider.clone() });
+        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ScanError::Unreachable(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(tls.clone())
+            .with_no_client_auth();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(180))
             .redirect(reqwest::redirect::Policy::none())
-            // Printers on the LAN have self-signed certificates (_uscans._tcp); the content is only
-            // the scan result anyway. See contract "Sicherheit".
-            .danger_accept_invalid_certs(true)
+            // Printers on the LAN have self-signed certificates (_uscans._tcp): no CA chain, the
+            // device is bound to its own certificate instead (PinVerifier, PR-168).
+            .use_preconfigured_tls(tls_config)
             .user_agent(pl_core::brand::USER_AGENT)
             .build()
             .map_err(|e| ScanError::Unreachable(e.to_string()))?;
-        Ok(Client { http, base })
+        Ok(Client { http, base, tls })
     }
 
     pub fn base(&self) -> &Url {
         &self.base
     }
 
+    /// Does this client talk https (certificate bound to the device)?
+    pub fn is_https(&self) -> bool {
+        self.base.scheme() == "https"
+    }
+
+    /// Fingerprint of the certificate the device presented in the last handshake (also of a
+    /// refused one). `None` before the first https connection.
+    pub fn seen_fingerprint(&self) -> Option<String> {
+        self.tls.seen.lock().ok().and_then(|s| s.clone())
+    }
+
+    /// Error of a failed request. No URL in the text (could carry internal addresses in error
+    /// pages) – only the kind. A certificate refused by [`PinVerifier`] gets its own error.
+    fn net_err(&self, e: reqwest::Error) -> ScanError {
+        if self.tls.refused.swap(false, Ordering::SeqCst) {
+            return match self.tls.trust {
+                Some(_) => ScanError::CertificateChanged,
+                None => ScanError::CertificateUnconfirmed,
+            };
+        }
+        let kind = if e.is_timeout() {
+            "timeout"
+        } else if e.is_connect() {
+            "connection failed"
+        } else {
+            "request failed"
+        };
+        ScanError::Unreachable(kind.into())
+    }
+
     fn url(&self, rel: &str) -> Result<Url, ScanError> {
         self.base.join(rel).map_err(|e| ScanError::Protocol(e.to_string()))
     }
 
-    async fn read_limited(resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, ScanError> {
+    async fn read_limited(&self, resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, ScanError> {
         let mut resp = resp;
         if resp.content_length().is_some_and(|l| l as usize > limit) {
             return Err(ScanError::TooLarge);
         }
         let mut out = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(net_err)? {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| self.net_err(e))? {
             if out.len() + chunk.len() > limit {
                 return Err(ScanError::TooLarge);
             }
@@ -509,19 +667,19 @@ impl Client {
     }
 
     pub async fn capabilities(&self) -> Result<Capabilities, ScanError> {
-        let resp = self.http.get(self.url("ScannerCapabilities")?).send().await.map_err(net_err)?;
+        let resp = self.http.get(self.url("ScannerCapabilities")?).send().await.map_err(|e| self.net_err(e))?;
         if !resp.status().is_success() {
             return Err(ScanError::Protocol(format!("capabilities: HTTP {}", resp.status().as_u16())));
         }
-        parse_capabilities(&Self::read_limited(resp, MAX_XML_BYTES).await?)
+        parse_capabilities(&self.read_limited(resp, MAX_XML_BYTES).await?)
     }
 
     pub async fn status(&self) -> Result<Status, ScanError> {
-        let resp = self.http.get(self.url("ScannerStatus")?).send().await.map_err(net_err)?;
+        let resp = self.http.get(self.url("ScannerStatus")?).send().await.map_err(|e| self.net_err(e))?;
         if !resp.status().is_success() {
             return Err(ScanError::Protocol(format!("status: HTTP {}", resp.status().as_u16())));
         }
-        parse_status(&Self::read_limited(resp, MAX_XML_BYTES).await?)
+        parse_status(&self.read_limited(resp, MAX_XML_BYTES).await?)
     }
 
     /// Create a job → job URL.
@@ -533,7 +691,7 @@ impl Client {
             .body(settings.to_xml())
             .send()
             .await
-            .map_err(net_err)?;
+            .map_err(|e| self.net_err(e))?;
         let code = resp.status().as_u16();
         match code {
             200 | 201 => {}
@@ -558,9 +716,16 @@ impl Client {
     }
 
     pub async fn next_document(&self, job: &Url) -> Result<Next, ScanError> {
+        self.next_document_limited(job, MAX_PAGE_BYTES).await
+    }
+
+    /// Like [`Client::next_document`], but the page may be at most `limit` bytes
+    /// (≤ [`MAX_PAGE_BYTES`]); larger → [`ScanError::TooLarge`] without reading the rest.
+    pub async fn next_document_limited(&self, job: &Url, limit: usize) -> Result<Next, ScanError> {
+        let limit = limit.min(MAX_PAGE_BYTES);
         let base = job.as_str().trim_end_matches('/');
         let url = Url::parse(&format!("{base}/NextDocument")).map_err(|e| ScanError::Protocol(e.to_string()))?;
-        let resp = self.http.get(url).send().await.map_err(net_err)?;
+        let resp = self.http.get(url).send().await.map_err(|e| self.net_err(e))?;
         let code = resp.status().as_u16();
         match code {
             200 => {
@@ -570,7 +735,7 @@ impl Client {
                     .and_then(|v| v.to_str().ok())
                     .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
                     .unwrap_or_default();
-                let data = Self::read_limited(resp, MAX_PAGE_BYTES).await?;
+                let data = self.read_limited(resp, limit).await?;
                 if data.is_empty() {
                     return Ok(Next::Failed(204));
                 }
@@ -643,6 +808,26 @@ mod tests {
         assert_eq!(s.job("http://h/eSCL/ScanJobs/abc").unwrap().1, "Aborted");
     }
 
+    /// S-1: a job id that is a suffix of another listed job's id does not take that job's state.
+    #[test]
+    fn job_lookup_matches_whole_segment() {
+        let s = Status {
+            state: "Idle".into(),
+            adf_state: None,
+            jobs: vec![
+                ("/eSCL/ScanJobs/21".into(), "Aborted".into(), vec!["AdfJam".into()]),
+                ("/eSCL/ScanJobs/1/".into(), "Completed".into(), vec![]),
+            ],
+        };
+        assert_eq!(s.job("http://h/eSCL/ScanJobs/1").unwrap().1, "Completed");
+        assert_eq!(s.job("http://h/eSCL/ScanJobs/21/").unwrap().1, "Aborted");
+        assert!(s.job("http://h/eSCL/ScanJobs/2").is_none());
+        assert!(s.job("http://h/").is_none());
+        // a full URL in JobUri works as well
+        let s = Status { jobs: vec![("http://h/eSCL/ScanJobs/abc".into(), "Processing".into(), vec![])], ..Status::default() };
+        assert_eq!(s.job("/eSCL/ScanJobs/abc").unwrap().1, "Processing");
+    }
+
     #[test]
     fn base_urls() {
         assert_eq!(normalize_base("192.168.1.20").unwrap().as_str(), "http://192.168.1.20/eSCL/");
@@ -650,5 +835,17 @@ mod tests {
         assert_eq!(normalize_base("http://10.0.0.5:8080/escl/").unwrap().as_str(), "http://10.0.0.5:8080/escl/");
         assert!(normalize_base("ftp://x").is_err());
         assert!(normalize_base("http://u:p@x").is_err());
+    }
+
+    #[test]
+    fn fingerprint_format_and_error_codes() {
+        // sha256("") – lower-case hex, 64 characters
+        assert_eq!(cert_fingerprint(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(ScanError::CertificateChanged.code(), "certificate_changed");
+        assert_eq!(ScanError::CertificateUnconfirmed.code(), "certificate_unconfirmed");
+        assert_eq!(ScanError::MemoryBudget(2048 * 1024 * 1024).code(), "server_busy");
+        assert!(ScanError::MemoryBudget(2048 * 1024 * 1024).to_string().contains("2048 MiB"));
+        let c = Client::new(normalize_base("https://127.0.0.1:9/eSCL/").unwrap()).unwrap();
+        assert!(c.is_https() && c.seen_fingerprint().is_none());
     }
 }

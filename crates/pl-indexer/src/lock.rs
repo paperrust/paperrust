@@ -34,31 +34,77 @@ pub struct IndexFileLock {
     path: PathBuf,
 }
 
+/// Result of one lock attempt.
+enum Attempt {
+    Locked(IndexFileLock),
+    /// another writer holds the lock
+    Busy,
+    /// the lock file could not be opened: permission denied
+    Denied(std::io::Error),
+}
+
+/// Is "permission denied" on opening the lock file an access error (PR-431) rather than contention?
+/// Unix: always (a held `flock` never denies the open). Windows: a name pending deletion after
+/// another writer released the lock, or a scanner holding the file, also answers "access denied"
+/// for a moment; there it is an access error only if every attempt of a whole timeout was denied
+/// and the lock was never seen as merely held.
+fn denied_is_access_error(windows: bool, saw_busy: bool, timed_out: bool) -> bool {
+    if windows { timed_out && !saw_busy } else { true }
+}
+
 impl IndexFileLock {
-    /// One non-blocking attempt. `Ok(None)` = held elsewhere (or transient open
-    /// contention, e.g. a Windows name pending deletion after a Python release).
-    pub fn try_acquire(index_dir: &Path) -> Result<Option<Self>> {
+    fn attempt(index_dir: &Path) -> Result<Attempt> {
         let path = index_dir.join(LOCK_FILE);
         let file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(Attempt::Denied(e)),
             Err(e) => return Err(e.into()),
         };
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { file: Some(file), path })),
-            Err(TryLockError::WouldBlock) => Ok(None),
+            Ok(()) => Ok(Attempt::Locked(Self { file: Some(file), path })),
+            Err(TryLockError::WouldBlock) => Ok(Attempt::Busy),
             Err(TryLockError::Error(e)) => Err(e.into()),
         }
     }
 
-    /// `FileLock.acquire(timeout)`: poll until acquired or the timeout passes.
+    fn access_error(index_dir: &Path, source: std::io::Error) -> IndexerError {
+        IndexerError::LockAccess { path: index_dir.join(LOCK_FILE).display().to_string(), source }
+    }
+
+    /// One non-blocking attempt. `Ok(None)` = held elsewhere (or, on Windows, transient open
+    /// contention, e.g. a name pending deletion after a Python release). Missing Unix file
+    /// permissions are an error ([`IndexerError::LockAccess`]), not a held lock (PR-431).
+    pub fn try_acquire(index_dir: &Path) -> Result<Option<Self>> {
+        match Self::attempt(index_dir)? {
+            Attempt::Locked(lock) => Ok(Some(lock)),
+            Attempt::Busy => Ok(None),
+            Attempt::Denied(e) if denied_is_access_error(cfg!(windows), false, false) => Err(Self::access_error(index_dir, e)),
+            Attempt::Denied(_) => Ok(None),
+        }
+    }
+
+    /// `FileLock.acquire(timeout)`: poll until acquired or the timeout passes. A lock file that
+    /// cannot be opened for lack of permissions ends in [`IndexerError::LockAccess`] instead of
+    /// looking like a writer that never lets go (PR-431; see [`denied_is_access_error`]).
     pub async fn acquire(index_dir: &Path, timeout: Duration) -> Result<Option<Self>> {
         let start = Instant::now();
+        let mut saw_busy = false;
         loop {
-            if let Some(lock) = Self::try_acquire(index_dir)? {
-                return Ok(Some(lock));
+            let denied = match Self::attempt(index_dir)? {
+                Attempt::Locked(lock) => return Ok(Some(lock)),
+                Attempt::Busy => {
+                    saw_busy = true;
+                    None
+                }
+                Attempt::Denied(e) => Some(e),
+            };
+            let timed_out = start.elapsed() >= timeout;
+            if let Some(e) = denied
+                && denied_is_access_error(cfg!(windows), saw_busy, timed_out)
+            {
+                return Err(Self::access_error(index_dir, e));
             }
-            if start.elapsed() >= timeout {
+            if timed_out {
                 return Ok(None);
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -101,6 +147,38 @@ impl Drop for IndexFileLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR-431: missing file permissions must surface as an access error; real contention and the
+    /// short Windows "access denied" after a release keep being retried.
+    #[test]
+    fn permission_denied_is_contention_only_briefly_on_windows() {
+        // Unix: at once, whatever else was seen
+        assert!(denied_is_access_error(false, false, false));
+        assert!(denied_is_access_error(false, true, false));
+        // Windows: retried while the timeout runs ...
+        assert!(!denied_is_access_error(true, false, false));
+        // ... and still contention if the lock was seen held in between
+        assert!(!denied_is_access_error(true, true, true));
+        // ... but an error once a whole timeout brought nothing but "access denied"
+        assert!(denied_is_access_error(true, false, true));
+    }
+
+    /// PR-431 (Unix): a lock file the service account may not open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_lock_file_is_an_access_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(LOCK_FILE), b"").unwrap();
+        std::fs::set_permissions(dir.path().join(LOCK_FILE), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // root ignores file modes: nothing to test then
+        if OpenOptions::new().read(true).write(true).open(dir.path().join(LOCK_FILE)).is_ok() {
+            return;
+        }
+        assert!(matches!(IndexFileLock::try_acquire(dir.path()), Err(IndexerError::LockAccess { .. })));
+        let r = IndexFileLock::acquire_with_retries(dir.path(), Duration::from_millis(50)).await;
+        assert!(matches!(r, Err(IndexerError::LockAccess { .. })), "not LockExhausted: {r:?}");
+    }
 
     #[tokio::test]
     async fn exclusive_within_process() {

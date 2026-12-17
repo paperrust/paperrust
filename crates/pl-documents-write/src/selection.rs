@@ -36,7 +36,7 @@ pub async fn all_documents_exist(conn: &mut PgConnection, ids: &[i64]) -> Result
         .and_where(Expr::col(a("deleted_at")).is_null())
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let (n,): (i64,) = sqlx::query_as_with(&sql, values).fetch_one(&mut *conn).await?;
+    let (n,): (i64,) = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *conn).await?;
     Ok(usize::try_from(n).ok() == Some(ids.len()))
 }
 

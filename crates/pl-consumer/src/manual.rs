@@ -24,6 +24,21 @@ pub struct ManualRunReport {
     pub failed: Vec<i64>,
     /// `false` if the workflow no longer exists (warning, no exception).
     pub workflow_found: bool,
+    /// Audit PR-267: set when the run was refused because the user who started it no longer
+    /// exists or is inactive; nothing was applied.
+    pub refused: Option<String>,
+}
+
+/// Audit PR-267: is the user who queued a manual run still there and active?
+pub const ACTOR_ACTIVE_SQL: &str = "SELECT is_active FROM auth_user WHERE id = $1";
+
+/// `None` = run; `Some(reason)` = refuse. `active` is the row read with [`ACTOR_ACTIVE_SQL`]
+/// (`None` = the user no longer exists).
+pub fn actor_refusal(actor_id: i64, active: Option<bool>) -> Option<String> {
+    match active {
+        Some(true) => None,
+        _ => Some(format!("user {actor_id} no longer exists or is inactive")),
+    }
 }
 
 /// Root documents from `ids` (not deleted) in the order `-created, id`.
@@ -55,8 +70,34 @@ impl Consumer {
         filter_documents: bool,
         match_trigger: Option<i64>,
     ) -> Result<ManualRunReport, sqlx::Error> {
+        self.run_workflows_for_documents_by(document_ids, workflow_id, filter_documents, match_trigger, None).await
+    }
+
+    /// Audit PR-267: like [`Self::run_workflows_for_documents_as`] for a run a user started
+    /// (`actor_id` from the task kwargs). The user is the actor of the audit entries; when the
+    /// user no longer exists or is inactive at run time, nothing is applied and
+    /// [`ManualRunReport::refused`] says why. `None` = system run (as before, no actor).
+    pub async fn run_workflows_for_documents_by(
+        &self,
+        document_ids: &[i64],
+        workflow_id: i64,
+        filter_documents: bool,
+        match_trigger: Option<i64>,
+        actor_id: Option<i64>,
+    ) -> Result<ManualRunReport, sqlx::Error> {
         let mut report = ManualRunReport::default();
         let mut conn = self.pool.acquire().await?;
+        if let Some(actor) = actor_id {
+            let active: Option<bool> = match i32::try_from(actor) {
+                Ok(id) => sqlx::query_scalar(ACTOR_ACTIVE_SQL).bind(id).fetch_optional(&mut *conn).await?,
+                Err(_) => None,
+            };
+            if let Some(why) = actor_refusal(actor, active) {
+                tracing::warn!(target: "paperless.tasks", workflow = workflow_id, actor, "Manual workflow run refused: {why}");
+                report.refused = Some(why);
+                return Ok(report);
+            }
+        }
         let Some(workflow) = workflows::workflow_by_id(&mut conn, workflow_id).await? else {
             tracing::warn!(target: "paperless.tasks", "Manual workflow run requested for missing workflow {workflow_id}");
             return Ok(report);
@@ -64,7 +105,7 @@ impl Consumer {
         report.workflow_found = true;
         let ids32: Vec<i32> = document_ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
         let docs: Vec<i32> = sqlx::query_scalar(ROOT_DOCS_SQL).bind(&ids32).fetch_all(&mut *conn).await?;
-        let audit = crate::audit::AuditLog { enabled: self.settings.audit_log_enabled, actor_id: None };
+        let audit = crate::audit::AuditLog { enabled: self.settings.audit_log_enabled, actor_id };
         let trigger = match_trigger.unwrap_or(pl_matching::workflow::TRIGGER_MANUAL);
         for id in docs.into_iter().map(i64::from) {
             report.attempted.push(id);
@@ -96,9 +137,11 @@ pub struct ManualKwargs {
     pub workflow_id: i64,
     pub filter_documents: bool,
     pub match_trigger: Option<i64>,
+    /// Audit PR-267: the user who queued the run (`actor_id`; missing/`null` → system run).
+    pub actor_id: Option<i64>,
 }
 
-/// [`parse_kwargs`] + `match_trigger`.
+/// [`parse_kwargs`] + `match_trigger` + `actor_id`.
 pub fn parse_kwargs_ext(kwargs: &serde_json::Map<String, serde_json::Value>) -> Result<ManualKwargs, String> {
     let (document_ids, workflow_id, filter_documents) = parse_kwargs(kwargs)?;
     let match_trigger = match kwargs.get("match_trigger") {
@@ -108,7 +151,11 @@ pub fn parse_kwargs_ext(kwargs: &serde_json::Map<String, serde_json::Value>) -> 
             _ => return Err("match_trigger must be a trigger type of an existing document (2-5)".into()),
         },
     };
-    Ok(ManualKwargs { document_ids, workflow_id, filter_documents, match_trigger })
+    let actor_id = match kwargs.get("actor_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| "actor_id must be an integer".to_string())?),
+    };
+    Ok(ManualKwargs { document_ids, workflow_id, filter_documents, match_trigger, actor_id })
 }
 
 /// Read the kwargs of the task: (`document_ids`, `workflow_id`, `filter_documents`).
@@ -155,6 +202,21 @@ mod tests {
         assert_eq!(parse_kwargs_ext(&kw(json!({"document_ids": [1], "workflow_id": 2}))).unwrap().match_trigger, None);
         assert!(parse_kwargs_ext(&kw(json!({"document_ids": [1], "workflow_id": 2, "match_trigger": 1}))).is_err());
         assert!(parse_kwargs_ext(&kw(json!({"document_ids": [1], "workflow_id": 2, "match_trigger": "x"}))).is_err());
+    }
+
+    /// Audit PR-267: the queuing user travels in the kwargs and a missing or inactive user
+    /// refuses the run.
+    #[test]
+    fn kwargs_actor_and_refusal() {
+        let k = parse_kwargs_ext(&kw(json!({"document_ids": [1], "workflow_id": 2, "actor_id": 7}))).unwrap();
+        assert_eq!(k.actor_id, Some(7));
+        assert_eq!(parse_kwargs_ext(&kw(json!({"document_ids": [1], "workflow_id": 2}))).unwrap().actor_id, None);
+        assert_eq!(parse_kwargs_ext(&kw(json!({"document_ids": [1], "workflow_id": 2, "actor_id": null}))).unwrap().actor_id, None);
+        assert!(parse_kwargs_ext(&kw(json!({"document_ids": [1], "workflow_id": 2, "actor_id": "7"}))).is_err());
+        assert_eq!(actor_refusal(7, Some(true)), None);
+        assert!(actor_refusal(7, Some(false)).is_some());
+        assert!(actor_refusal(7, None).is_some());
+        assert!(ACTOR_ACTIVE_SQL.contains("auth_user"));
     }
 
     #[test]

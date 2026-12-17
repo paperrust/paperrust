@@ -21,6 +21,102 @@ pub const MAX_RENDER_PIXELS: u64 = 400_000_000;
 /// Largest width/height of a rasterized page in pixels.
 pub const MAX_RENDER_SIDE: f64 = 65_000.0;
 
+/// Pages above this many pixels count against the process-wide [`RenderBudget`] (AUD-1b). An A4
+/// page at 300 dpi has 8.7 Mpx, at 600 dpi 34.8 Mpx: the normal path never touches the budget
+/// (one comparison, no lock).
+pub const LARGE_RENDER_PIXELS: u64 = 64_000_000;
+
+/// Pixels of large pages that may be in flight (rendered and not yet recognized) at the same
+/// time in the whole process (AUD-1b). Equal to [`MAX_RENDER_PIXELS`], so one page of the largest
+/// allowed size (about 1.2 GB as RGB) always fits alone, and an A0 scan at 300 dpi (140 Mpx) runs
+/// next to another one; a third waits until one of them is done.
+pub const RENDER_BUDGET_PIXELS: u64 = MAX_RENDER_PIXELS;
+
+/// Process-wide budget for the pixels of large page rasters in flight (AUD-1b). Before, every
+/// parallel page could hold a raster of up to [`MAX_RENDER_PIXELS`] (about 1.6 GB bitmap plus
+/// copy each).
+///
+/// Deadlock freedom: a reservation is taken before rendering on the producer thread and dropped
+/// when the page's recognition is done; holders never wait for anything the waiter holds, and the
+/// waiter holds no reservation while it waits. A single page charges at most the whole budget,
+/// so it always fits when nothing else is in flight.
+#[derive(Debug)]
+pub struct RenderBudget {
+    max: u64,
+    used: Mutex<u64>,
+    cv: std::sync::Condvar,
+}
+
+impl RenderBudget {
+    pub const fn new(max: u64) -> Self {
+        Self { max, used: Mutex::new(0), cv: std::sync::Condvar::new() }
+    }
+
+    /// What a page of `pixels` pixels charges: nothing below [`LARGE_RENDER_PIXELS`], otherwise its
+    /// pixels, at most the whole budget.
+    pub fn charge(&self, pixels: u64) -> u64 {
+        if pixels <= LARGE_RENDER_PIXELS { 0 } else { pixels.min(self.max) }
+    }
+
+    /// Pixels currently reserved (tests, diagnostics).
+    pub fn used(&self) -> u64 {
+        *self.used.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits until the page fits and reserves it; `None` (no lock taken) for a normal-sized page.
+    pub fn acquire(&self, pixels: u64) -> Option<RenderReservation<'_>> {
+        let amount = self.charge(pixels);
+        if amount == 0 {
+            return None;
+        }
+        let mut used = self.used.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `amount <= max`, so with nothing in flight the page always fits
+        while used.saturating_add(amount) > self.max {
+            used = self.cv.wait(used).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *used += amount;
+        Some(RenderReservation { budget: self, amount })
+    }
+
+    /// Like [`Self::acquire`] without waiting: `Err(())` if the page does not fit now (tests only).
+    #[cfg(test)]
+    pub(crate) fn try_acquire(&self, pixels: u64) -> std::result::Result<Option<RenderReservation<'_>>, ()> {
+        let amount = self.charge(pixels);
+        if amount == 0 {
+            return Ok(None);
+        }
+        let mut used = self.used.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if used.saturating_add(amount) > self.max {
+            return Err(());
+        }
+        *used += amount;
+        Ok(Some(RenderReservation { budget: self, amount }))
+    }
+}
+
+/// Pixels of one large page in flight; given back when dropped.
+#[derive(Debug)]
+pub struct RenderReservation<'a> {
+    budget: &'a RenderBudget,
+    amount: u64,
+}
+
+impl Drop for RenderReservation<'_> {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *used = used.saturating_sub(self.amount);
+        drop(used);
+        self.budget.cv.notify_all();
+    }
+}
+
+static RENDER_BUDGET: RenderBudget = RenderBudget::new(RENDER_BUDGET_PIXELS);
+
+/// The process-wide [`RenderBudget`].
+pub fn render_budget() -> &'static RenderBudget {
+    &RENDER_BUDGET
+}
+
 /// Pixels of a page `w_pt` × `h_pt` (points) at `dpi` (rounded up like when rasterizing).
 pub fn page_pixels(w_pt: f64, h_pt: f64, dpi: f64) -> (f64, f64) {
     ((w_pt * dpi / 72.0).ceil().max(1.0), (h_pt * dpi / 72.0).ceil().max(1.0))
@@ -474,6 +570,45 @@ mod tests {
         // set: only that; empty does not count
         assert_eq!(pdfium_candidates(Some("C:/x/pdfium.dll".into()), Some(t.path())), vec![PathBuf::from("C:/x/pdfium.dll")]);
         assert_eq!(pdfium_candidates(Some("".into()), None), vec![PathBuf::from(lib_file_name())]);
+    }
+
+    /// AUD-1b: large pages share one pixel budget; normal pages never touch it; one page of the
+    /// largest size always fits alone; an A0 scan at 300 dpi still runs.
+    #[test]
+    fn large_renders_share_one_budget() {
+        let b = RenderBudget::new(400_000_000);
+        // A4 at 300 dpi: free
+        let (w, h) = page_pixels(595.0, 842.0, 300.0);
+        assert!(b.try_acquire((w * h) as u64).unwrap().is_none());
+        assert_eq!(b.used(), 0);
+        // A0 at 300 dpi (~140 Mpx): two fit, a third has to wait
+        let (w, h) = page_pixels(2384.0, 3370.0, 300.0);
+        let a0 = (w * h) as u64;
+        assert!(a0 > 130_000_000 && a0 < 150_000_000, "{a0}");
+        let r1 = b.try_acquire(a0).unwrap();
+        let r2 = b.try_acquire(a0).unwrap();
+        assert!(b.try_acquire(a0).is_err());
+        drop(r1);
+        let r3 = b.try_acquire(a0).unwrap();
+        drop((r2, r3));
+        assert_eq!(b.used(), 0);
+        // the largest page takes the whole budget and fits alone
+        let r = b.try_acquire(MAX_RENDER_PIXELS).unwrap();
+        assert_eq!(b.used(), 400_000_000);
+        assert!(b.try_acquire(70_000_000).is_err());
+        drop(r);
+        // more than the budget is charged as the whole budget, never refused forever
+        assert!(b.try_acquire(u64::MAX).unwrap().is_some());
+        assert_eq!(b.used(), 0);
+        // a waiting acquire proceeds when the holder is done
+        let held = b.try_acquire(300_000_000).unwrap();
+        std::thread::scope(|s| {
+            let t = s.spawn(|| b.acquire(300_000_000).map(|r| r.amount));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+            assert_eq!(t.join().unwrap(), Some(300_000_000));
+        });
+        assert_eq!(b.used(), 0);
     }
 
     #[test]

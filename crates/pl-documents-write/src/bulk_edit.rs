@@ -622,7 +622,7 @@ async fn existing_doc_ids(conn: &mut PgConnection, ids: &[i64]) -> Result<Vec<i6
         .and_where(Expr::col(a("deleted_at")).is_null())
         .to_owned();
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows: Vec<(i32,)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+    let rows: Vec<(i32,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
     Ok(rows.into_iter().map(|(i,)| i64::from(i)).collect())
 }
 
@@ -684,15 +684,21 @@ pub async fn execute(conn: &mut PgConnection, doc_ids: &[i64], params: &Params, 
                     return Err(ApiError::Uncaught("KeyError: custom field".into()));
                 };
                 let is_doclink = field.data_type == "documentlink";
-                let targets: Vec<i64> = value.as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+                let targets: Vec<i64> = crate::serializer::doclink_ids(value);
                 for doc_id in &affected {
                     if is_doclink && drf::py_truthy(value) && targets.contains(doc_id) {
                         continue;
                     }
-                    crate::cfi::update_or_create(conn, &ex.log, &ex.media, *doc_id, &field, value).await?;
+                    // Audit PR-399 (contract "Known differences"): `reflect_doclinks` finds the
+                    // targets that are no longer linked by reading the OLD list of this document,
+                    // so it has to run BEFORE the new list is saved – as the single-document path
+                    // (PATCH) does. upstream's bulk path saves first (bulk_edit.py
+                    // modify_custom_fields) and so leaves the back-links of replaced or cleared
+                    // targets standing.
                     if is_doclink {
                         crate::cfi::reflect_doclinks(conn, &ex.log, &ex.media, *doc_id, &field, &targets).await?;
                     }
+                    crate::cfi::update_or_create(conn, &ex.log, &ex.media, *doc_id, &field, value).await?;
                 }
             }
             if !remove.is_empty() && !affected.is_empty() {
@@ -710,12 +716,7 @@ pub async fn execute(conn: &mut PgConnection, doc_ids: &[i64], params: &Params, 
                 for (cid, did) in rows {
                     let Some(c) = crate::cfi::load(conn, i64::from(cid)).await? else { continue };
                     let Some(field) = crate::cfi::field_def(conn, c.field_id).await? else { continue };
-                    let targets: Vec<i64> = c
-                        .value_document_ids
-                        .as_ref()
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_i64).collect())
-                        .unwrap_or_default();
+                    let targets: Vec<i64> = c.value_document_ids.as_ref().map(crate::serializer::doclink_ids).unwrap_or_default();
                     for t in targets {
                         crate::cfi::remove_doclink(conn, &ex.log, &ex.media, i64::from(did), &field, t).await?;
                     }
@@ -779,7 +780,7 @@ pub async fn execute(conn: &mut PgConnection, doc_ids: &[i64], params: &Params, 
                 }
             }
             let (sql, values) = sel.build_sqlx(PostgresQueryBuilder);
-            let rows: Vec<(i32,)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+            let rows: Vec<(i32,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
             let affected: Vec<i64> = rows.into_iter().map(|(i,)| i64::from(i)).collect();
             if !affected.is_empty() {
                 let upd = Query::update()
@@ -788,7 +789,7 @@ pub async fn execute(conn: &mut PgConnection, doc_ids: &[i64], params: &Params, 
                     .and_where(Expr::col(a("id")).is_in(i32s(affected.iter().copied())))
                     .to_owned();
                 let (sql, values) = upd.build_sqlx(PostgresQueryBuilder);
-                sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+                sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
             }
             Ok(vec![bulk_update(affected)])
         }
@@ -812,7 +813,7 @@ pub async fn execute(conn: &mut PgConnection, doc_ids: &[i64], params: &Params, 
                     .and_where(Expr::col(a("tag_id")).is_in(i32s(remove_set.iter().copied())))
                     .to_owned();
                 let (sql, values) = del.build_sqlx(PostgresQueryBuilder);
-                sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+                sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
             }
             if !add_set.is_empty() && !affected.is_empty() {
                 let q = Query::select()
@@ -822,7 +823,7 @@ pub async fn execute(conn: &mut PgConnection, doc_ids: &[i64], params: &Params, 
                     .and_where(Expr::col(a("tag_id")).is_in(i32s(add_set.iter().copied())))
                     .to_owned();
                 let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-                let existing: HashSet<(i32, i32)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?.into_iter().collect();
+                let existing: HashSet<(i32, i32)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?.into_iter().collect();
                 let mut pairs = Vec::new();
                 for d in &affected {
                     for t in &add_set {
@@ -846,7 +847,7 @@ pub async fn execute(conn: &mut PgConnection, doc_ids: &[i64], params: &Params, 
                 upd.and_where(Expr::col(a("owner_id")).is_null());
             }
             let (sql, values) = upd.build_sqlx(PostgresQueryBuilder);
-            sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+            sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
             let affected = existing_doc_ids(conn, doc_ids).await?;
             set_permissions_for_documents(conn, spec, &affected, *merge).await?;
             Ok(vec![bulk_update(affected)])
@@ -858,17 +859,29 @@ pub async fn execute(conn: &mut PgConnection, doc_ids: &[i64], params: &Params, 
         )]),
         Params::Reprocess { remote_ocr, ai_ocr } => {
             let sources = reprocess_sources(conn, doc_ids).await?;
+            // DoS audit 2026-12: documents that already have the same reprocess task waiting
+            // (queued, never started) get no second one (one query for the whole list).
+            let options = reprocess_options(*remote_ocr, *ai_ocr);
+            let waiting = waiting_reprocess(conn, &sources, &options).await?;
             Ok(sources
                 .into_iter()
+                .filter(|id| !waiting.contains(id))
                 .map(|id| {
-                    let mut kw = json!({"document_id": id, "remote_ocr": remote_ocr});
-                    if *ai_ocr {
-                        kw["ai_ocr"] = Value::Bool(true);
-                    }
-                    Task::new(UPDATE_CONTENT_MAYBE_ARCHIVE, kw, TriggerSource::Manual)
+                    let mut kw = options.clone();
+                    kw.insert("document_id".into(), json!(id));
+                    Task::new(UPDATE_CONTENT_MAYBE_ARCHIVE, Value::Object(kw), TriggerSource::Manual)
                 })
                 .collect())
         }
+    }
+}
+
+/// Audit PR-267: name the requesting user in the kwargs of a queued manual workflow run
+/// (`actor_id`), so the worker checks that user again when the job runs and records the user as
+/// the actor. Other tasks are left as they are.
+pub fn name_actor(tasks: &mut [Task], user_id: i64) {
+    for t in tasks.iter_mut().filter(|t| t.name == RUN_WORKFLOWS_FOR_DOCUMENTS) {
+        t.kwargs.insert("actor_id".into(), json!(user_id));
     }
 }
 
@@ -899,7 +912,7 @@ async fn execute_tag(conn: &mut PgConnection, doc_ids: &[i64], tag: i64, add: bo
                 .and_where(Expr::col(a("id")).not_in_subquery(has_tag))
                 .to_owned();
             let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-            let rows: Vec<(i32,)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+            let rows: Vec<(i32,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
             for (d,) in rows {
                 affected.insert(i64::from(d));
                 pairs.push((i64::from(d), t));
@@ -919,7 +932,7 @@ async fn execute_tag(conn: &mut PgConnection, doc_ids: &[i64], tag: i64, add: bo
             .returning_col(a("document_id"))
             .to_owned();
         let (sql, values) = del.build_sqlx(PostgresQueryBuilder);
-        let rows: Vec<(i32,)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+        let rows: Vec<(i32,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
         let affected: BTreeSet<i64> = rows.into_iter().map(|(d,)| i64::from(d)).collect();
         Ok(if affected.is_empty() { Vec::new() } else { vec![bulk_update(affected.into_iter().collect())] })
     }
@@ -939,19 +952,81 @@ pub async fn reprocess_sources(conn: &mut PgConnection, doc_ids: &[i64]) -> Resu
     // ids outside int4 cannot exist
     let ids: Vec<i32> = doc_ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
     let rows: Vec<(i32,)> = sqlx::query_as(REPROCESS_SOURCES_SQL).bind(&ids).fetch_all(&mut *conn).await?;
-    let mut out: Vec<i64> = Vec::new();
-    for (source,) in rows {
-        let source = i64::from(source);
-        if !out.contains(&source) {
-            out.push(source);
-        }
+    Ok(dedup_keep_order(rows.into_iter().map(|(source,)| i64::from(source))))
+}
+
+/// The kwargs of a reprocess task without `document_id` (`remote_ocr`, plus `ai_ocr` only when
+/// set, as before).
+fn reprocess_options(remote_ocr: bool, ai_ocr: bool) -> Map<String, Value> {
+    let mut kw = Map::new();
+    kw.insert("remote_ocr".into(), Value::Bool(remote_ocr));
+    if ai_ocr {
+        kw.insert("ai_ocr".into(), Value::Bool(true));
     }
-    Ok(out)
+    kw
+}
+
+/// Documents of `ids` with a reprocess task that is waiting and has the same options: queued in
+/// the PaperRust queue, never delivered (`attempts = 0`), not revoked, not expired. Such a task
+/// will run on the current state anyway, so a second one would only repeat the OCR work
+/// (DoS audit 2026-12: no task stacking by repeated calls). jsonb comparisons only, no casts, so
+/// odd rows never make the query fail.
+const WAITING_REPROCESS_SQL: &str = "SELECT DISTINCT kwargs -> 'document_id' FROM paperrust_task_queue     WHERE task_name = $1 AND state = 'queued' AND attempts = 0       AND NOT revoke_requested AND NOT terminate_requested       AND (expires IS NULL OR expires > now())       AND jsonb_typeof(kwargs -> 'document_id') = 'number'       AND $2::jsonb @> (kwargs -> 'document_id')       AND (kwargs - 'document_id') = $3::jsonb";
+
+async fn waiting_reprocess(conn: &mut PgConnection, ids: &[i64], options: &Map<String, Value>) -> Result<HashSet<i64>, ApiError> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('paperrust_task_queue') IS NOT NULL").fetch_one(&mut *conn).await?;
+    if !exists {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<(Value,)> = sqlx::query_as(WAITING_REPROCESS_SQL)
+        .bind(UPDATE_CONTENT_MAYBE_ARCHIVE)
+        .bind(Value::from(ids.to_vec()))
+        .bind(Value::Object(options.clone()))
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(rows.into_iter().filter_map(|(v,)| v.as_i64()).collect())
+}
+
+/// Each id once, in first-seen order. Audit PR-226: a hash set instead of searching the result
+/// list per id (quadratic for large selections, inside the handler's transaction).
+fn dedup_keep_order(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
+    let mut seen: HashSet<i64> = HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit PR-267: only the manual workflow run gets the requesting user.
+    #[test]
+    fn manual_run_names_its_user() {
+        let mut tasks = vec![
+            Task::new(RUN_WORKFLOWS_FOR_DOCUMENTS, json!({"document_ids": [1], "workflow_id": 2, "filter_documents": true}), TriggerSource::Manual),
+            bulk_update(vec![1]),
+        ];
+        name_actor(&mut tasks, 7);
+        assert_eq!(tasks[0].kwargs.get("actor_id"), Some(&json!(7)));
+        assert!(!tasks[1].kwargs.contains_key("actor_id"));
+    }
+
+    /// Audit PR-226: same result and order as the former `Vec::contains` loop.
+    #[test]
+    fn reprocess_sources_deduplicated_in_order() {
+        assert_eq!(dedup_keep_order([5, 3, 5, 9, 3, 1]), vec![5, 3, 9, 1]);
+        // DoS audit 2026-12: the options compared against waiting tasks are the task kwargs
+        // without `document_id`, `ai_ocr` only when set (unchanged task shape)
+        assert_eq!(Value::Object(reprocess_options(false, false)), json!({"remote_ocr": false}));
+        assert_eq!(Value::Object(reprocess_options(true, true)), json!({"remote_ocr": true, "ai_ocr": true}));
+        assert!(dedup_keep_order([]).is_empty());
+        let many: Vec<i64> = (0..200_000).map(|i| i % 100_000).collect();
+        let out = dedup_keep_order(many);
+        assert_eq!(out.len(), 100_000);
+        assert_eq!((out[0], out[99_999]), (0, 99_999));
+    }
 
     #[test]
     fn strict_lists() {

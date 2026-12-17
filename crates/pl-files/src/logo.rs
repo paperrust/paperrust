@@ -46,6 +46,16 @@ pub fn sniff_mime(head: &[u8]) -> &'static str {
     "application/octet-stream"
 }
 
+/// Name of the uploaded logo, if any.
+///
+/// Upstream calls `ApplicationConfiguration.objects.first().app_logo`; without a configuration
+/// row that is an `AttributeError` (500). Deleting the last row is a permitted action
+/// (`paperless.delete_applicationconfiguration`), so PaperRust treats "no row" like "no uploaded
+/// logo" and goes on to `PAPERLESS_APP_LOGO` / 404 (audit PR-238, Known difference 14).
+fn uploaded_logo(app_config: Option<db::AppConfigRow>) -> Option<String> {
+    app_config.and_then(|c| c.app_logo).filter(|s| !s.is_empty())
+}
+
 /// GET /logo[/<filename>]
 pub async fn serve_logo(State(state): State<AppState>) -> Response {
     let cfg = state.config();
@@ -53,11 +63,7 @@ pub async fn serve_logo(State(state): State<AppState>) -> Response {
         Ok(c) => c,
         Err(e) => return compat::internal("logo config", e),
     };
-    // `ApplicationConfiguration.objects.first()` being None -> AttributeError -> 500
-    let Some(app_config) = app_config else {
-        return compat::internal("logo", "no ApplicationConfiguration row");
-    };
-    let uploaded = app_config.app_logo.filter(|s| !s.is_empty());
+    let uploaded = uploaded_logo(app_config);
     let (path, name, uploaded_logo) = if let Some(name) = uploaded {
         // FileSystemStorage.path -> safe_join(MEDIA_ROOT, name)
         match serve::safe_join(&cfg.media_root, &name) {
@@ -77,7 +83,8 @@ pub async fn serve_logo(State(state): State<AppState>) -> Response {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         (path, name, false)
     };
-    let mut opened = match serve::open(Some(&path)).await {
+    // PR-123: the logo must really lie below MEDIA_ROOT (links resolved).
+    let mut opened = match serve::open_within(&cfg.media_root, Some(&path)).await {
         Ok(f) => f,
         // uploaded logo missing: magic.from_file raises -> 500
         Err(OpenError::NotFound) if !uploaded_logo => return compat::django_404(),
@@ -92,7 +99,7 @@ pub async fn serve_logo(State(state): State<AppState>) -> Response {
     head.truncate(n);
     let mime = sniff_mime(&head);
     // Reopen to stream from the start (keeps memory constant).
-    let opened = match serve::open(Some(&path)).await {
+    let opened = match serve::open_within(&cfg.media_root, Some(&path)).await {
         Ok(f) => f,
         Err(_) => return compat::internal("logo", "reopen failed"),
     };
@@ -133,6 +140,16 @@ mod tests {
         assert_eq!(sniff_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), "image/jpeg");
         assert_eq!(sniff_mime(b"<?xml version=\"1.0\"?><svg xmlns=\"x\"/>"), "image/svg+xml");
         assert_eq!(sniff_mime(b"plain"), "application/octet-stream");
+    }
+
+    /// Audit PR-238: a missing configuration row is "no uploaded logo", not an internal error.
+    #[test]
+    fn missing_config_row_means_no_uploaded_logo() {
+        assert_eq!(uploaded_logo(None), None);
+        assert_eq!(uploaded_logo(Some(db::AppConfigRow::default())), None);
+        let row = |logo: &str| db::AppConfigRow { app_logo: Some(logo.to_string()), ..Default::default() };
+        assert_eq!(uploaded_logo(Some(row(""))), None);
+        assert_eq!(uploaded_logo(Some(row("logo/x.png"))).as_deref(), Some("logo/x.png"));
     }
 }
 

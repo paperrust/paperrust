@@ -58,10 +58,26 @@ b_env() {
 }
 # fresh_copy <db> <dir>: DB from paperless_snapshot + PaperRust migrations, files from data.tar
 fresh_copy() {
-  psql_su -c "DROP DATABASE IF EXISTS $1 WITH (FORCE)" -c "CREATE DATABASE $1 OWNER paperless TEMPLATE paperless_snapshot"
+  psql_su -c "DROP DATABASE IF EXISTS $1 WITH (FORCE)" -c "CREATE DATABASE $1 OWNER paperless TEMPLATE paperless_snapshot"     -c "COMMENT ON DATABASE $1 IS 'paperrust-relrun'" || return 1   # ownership marker, checked by release_reset.py
   rm -rf "$2"; mkdir -p "$2/consume" "$2/logs"; tar -xf "$REF_DIR/snapshot/data.tar" -C "$2"; mkdir -p "$2/data" "$2/media"
   "$BIN" manage migrate --no-input >"$2/logs/migrate.log" 2>&1 || { echo "migrate $1 failed"; tail -20 "$2/logs/migrate.log"; return 1; }
 }
+
+# The work dir is removed at the end and holds PID files that are killed. It must therefore be a
+# directory this script created itself (marker file) - checked BEFORE the cleanup trap is armed, so a
+# foreign directory is left untouched even when the start fails (missing binary etc.).
+WORK_MARK=".paperrust-relrun"
+WORK_DEFAULT="$(cygpath -u "${LOCALAPPDATA:-$HOME}")/Temp/prrel"
+case "$WORK" in /*|[A-Za-z]:[\\/]*) ;; *) echo "RELRUN_WORK must be an absolute path: '$WORK'"; exit 2 ;; esac
+if [[ -e "$WORK" && ! -d "$WORK" ]]; then echo "$WORK is not a directory"; exit 2; fi
+if [[ -d "$WORK" && -n "$(ls -A "$WORK")" && ! -f "$WORK/$WORK_MARK" ]]; then
+  # a default work dir kept by an earlier version (KEEP=1) is recognised by its binary copy
+  if [[ "$WORK" != "$WORK_DEFAULT" || ! -f "$WORK/paperrust-relrun.exe" ]]; then
+    echo "refusing work dir $WORK: not empty and not created by release-run.sh ($WORK_MARK missing); nothing was changed"
+    exit 2
+  fi
+fi
+mkdir -p "$WORK" && echo "managed by tests/parity/release-run.sh - removed at the end of a run" >"$WORK/$WORK_MARK"   || { echo "cannot create work dir $WORK"; exit 2; }
 
 STARTED_REF=0; STARTED_REDIS=0
 cleanup() {
@@ -74,12 +90,12 @@ cleanup() {
     for db in pl_relrun_b pl_relrun_bw pl_relrun_bw_tpl "pl_${W2_NAME}_ref" "pl_${W2_NAME}_snapshot"; do
       psql_su -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" 2>/dev/null
     done
-    rm -rf "$WORK" "$REPO/tests/parity/.$W2_NAME"
+    [[ -f "$WORK/$WORK_MARK" ]] && rm -rf "$WORK"
+    rm -rf "$REPO/tests/parity/.$W2_NAME"
   fi
 }
 trap cleanup EXIT
 
-mkdir -p "$WORK"
 cp "$SRC_BIN" "$BIN" || { echo "binary $SRC_BIN missing (cargo build -p pl-server --bin paperrust -j 2)"; exit 2; }
 echo "B binary: $SRC_BIN ($(stat -c %y "$SRC_BIN" | cut -d. -f1)), git $(git -C "$REPO" rev-parse --short HEAD)"
 rc=0

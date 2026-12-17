@@ -2,6 +2,7 @@
      /rs/api/v2/settings. Host <pngx-settings-system> in App.svelte, route settings/system[/<group>].
      Own UI without Angular counterpart; Bootstrap building blocks like the other settings tabs. -->
 <script lang="ts">
+  import { withPrefix } from '../../../../lib/script-prefix'
   import { untrack } from 'svelte'
   import { LLM_LANGUAGE_CHOICES } from '../../config/config-options'
   import { t } from '../../../../lib/i18n'
@@ -134,7 +135,7 @@
       await new Promise((r) => setTimeout(r, 3000))
       while (Date.now() - started < 180000) {
         try {
-          const res = await fetch('/rs/api/v2/server', { credentials: 'same-origin' })
+          const res = await fetch(withPrefix('/rs/api/v2/server'), { credentials: 'same-origin' })
           if (res.ok) {
             location.reload()
             return

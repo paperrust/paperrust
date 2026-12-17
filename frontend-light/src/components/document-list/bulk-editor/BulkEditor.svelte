@@ -3,6 +3,7 @@
      merge (also as versions), permissions, field values, share bundles, email. Selection query as upstream
      ({documents} or {all, filters, excluded_documents}). -->
 <script lang="ts">
+  import { withPrefix } from '../../../lib/script-prefix'
   import '../../../styles/components/bulk-editor.css'
   import { t } from '../../../lib/i18n'
   import { icon } from '../../common/bootstrap-icon/icon'
@@ -293,7 +294,7 @@
     awaitingDownload = true
     try {
       const content = dlArchive && dlOriginals ? 'both' : dlArchive ? 'archive' : 'originals'
-      const res = await fetch('/api/documents/bulk_download/', {
+      const res = await fetch(withPrefix('/api/documents/bulk_download/'), {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': document.cookie.match(/csrftoken=([^;]+)/)?.[1] ?? '' },

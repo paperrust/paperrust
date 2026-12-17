@@ -1,13 +1,15 @@
 <!-- Preview: PDF with pdf.js (component of the classic Light UI, loaded lazily), image, text, otherwise thumbnail. -->
 <script lang="ts">
-  import type { Component } from 'svelte'
+  import { untrack, type Component } from 'svelte'
   import { t } from '../../lib/i18n'
   import { api } from '../../api/client'
   import type { Document } from '../../api/v1'
   import { renderType } from '../api/docs'
   import Icon from '../components/Icon.svelte'
+  import { classifyPdfError } from '../lib/pdf-password'
 
-  let { doc }: { doc: Document } = $props()
+  // `password`: the one that opened a protected PDF (bound by the document view, which passes it on to the PDF editor)
+  let { doc, password = $bindable(undefined) }: { doc: Document; password?: string } = $props()
   const kind = $derived(renderType(doc.mime_type, !!doc.archived_file_name))
   let Pdf = $state<Component<any> | null>(null)
   let mod: any = $state(null)
@@ -17,6 +19,32 @@
   let page = $state(1)
   let text = $state<string | null>(null)
   let failed = $state(false)
+  // protected PDF: ask for the password instead of falling back to the thumbnail (like the classic document view)
+  let needsPassword = $state(false)
+  let wrongPassword = $state(false)
+  let tried = $state<string | undefined>(undefined)
+  let entry = $state('')
+  function onPdfError(e: unknown) {
+    const kind = classifyPdfError(e, tried !== undefined)
+    if (kind === 'failed') failed = true
+    else {
+      needsPassword = true
+      wrongPassword = kind === 'wrong-password'
+    }
+  }
+  function onPdfLoaded(p: { numPages: number }) {
+    pages = p.numPages
+    needsPassword = false
+    wrongPassword = false
+    password = tried
+  }
+  function submitPassword(e: Event) {
+    e.preventDefault()
+    if (!entry) return
+    // the same password again would not start a new load attempt: keep the hint
+    wrongPassword = entry === tried
+    tried = entry
+  }
 
   $effect(() => {
     if (kind === 'pdf' && !Pdf)
@@ -30,6 +58,10 @@
     page = 1
     pages = 0
     failed = false
+    needsPassword = false
+    wrongPassword = false
+    tried = untrack(() => password)
+    entry = ''
     text = null
     if (kind === 'text')
       fetch(api.previewUrl(doc.id), { credentials: 'same-origin' })
@@ -45,8 +77,17 @@
   {#if kind === 'pdf'}
     {#if Pdf && mod && !failed}
       <pngx-pdf-viewer sh-pdf-viewer="">
-        <Pdf src={api.previewUrl(doc.id)} renderMode={mod.PdfRenderMode.All} zoomScale={zoom} zoom={level} {page} onpagechange={(p: number) => (page = p)} onafterloadcomplete={(p: { numPages: number }) => (pages = p.numPages)} onloaderror={() => (failed = true)} />
+        <Pdf src={api.previewUrl(doc.id)} renderMode={mod.PdfRenderMode.All} zoomScale={zoom} zoom={level} {page} onpagechange={(p: number) => (page = p)} password={tried} onafterloadcomplete={onPdfLoaded} onloaderror={onPdfError} />
       </pngx-pdf-viewer>
+      {#if needsPassword}
+        <form class="pw" onsubmit={submitPassword}>
+          <label class="d2-label" for="d2-preview-password">{t('detail.enter_password')}</label>
+          <!-- svelte-ignore a11y_autofocus -->
+          <input class="d2-input" id="d2-preview-password" type="password" autocomplete="off" autofocus bind:value={entry} aria-invalid={wrongPassword} aria-describedby={wrongPassword ? 'd2-preview-password-error' : undefined} />
+          {#if wrongPassword}<p class="err" id="d2-preview-password-error" role="alert">{t('m.workspace.wrong_password')}</p>{/if}
+          <button class="d2-btn primary sm" id="d2-preview-password-open" disabled={!entry}>{t('common.proceed')}</button>
+        </form>
+      {/if}
       <div class="ctl" role="toolbar" aria-label={t('common.preview')}>
         {#if pages}<span class="pg">{t('m.workspace.page', { PH: page, PH_1: pages })}</span>{/if}
         <button class="d2-btn ghost sm icon" aria-label={t('common.zoom_out')} onclick={zoomOut}><Icon name="zoom-out" /></button>
@@ -88,6 +129,25 @@
     background: var(--d2-surface);
     box-shadow: var(--d2-shadow-1);
     white-space: nowrap;
+  }
+  .pw {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--d2-s2);
+    padding: var(--d2-s4);
+    background: var(--d2-surface-2);
+  }
+  .pw .d2-input {
+    max-width: 18rem;
+  }
+  .pw .err {
+    margin: 0;
+    font-size: var(--d2-fs-sm);
+    color: var(--d2-danger, #b3261e);
   }
   .pg {
     padding: 0 var(--d2-s2);

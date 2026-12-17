@@ -86,10 +86,86 @@ pub struct MailBox {
     pub transcript: Vec<String>,
     /// `_current_folder`
     pub current_folder: Option<String>,
+    /// Capabilities announced after authentication (`[CAPABILITY ...]` in the tagged LOGIN/
+    /// AUTHENTICATE reply or an untagged `CAPABILITY`). Not used by imaplib; PaperRust only
+    /// consults it for `UIDPLUS`/`MOVE` so the safe commands are found on servers that list
+    /// them post-login only (Dovecot).
+    pub auth_capabilities: Vec<String>,
+    /// `UIDVALIDITY` from the untagged `OK [UIDVALIDITY n]` of the last successful SELECT.
+    pub selected_uidvalidity: Option<i64>,
+    /// Set by [`Self::delete`] when the message was only marked `\Deleted`: the server has no
+    /// `UIDPLUS` and a folder-wide `EXPUNGE` would also remove messages other clients marked.
+    pub expunge_withheld: bool,
+    /// Absolute deadline of the running command (`None` = only the per-read timeout).
+    deadline: Option<tokio::time::Instant>,
+    /// Bytes the running command may still read from the socket.
+    budget: usize,
+    /// Deadline and byte budget for the next command only (FETCH of message bodies).
+    next_limits: Option<(Duration, usize)>,
 }
 
-const MAX_LITERAL: usize = 512 * 1024 * 1024;
+/// Largest message that is fetched; larger ones are skipped with an error (RFC822.SIZE).
+pub const MAX_MAIL_BYTES: u64 = 128 * 1024 * 1024;
+/// Memory budget of one FETCH batch (sum of RFC822.SIZE); a single message may fill it alone.
+pub const FETCH_BATCH_BYTES: u64 = 128 * 1024 * 1024;
+/// Bytes one body FETCH may read in total (batch budget plus slack for inexact RFC822.SIZE).
+const FETCH_BUDGET: usize = 2 * FETCH_BATCH_BYTES as usize + 16 * 1024 * 1024;
+/// A body FETCH may take this many times the configured timeout in total.
+const FETCH_DEADLINE_FACTOR: u32 = 30;
+/// Bytes any other command may read in total (untagged responses included).
+const COMMAND_BUDGET: usize = 32 * 1024 * 1024;
+const MAX_LITERAL: usize = FETCH_BUDGET;
 const MAX_LINE: usize = 1_000_000; // imaplib _MAXLINE
+
+/// IMAP `atom` (RFC 3501): what a flag keyword may consist of.
+pub fn is_atom(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"(){%*\"\\]".contains(&b))
+}
+
+/// A message UID as sent in `UID STORE/COPY/MOVE/EXPUNGE` (digits only, no sets or ranges).
+fn check_uid(uid: &str) -> Result<(), ImapError> {
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ImapError::Other("invalid message UID".into()));
+    }
+    Ok(())
+}
+
+/// `UID n` and `RFC822.SIZE n` of one untagged FETCH line.
+fn parse_uid_size(line: &[u8]) -> Option<(String, u64)> {
+    let text = String::from_utf8_lossy(line);
+    let tokens: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|t| !t.is_empty()).collect();
+    let after = |name: &str| tokens.iter().position(|t| t.eq_ignore_ascii_case(name)).and_then(|i| tokens.get(i + 1)).copied();
+    let uid = after("UID").filter(|u| u.bytes().all(|b| b.is_ascii_digit()))?;
+    let size = after("RFC822.SIZE")?.parse().ok()?;
+    Some((uid.to_string(), size))
+}
+
+/// Split `uids` (kept in order) into FETCH batches whose RFC822.SIZE sum stays within `budget`;
+/// a message larger than the budget gets a batch of its own. Messages larger than `max_mail`
+/// are not fetched and returned separately with their size. Unknown sizes count as 0.
+pub fn plan_batches(uids: &[String], sizes: &HashMap<String, u64>, budget: u64, max_mail: u64) -> (Vec<Vec<String>>, Vec<(String, u64)>) {
+    let mut batches: Vec<Vec<String>> = Vec::new();
+    let mut oversized = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut cur_bytes: u64 = 0;
+    for uid in uids {
+        let size = sizes.get(uid).copied().unwrap_or(0);
+        if size > max_mail {
+            oversized.push((uid.clone(), size));
+            continue;
+        }
+        if !cur.is_empty() && cur_bytes.saturating_add(size) > budget {
+            batches.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur.push(uid.clone());
+        cur_bytes = cur_bytes.saturating_add(size);
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    (batches, oversized)
+}
 
 fn root_store(opts: &ConnectOptions) -> Result<rustls::RootCertStore, String> {
     let mut roots = rustls::RootCertStore::empty();
@@ -232,8 +308,16 @@ pub fn encode_folder(folder: &str) -> Vec<u8> {
 pub fn clean_flags(flags: &[String]) -> Result<(), ImapError> {
     const SYS: [&str; 6] = ["\\SEEN", "\\ANSWERED", "\\FLAGGED", "\\DELETED", "\\DRAFT", "\\RECENT"];
     for f in flags {
-        if !SYS.contains(&f.to_uppercase().as_str()) && f.starts_with('\\') {
+        if SYS.contains(&f.to_uppercase().as_str()) {
+            continue;
+        }
+        if f.starts_with('\\') {
             return Err(ImapError::Other("Non system flag must not start with \"\\\"".into()));
+        }
+        // PaperRust: a keyword is sent unquoted inside `(…)`; anything but an atom could add
+        // flags (e.g. `x \Deleted`) or break out of the list.
+        if !is_atom(f) {
+            return Err(ImapError::Other("Flag keyword is not a valid IMAP atom".into()));
         }
     }
     Ok(())
@@ -263,6 +347,17 @@ fn untagged_re_type(line: &[u8]) -> Option<(String, Vec<u8>)> {
         }
     }
     None
+}
+
+/// `[UIDVALIDITY n]` response code of an untagged `OK` after SELECT (RFC 3501 7.1).
+fn select_uidvalidity(item: &Item) -> Option<i64> {
+    let Item::Line(l) = item else { return None };
+    let text = String::from_utf8_lossy(l);
+    let upper = text.to_ascii_uppercase();
+    let start = upper.find("[UIDVALIDITY ")? + "[UIDVALIDITY ".len();
+    let rest = &upper[start..];
+    let end = rest.find(']')?;
+    rest[..end].trim().parse().ok()
 }
 
 /// `Literal = br'.*{(?P<size>\d+)}$'`
@@ -310,7 +405,14 @@ impl MailBox {
             timeout: opts.timeout,
             transcript: Vec::new(),
             current_folder: None,
+            auth_capabilities: Vec::new(),
+            selected_uidvalidity: None,
+            expunge_withheld: false,
+            deadline: None,
+            budget: COMMAND_BUDGET,
+            next_limits: None,
         };
+        mb.begin_command();
         mb.greeting().await?;
         mb.load_capabilities().await?;
         if security == SECURITY_STARTTLS {
@@ -329,9 +431,28 @@ impl MailBox {
         Ok(mb)
     }
 
+    /// Start the limits of one command: an absolute deadline and a byte budget for everything
+    /// the server sends until the tagged reply. The per-read timeout alone would let a server
+    /// that keeps sending untagged lines hold the connection forever.
+    fn begin_command(&mut self) {
+        let (deadline, budget) = self.next_limits.take().unwrap_or((self.timeout, COMMAND_BUDGET));
+        self.deadline = Some(tokio::time::Instant::now() + deadline);
+        self.budget = budget;
+    }
+
     async fn read_more(&mut self) -> Result<(), ImapError> {
         let mut chunk = [0u8; 16384];
-        let n = match tokio::time::timeout(self.timeout, self.stream.read(&mut chunk)).await {
+        let wait = match self.deadline {
+            Some(d) => {
+                let left = d.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Err(ImapError::Other("socket timeout: command deadline exceeded".into()));
+                }
+                left.min(self.timeout)
+            }
+            None => self.timeout,
+        };
+        let n = match tokio::time::timeout(wait, self.stream.read(&mut chunk)).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(ImapError::Other(format!("socket error: {e}"))),
             Err(_) => return Err(ImapError::Other("socket timeout".into())),
@@ -339,6 +460,10 @@ impl MailBox {
         if n == 0 {
             return Err(ImapError::Other("socket error: EOF".into()));
         }
+        if n > self.budget {
+            return Err(ImapError::Other("response exceeds the size budget of the command".into()));
+        }
+        self.budget -= n;
         self.buf.extend_from_slice(&chunk[..n]);
         Ok(())
     }
@@ -359,7 +484,7 @@ impl MailBox {
     }
 
     async fn read_exact(&mut self, n: usize) -> Result<Vec<u8>, ImapError> {
-        if n > MAX_LITERAL {
+        if n > MAX_LITERAL || n.saturating_sub(self.buf.len()) > self.budget {
             return Err(ImapError::Other("literal too large".into()));
         }
         while self.buf.len() < n {
@@ -462,6 +587,12 @@ impl MailBox {
         if self.bye {
             return Err(ImapError::Other("socket error: server closed connection".into()));
         }
+        // No argument may carry a line break or NUL: it would end the command and start another.
+        if args.iter().any(|a| a.iter().any(|b| matches!(b, b'\r' | b'\n' | 0))) {
+            self.next_limits = None;
+            return Err(ImapError::Other(format!("{cmd} command error: control character in argument")));
+        }
+        self.begin_command();
         let tag = self.next_tag();
         let mut line = format!("{tag} {cmd}").into_bytes();
         let mut logged = cmd.to_string();
@@ -549,6 +680,41 @@ impl MailBox {
     }
 
     async fn login_inner(&mut self, username: &str, password: &str, is_token: bool) -> Result<(), ImapError> {
+        let r = self.authenticate(username, password, is_token).await?;
+        self.authenticated = true;
+        self.auth_capabilities = self.post_auth_capabilities(&r);
+        // initial_folder='INBOX'
+        self.folder_set("INBOX").await
+    }
+
+    /// Capabilities from `[CAPABILITY ...]` in the tagged reply or an untagged `CAPABILITY`
+    /// that arrived with the login.
+    fn post_auth_capabilities(&mut self, r: &CmdResult) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(Some(Item::Line(l))) = r.data.first() {
+            let text = String::from_utf8_lossy(l).to_uppercase();
+            if let Some(rest) = text.strip_prefix("[CAPABILITY ")
+                && let Some(end) = rest.find(']')
+            {
+                lines.push(rest[..end].to_string());
+            }
+        }
+        if let Some(items) = self.untagged.remove("CAPABILITY") {
+            for it in items {
+                if let Item::Line(l) = it {
+                    lines.push(String::from_utf8_lossy(&l).to_uppercase());
+                }
+            }
+        }
+        lines.iter().flat_map(|l| l.split_whitespace().map(str::to_string)).collect()
+    }
+
+    /// Server capability, before or after authentication.
+    pub fn has_capability(&self, name: &str) -> bool {
+        self.capabilities.iter().chain(self.auth_capabilities.iter()).any(|c| c == name)
+    }
+
+    async fn authenticate(&mut self, username: &str, password: &str, is_token: bool) -> Result<CmdResult, ImapError> {
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b).into_bytes();
         if is_token {
             self.need_nonauth("AUTHENTICATE")?;
@@ -558,6 +724,7 @@ impl MailBox {
             if r.typ != "OK" {
                 return Err(ImapError::Status { kind: "MailboxLoginError", message: "AUTHENTICATE failed".into() });
             }
+            Ok(r)
         } else if password.is_ascii() {
             self.need_nonauth("LOGIN")?;
             if !username.is_ascii() {
@@ -569,6 +736,7 @@ impl MailBox {
             if r.typ != "OK" {
                 return Err(ImapError::Status { kind: "MailboxLoginError", message: "LOGIN failed".into() });
             }
+            Ok(r)
         } else {
             tracing::debug!(target: "paperless_mail", "Falling back to AUTH=PLAIN");
             self.need_nonauth("AUTHENTICATE")?;
@@ -581,10 +749,8 @@ impl MailBox {
             if r.typ != "OK" {
                 return Err(ImapError::Status { kind: "MailboxLoginError", message: "AUTHENTICATE failed".into() });
             }
+            Ok(r)
         }
-        self.authenticated = true;
-        // initial_folder='INBOX'
-        self.folder_set("INBOX").await
     }
 
     // ---------------------------------------------------------------------------------------
@@ -594,9 +760,12 @@ impl MailBox {
     pub async fn folder_set(&mut self, folder: &str) -> Result<(), ImapError> {
         self.untagged.clear();
         self.read_only = false;
+        self.selected_uidvalidity = None;
         let enc = encode_folder(folder);
         let r = self.simple("SELECT", &[&enc], None).await?;
+        self.selected_uidvalidity = self.untagged.get("OK").and_then(|items| items.iter().find_map(select_uidvalidity));
         if r.typ != "OK" {
+            self.selected_uidvalidity = None;
             self.current_folder = None;
             return Err(ImapError::Status {
                 kind: "MailboxFolderSelectError",
@@ -681,11 +850,36 @@ impl MailBox {
         }
     }
 
+    /// `UID FETCH <uids> (UID RFC822.SIZE)`: message sizes, to plan the body FETCH batches
+    /// ([`plan_batches`]). UIDs the server does not report are missing from the map.
+    pub async fn fetch_sizes(&mut self, uids: &[String]) -> Result<HashMap<String, u64>, ImapError> {
+        let mut out = HashMap::new();
+        if uids.is_empty() {
+            return Ok(out);
+        }
+        let set = uids.join(",");
+        let r = self.uid("FETCH", &[set.as_bytes(), b"(UID RFC822.SIZE)"]).await?;
+        if r.typ != "OK" {
+            return Err(ImapError::Status { kind: "MailboxFetchError", message: format!("\"{}\" received", r.typ) });
+        }
+        for item in r.data.into_iter().flatten() {
+            let line = match &item {
+                Item::Line(l) => l,
+                Item::Literal(head, _) => head,
+            };
+            if let Some((uid, size)) = parse_uid_size(line) {
+                out.insert(uid, size);
+            }
+        }
+        Ok(out)
+    }
+
     /// `fetch(uid_list=…, mark_seen=False, bulk=n)` → list of response pairs (imap_tools pairing).
     pub async fn fetch_bulk(&mut self, uids: &[String], bulk: usize) -> Result<Vec<Vec<Item>>, ImapError> {
         let mut out = Vec::new();
         for chunk in uids.chunks(bulk.max(2)) {
             let set = chunk.join(",");
+            self.next_limits = Some((self.timeout * FETCH_DEADLINE_FACTOR, FETCH_BUDGET));
             let r = self.uid("FETCH", &[set.as_bytes(), b"(BODY.PEEK[] UID FLAGS RFC822.SIZE)"]).await?;
             if r.typ != "OK" {
                 return Err(ImapError::Status { kind: "MailboxFetchError", message: format!("\"{}\" received", r.typ) });
@@ -713,17 +907,45 @@ impl MailBox {
         Ok(())
     }
 
-    /// `delete(uid)`: `UID STORE uid +FLAGS (\Deleted)` + `EXPUNGE`.
+    /// `UID EXPUNGE uid` (RFC 4315, needs `UIDPLUS`): removes only this message.
+    pub async fn uid_expunge(&mut self, uid: &str) -> Result<(), ImapError> {
+        check_uid(uid)?;
+        let r = self.uid("EXPUNGE", &[uid.as_bytes()]).await?;
+        if r.typ != "OK" {
+            return Err(ImapError::Status { kind: "MailboxExpungeError", message: format!("\"{}\" received", r.typ) });
+        }
+        Ok(())
+    }
+
+    /// `delete(uid)`: `UID STORE uid +FLAGS (\Deleted)`, then `UID EXPUNGE uid` when the server
+    /// has `UIDPLUS`. Without it only the folder-wide `EXPUNGE` exists, which also removes
+    /// messages other clients marked `\Deleted`. It is sent only when this message is the only
+    /// one marked; otherwise the message stays marked and [`Self::expunge_withheld`] is set
+    /// (Known differences).
     pub async fn delete(&mut self, uid: &str) -> Result<(), ImapError> {
+        check_uid(uid)?;
         let r = self.uid("STORE", &[uid.as_bytes(), b"+FLAGS", b"(\\Deleted)"]).await?;
         if r.typ != "OK" {
             return Err(ImapError::Status { kind: "MailboxDeleteError", message: format!("\"{}\" received", r.typ) });
         }
-        self.expunge().await
+        if self.has_capability("UIDPLUS") {
+            return self.uid_expunge(uid).await;
+        }
+        let marked = self.uids(b"DELETED", None).await?;
+        if marked.iter().all(|u| u == uid) {
+            return self.expunge().await;
+        }
+        self.expunge_withheld = true;
+        tracing::warn!(
+            target: "paperless_mail",
+            "Server lacks UIDPLUS and other messages in the folder are marked \\Deleted; mail {uid} was marked \\Deleted but not expunged"
+        );
+        Ok(())
     }
 
     /// `copy(uid, folder)`.
     pub async fn copy(&mut self, uid: &str, folder: &str) -> Result<(), ImapError> {
+        check_uid(uid)?;
         let enc = encode_folder(folder);
         let r = self.uid("COPY", &[uid.as_bytes(), &enc]).await?;
         if r.typ != "OK" {
@@ -732,9 +954,11 @@ impl MailBox {
         Ok(())
     }
 
-    /// `move(uid, folder)`: `UID MOVE` with capability `MOVE`, otherwise COPY + delete.
+    /// `move(uid, folder)`: `UID MOVE` with capability `MOVE` (also when only announced after
+    /// login), otherwise COPY + [`Self::delete`].
     pub async fn move_to(&mut self, uid: &str, folder: &str) -> Result<(), ImapError> {
-        if self.capabilities.iter().any(|c| c == "MOVE") {
+        check_uid(uid)?;
+        if self.has_capability("MOVE") {
             let enc = encode_folder(folder);
             let r = self.uid("MOVE", &[uid.as_bytes(), &enc]).await?;
             if r.typ != "OK" {
@@ -747,8 +971,11 @@ impl MailBox {
         }
     }
 
-    /// `flag(uid, flags, value)`: `UID STORE uid ±FLAGS (…)` + `EXPUNGE`.
+    /// `flag(uid, flags, value)`: `UID STORE uid ±FLAGS (…)`. imap_tools sends a folder-wide
+    /// `EXPUNGE` afterwards; PaperRust does not, because that would permanently remove every
+    /// message in the folder that any client marked `\Deleted` (Known differences).
     pub async fn flag(&mut self, uid: &str, flags: &[String], value: bool) -> Result<(), ImapError> {
+        check_uid(uid)?;
         clean_flags(flags)?;
         let op = if value { "+FLAGS" } else { "-FLAGS" };
         let list = format!("({})", flags.join(" "));
@@ -756,17 +983,34 @@ impl MailBox {
         if r.typ != "OK" {
             return Err(ImapError::Status { kind: "MailboxFlagError", message: format!("\"{}\" received", r.typ) });
         }
-        self.expunge().await
+        Ok(())
     }
 
-    /// Gmail: `client.uid("STORE", uid, "+X-GM-LABELS", keyword)` (without status check;
-    /// `None` makes imaplib omit the argument).
+    /// Gmail: `client.uid("STORE", uid, "+X-GM-LABELS", keyword)` (`None` makes imaplib omit
+    /// the argument). upstream ignores the reply status; here `NO` is an error (`BAD` already
+    /// is one in [`Self::simple`]) so a rejected label is not recorded as SUCCESS
+    /// (Known differences).
     pub async fn gmail_label(&mut self, uid: &str, keyword: Option<&str>) -> Result<(), ImapError> {
+        check_uid(uid)?;
         let mut args: Vec<&[u8]> = vec![uid.as_bytes(), b"+X-GM-LABELS"];
+        // An atom goes out unchanged (like upstream); anything else as one quoted string, so a
+        // label with spaces or parentheses cannot add further arguments.
+        let quoted;
         if let Some(k) = keyword {
-            args.push(k.as_bytes());
+            if k.chars().any(char::is_control) {
+                return Err(ImapError::Other("control character in Gmail label".into()));
+            }
+            if is_atom(k) {
+                args.push(k.as_bytes());
+            } else {
+                quoted = quote(k);
+                args.push(quoted.as_bytes());
+            }
         }
-        let _ = self.uid("STORE", &args).await?;
+        let r = self.uid("STORE", &args).await?;
+        if r.typ != "OK" {
+            return Err(ImapError::Status { kind: "MailboxTaggingError", message: format!("\"{}\" received", r.typ) });
+        }
         Ok(())
     }
 
@@ -776,6 +1020,8 @@ impl MailBox {
             return true;
         }
         self.transcript.push("LOGOUT".into());
+        self.next_limits = None;
+        self.begin_command();
         let tag = self.next_tag();
         if self.write_line(format!("{tag} LOGOUT").as_bytes()).await.is_err() {
             return self.bye;
@@ -843,8 +1089,51 @@ mod tests {
     }
 
     #[test]
+    fn select_uidvalidity_code() {
+        assert_eq!(select_uidvalidity(&Item::Line(b"[UIDVALIDITY 3857529045] UIDs valid".to_vec())), Some(3_857_529_045));
+        assert_eq!(select_uidvalidity(&Item::Line(b"[uidvalidity 7]".to_vec())), Some(7));
+        assert_eq!(select_uidvalidity(&Item::Line(b"[UIDNEXT 4] Predicted next UID".to_vec())), None);
+        assert_eq!(select_uidvalidity(&Item::Line(b"[UIDVALIDITY x]".to_vec())), None);
+    }
+
+    #[test]
     fn flags_check() {
-        assert!(clean_flags(&["\\Seen".into(), "custom".into()]).is_ok());
+        assert!(clean_flags(&["\\Seen".into(), "custom".into(), "$MailFlagBit0".into()]).is_ok());
         assert!(clean_flags(&["\\Custom".into()]).is_err());
+        // PR-062: a keyword must not smuggle further flags or commands into `UID STORE`
+        for bad in ["x \\Deleted", "a)b", "a\r\nPLRS9 DELETE INBOX", "", "k\"q", "\u{e4}"] {
+            assert!(clean_flags(&[bad.to_string()]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn atoms_and_uids() {
+        assert!(is_atom("paperless") && is_atom("$Label1") && is_atom("a.b-c_d"));
+        assert!(!is_atom("a b") && !is_atom("a(b") && !is_atom("a]") && !is_atom("a%") && !is_atom("a*"));
+        assert!(check_uid("42").is_ok());
+        for bad in ["", "1:*", "1,2", "None", "1 +FLAGS"] {
+            assert!(check_uid(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sizes_and_batches() {
+        assert_eq!(parse_uid_size(b"3 (UID 7 RFC822.SIZE 1234)"), Some(("7".into(), 1234)));
+        assert_eq!(parse_uid_size(b"3 (RFC822.SIZE 9 FLAGS (\\Seen) UID 8)"), Some(("8".into(), 9)));
+        assert_eq!(parse_uid_size(b"3 (FLAGS ())"), None);
+        let uids: Vec<String> = ["1", "2", "3", "4", "5"].iter().map(|s| s.to_string()).collect();
+        let sizes: HashMap<String, u64> =
+            [("1", 40), ("2", 40), ("3", 90), ("4", 500), ("5", 10)].iter().map(|(u, s)| (u.to_string(), *s)).collect();
+        // budget 100, single-message limit 200: 1+2 fit, 3+5 fit, 4 is skipped
+        let (batches, oversized) = plan_batches(&uids, &sizes, 100, 200);
+        assert_eq!(batches, vec![vec!["1".to_string(), "2".to_string()], vec!["3".to_string(), "5".to_string()]]);
+        assert_eq!(oversized, vec![("4".to_string(), 500)]);
+        // a message above the batch budget but within the limit is fetched alone
+        let (batches, oversized) = plan_batches(&uids[..3], &sizes, 50, 200);
+        assert_eq!(batches, vec![vec!["1".to_string()], vec!["2".to_string()], vec!["3".to_string()]]);
+        assert!(oversized.is_empty());
+        // unknown size (server did not report the UID) counts as 0 and stays in the batch
+        let (batches, _) = plan_batches(&["9".to_string()], &sizes, 100, 200);
+        assert_eq!(batches, vec![vec!["9".to_string()]]);
     }
 }

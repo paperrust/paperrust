@@ -50,19 +50,19 @@ fn account_from(r: &sqlx::postgres::PgRow) -> Result<Account, sqlx::Error> {
 pub async fn accounts(pool: &PgPool, ids: Option<&[i32]>) -> Result<Vec<Account>, sqlx::Error> {
     let rows = match ids {
         Some(ids) => {
-            sqlx::query(&format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount WHERE id = ANY($1) ORDER BY id"))
+            sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount WHERE id = ANY($1) ORDER BY id")))
                 .bind(ids)
                 .fetch_all(pool)
                 .await?
         }
-        None => sqlx::query(&format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount ORDER BY id")).fetch_all(pool).await?,
+        None => sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount ORDER BY id"))).fetch_all(pool).await?,
     };
     rows.iter().map(account_from).collect()
 }
 
 pub async fn account(pool: &PgPool, id: i32) -> Result<Option<Account>, sqlx::Error> {
     let r =
-        sqlx::query(&format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount WHERE id = $1")).bind(id).fetch_optional(pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT {ACCOUNT_COLS} FROM paperless_mail_mailaccount WHERE id = $1"))).bind(id).fetch_optional(pool).await?;
     r.as_ref().map(account_from).transpose()
 }
 
@@ -151,10 +151,10 @@ fn rule_from(r: &sqlx::postgres::PgRow) -> Result<Rule, sqlx::Error> {
 
 /// `account.rules.order_by("order")` (by id on equal order – undefined upstream).
 pub async fn rules_of(pool: &PgPool, account_id: i32) -> Result<Vec<Rule>, sqlx::Error> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!(
         "SELECT {RULE_COLS} FROM paperless_mail_mailrule r JOIN paperless_mail_mailaccount a ON a.id = r.account_id \
          WHERE r.account_id = $1 ORDER BY r.\"order\", r.id"
-    ))
+    )))
     .bind(account_id)
     .fetch_all(pool)
     .await?;
@@ -162,9 +162,9 @@ pub async fn rules_of(pool: &PgPool, account_id: i32) -> Result<Vec<Rule>, sqlx:
 }
 
 pub async fn rule(pool: &PgPool, id: i32) -> Result<Option<Rule>, sqlx::Error> {
-    let r = sqlx::query(&format!(
+    let r = sqlx::query(sqlx::AssertSqlSafe(&*format!(
         "SELECT {RULE_COLS} FROM paperless_mail_mailrule r JOIN paperless_mail_mailaccount a ON a.id = r.account_id WHERE r.id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -230,6 +230,46 @@ pub struct NewProcessed<'a> {
     pub error: Option<&'a str>,
 }
 
+/// PaperRust status of a `ProcessedMail` row: the consume chord of the mail is queued or running
+/// (or its mail action waits for a retry). Like every row it keeps the next fetch from taking the
+/// mail again; `apply_mail_action`/`error_callback` turn it into SUCCESS or FAILED.
+pub const STATUS_PENDING: &str = "PENDING";
+
+/// Remove a reservation whose chord could not be queued.
+pub async fn delete_processed(pool: &PgPool, id: i32) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM paperless_mail_processedmail WHERE id = $1 AND status = $2").bind(id).bind(STATUS_PENDING).execute(pool).await?;
+    Ok(())
+}
+
+/// What became of the reservation `id` when a task tried to close it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finalized {
+    /// The PENDING row now carries the final status.
+    Updated,
+    /// The row exists but is no longer PENDING (the task ran twice); nothing written.
+    AlreadyFinal,
+    /// No such row (deleted by a user, or a task queued without reservation).
+    Missing,
+}
+
+/// Close the reservation: PENDING → `status`/`error`, `processed = now`.
+pub async fn finalize_processed(pool: &PgPool, id: i32, status: &str, error: Option<&str>) -> Result<Finalized, sqlx::Error> {
+    let done =
+        sqlx::query("UPDATE paperless_mail_processedmail SET status = $2, error = $3, processed = $4 WHERE id = $1 AND status = $5")
+            .bind(id)
+            .bind(status)
+            .bind(error)
+            .bind(now_micros())
+            .bind(STATUS_PENDING)
+            .execute(pool)
+            .await?;
+    if done.rows_affected() > 0 {
+        return Ok(Finalized::Updated);
+    }
+    let exists: Option<(i32,)> = sqlx::query_as("SELECT id FROM paperless_mail_processedmail WHERE id = $1").bind(id).fetch_optional(pool).await?;
+    Ok(if exists.is_some() { Finalized::AlreadyFinal } else { Finalized::Missing })
+}
+
 /// `ProcessedMail.objects.create(...)` (`processed = timezone.now()`).
 pub async fn create_processed(pool: &PgPool, p: &NewProcessed<'_>) -> Result<i32, sqlx::Error> {
     let (id,): (i32,) = sqlx::query_as(
@@ -293,21 +333,47 @@ pub fn now_micros() -> DateTime<Utc> {
     pl_consumer::db::now_micros()
 }
 
+/// The correspondent named `name` in the view of `owner`: the owner's own one first, then an
+/// unowned one. Without an owner only unowned ones count.
+async fn find_correspondent(pool: &PgPool, name: &str, owner: Option<i32>) -> Result<Option<i32>, sqlx::Error> {
+    let row: Option<(i32,)> = match owner {
+        Some(o) => {
+            sqlx::query_as(
+                "SELECT id FROM documents_correspondent WHERE name = $1 AND (owner_id = $2 OR owner_id IS NULL) \
+                 ORDER BY owner_id NULLS LAST, id LIMIT 1",
+            )
+            .bind(name)
+            .bind(o)
+            .fetch_optional(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as("SELECT id FROM documents_correspondent WHERE name = $1 AND owner_id IS NULL ORDER BY id LIMIT 1")
+                .bind(name)
+                .fetch_optional(pool)
+                .await?
+        }
+    };
+    Ok(row.map(|(id,)| id))
+}
+
 /// `Correspondent.objects.get_or_create(name=name, defaults={"match": name, "matching_algorithm": MATCH_LITERAL})`.
-/// `Ok(None)` = `DatabaseError` (logged); `Err` = other exception (MultipleObjectsReturned).
-pub async fn correspondent_from_name(pool: &PgPool, name: &str, audit_enabled: bool) -> Result<Option<i64>, String> {
-    let found: Result<Vec<(i32,)>, sqlx::Error> =
-        sqlx::query_as("SELECT id FROM documents_correspondent WHERE name = $1 LIMIT 21").bind(name).fetch_all(pool).await;
-    match found {
+/// `Ok(None)` = `DatabaseError` (logged).
+///
+/// upstream looks the name up across all owners and creates it without an owner. PaperRust
+/// (Known differences): `owner` is the owner the consumed document gets. The lookup only sees
+/// that owner's own and the unowned correspondents, and a new one is created for that owner, so
+/// sender names of a private mailbox do not become visible to everybody, another user's private
+/// correspondent is never attached, and two users' equally named private correspondents no
+/// longer make the lookup fail.
+pub async fn correspondent_from_name(pool: &PgPool, name: &str, owner: Option<i32>, audit_enabled: bool) -> Result<Option<i64>, String> {
+    match find_correspondent(pool, name, owner).await {
         Err(e) => {
             tracing::error!(target: "paperless_mail", "Error while retrieving correspondent {name}: {e}");
             return Ok(None);
         }
-        Ok(v) if v.len() > 1 => {
-            return Err(format!("get() returned more than one Correspondent -- it returned {}!", v.len()));
-        }
-        Ok(v) if v.len() == 1 => return Ok(Some(i64::from(v[0].0))),
-        Ok(_) => {}
+        Ok(Some(id)) => return Ok(Some(i64::from(id))),
+        Ok(None) => {}
     }
     let mut tx = match pool.begin().await {
         Ok(t) => t,
@@ -318,9 +384,10 @@ pub async fn correspondent_from_name(pool: &PgPool, name: &str, audit_enabled: b
     };
     let ins: Result<(i32,), sqlx::Error> = sqlx::query_as(
         "INSERT INTO documents_correspondent (name, match, matching_algorithm, is_insensitive, owner_id) \
-         VALUES ($1, $1, 3, true, NULL) RETURNING id",
+         VALUES ($1, $1, 3, true, $2) RETURNING id",
     )
     .bind(name)
+    .bind(owner)
     .fetch_one(&mut *tx)
     .await;
     let id = match ins {
@@ -328,11 +395,7 @@ pub async fn correspondent_from_name(pool: &PgPool, name: &str, audit_enabled: b
         Err(e) => {
             let _ = tx.rollback().await;
             // IntegrityError → read again (get_or_create); otherwise DatabaseError
-            if let Ok(Some((id,))) = sqlx::query_as::<_, (i32,)>("SELECT id FROM documents_correspondent WHERE name = $1 LIMIT 1")
-                .bind(name)
-                .fetch_optional(pool)
-                .await
-            {
+            if let Ok(Some(id)) = find_correspondent(pool, name, owner).await {
                 return Ok(Some(i64::from(id)));
             }
             tracing::error!(target: "paperless_mail", "Error while retrieving correspondent {name}: {e}");
@@ -344,7 +407,7 @@ pub async fn correspondent_from_name(pool: &PgPool, name: &str, audit_enabled: b
         changes.insert("id".into(), json!(["None", id.to_string()]));
         changes.insert("name".into(), json!(["None", name]));
         changes.insert("match".into(), json!(["None", name]));
-        changes.insert("owner".into(), json!(["None", "None"]));
+        changes.insert("owner".into(), json!(["None", owner.map(|o| o.to_string()).unwrap_or_else(|| "None".into())]));
         changes.insert("documents".into(), json!(["None", "documents.Document.None"]));
         changes.insert("is_insensitive".into(), json!(["None", "True"]));
         changes.insert("matching_algorithm".into(), json!(["None", "3"]));

@@ -70,6 +70,12 @@ Für Scans, die Sie **am Drucker** starten. PaperRust hat dafür einen kleinen, 
 | `PAPERRUST_SMTP_INTAKE_LISTEN` | `0.0.0.0:2525` | Adresse und Port |
 | `PAPERRUST_SMTP_INTAKE_ALLOWED_IPS` | z. B. `192.168.1.20` | nur diese Absender (leer = alle) |
 | `PAPERRUST_SMTP_INTAKE_MAX_MB` | `50` | größte Nachricht |
+| `PAPERRUST_SMTP_INTAKE_TLS_CERT` / `_TLS_KEY` | Pfade zu Zertifikat und Schlüssel (PEM) | Verschlüsselung; an einer Netzadresse nötig (siehe [Sicherheit](#sicherheit)) |
+| `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT` | `on` | nur für Geräte ohne TLS: Empfang ohne Zertifikat erlauben |
+
+Lauscht der Empfang an einer Netzadresse (wie im Standard `0.0.0.0:2525`), startet er nur **mit
+Zertifikat** oder mit `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT=on`. Fehlt beides, bleibt der Empfang
+aus; der Rest von PaperRust läuft normal.
 
 Port 25 ist unter Linux nur mit Administratorrechten möglich, deshalb ist 2525 der Standard.
 Fast alle Drucker erlauben einen eigenen Port.
@@ -123,7 +129,7 @@ Das Gerät kann sich auf zwei Arten ausweisen:
    | Anzeigename | z. B. `HP Büro` |
    | SMTP-Server | IP oder Name des PaperRust-Rechners, z. B. `192.168.1.10` |
    | SMTP-Port | `2525` (bzw. Ihr `PAPERRUST_SMTP_INTAKE_LISTEN`-Port) |
-   | SSL/TLS verwenden | **aus** – außer Sie haben ein Zertifikat eingerichtet (siehe unten) |
+   | SSL/TLS verwenden | **an**, wenn Sie ein Zertifikat eingerichtet haben (Standard, siehe unten); **aus** nur mit `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT=on` |
    | Server erfordert Authentifizierung | **an** |
    | Benutzername | beliebig, z. B. `hp` |
    | Kennwort | das Token `scan-…` |
@@ -162,18 +168,26 @@ Ihres NAS. Sobald Scan-to-Email läuft:
   (`PAPERRUST_SMTP_INTAKE_RATE_PER_MINUTE`, Standard 30), nach 5 Fehlanmeldungen sperrt PaperRust
   die IP für 10 Minuten, höchstens 16 Verbindungen gleichzeitig.
 - **Absender-IPs:** global (`PAPERRUST_SMTP_INTAKE_ALLOWED_IPS`) und je Gerät einschränkbar.
-- **Verschlüsselung:** Ohne Zertifikat geht das Token **unverschlüsselt** durchs Netz. Dann nur im
-  eigenen, vertrauenswürdigen LAN betreiben und den Port **nie** ins Internet weiterleiten.
-  Mit Zertifikat:
+- **Verschlüsselung:** An einer Netzadresse braucht der Empfang ein Zertifikat und nimmt Token und
+  Dokumente dann **nur verschlüsselt** an. Den Port **nie** ins Internet weiterleiten.
   - `PAPERRUST_SMTP_INTAKE_TLS_CERT` und `PAPERRUST_SMTP_INTAKE_TLS_KEY` (PEM-Dateien) setzen →
-    der Empfang bietet **STARTTLS** an. Mit `PAPERRUST_SMTP_INTAKE_REQUIRE_TLS=on` ist die
-    Anmeldung nur noch verschlüsselt möglich.
+    der Empfang bietet **STARTTLS** an und verlangt es vor der Anmeldung.
+  - Gerät ohne TLS: `PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT=on`. Dann gehen Token und Dokumente
+    **unverschlüsselt** durchs Netz – nur im eigenen, vertrauenswürdigen LAN. Mit diesem Schalter und
+    einem Zertifikat ist Verschlüsselung möglich, aber nicht Pflicht; `PAPERRUST_SMTP_INTAKE_REQUIRE_TLS=on`
+    macht sie wieder zur Pflicht.
+  - Lauscht der Empfang nur auf diesem Rechner (`127.0.0.1`), gilt die Pflicht nicht.
   - Manche Drucker (oft bei „SSL“ und Port 465) wollen **direktes TLS** statt STARTTLS:
     `PAPERRUST_SMTP_INTAKE_IMPLICIT_TLS=on` und als Port z. B. `0.0.0.0:465` bzw. einen freien
     Port. Ob der HP OfficeJet Pro 9010 STARTTLS oder direktes TLS nutzt, ist noch nicht geprüft.
   - Ein selbst ausgestelltes Zertifikat reicht meist; viele Drucker prüfen es nicht.
 - **Scannen-Knopf:** PaperRust verbindet sich nur mit Scannern, die ein Superuser eingetragen hat
-  (Benutzer können keine Adressen angeben). Bei `https` (`_uscans`) wird das Zertifikat des
-  Druckers nicht geprüft, weil Drucker fast immer selbst ausgestellte Zertifikate haben.
+  (Benutzer können keine Adressen angeben). Bei `https` (`_uscans`) merkt sich PaperRust beim
+  Eintragen das Zertifikat, das der Drucker zeigt, und spricht danach nur noch mit genau diesem
+  Zertifikat (Drucker haben fast immer selbst ausgestellte). Zeigt das Gerät später ein anderes,
+  bricht der Scan mit einem Hinweis ab. Ein Superuser bestätigt das neue Zertifikat unter
+  **Administration → Scanner → „Zertifikat bestätigen“** – nur, wenn er weiß, warum es neu ist.
+  Das gilt auch für `https`-Scanner, die vor dieser Prüfung eingetragen wurden: Sie sind erst nach
+  einmaligem Bestätigen wieder nutzbar.
 
 Technische Einzelheiten: [docs/contract/pl-scan.md](../contract/pl-scan.md).

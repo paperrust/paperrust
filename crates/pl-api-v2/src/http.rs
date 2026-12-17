@@ -19,6 +19,8 @@ pub fn auth_error(e: AuthError) -> V2Error {
     match e.status() {
         StatusCode::UNAUTHORIZED => V2Error(DomainError::Unauthenticated),
         StatusCode::FORBIDDEN => V2Error(DomainError::Forbidden(e.detail())),
+        // Overload (password hashing slots or database pool busy): "try again shortly", not a 500.
+        StatusCode::SERVICE_UNAVAILABLE => V2Error(DomainError::Throttled { wait: Some(2) }),
         _ => V2Error(DomainError::Internal(e.detail())),
     }
 }

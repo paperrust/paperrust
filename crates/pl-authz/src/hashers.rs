@@ -11,8 +11,10 @@
 //! `argon2-cffi` or `bcrypt` (see uv.lock), so Django answers such hashes with a 500 - PaperRust
 //! verifies them (Known differences in docs/contract/pl-authz.md: migration from other tools).
 //!
-//! PBKDF2 with 1 000 000 iterations is CPU-heavy: call [`check_password`] / [`make_password`]
-//! from `tokio::task::spawn_blocking` (the async helpers in `authn` do that).
+//! PBKDF2 with 1 000 000 iterations is CPU-heavy: request handlers call
+//! [`verify_password_gated`] / [`make_password_gated`] / [`dummy_hash_gated`] (blocking pool,
+//! bounded number of concurrent runs, 503 when overloaded); other code calls the plain functions
+//! from `tokio::task::spawn_blocking`.
 
 use crate::signing::{b64_std, constant_time_eq};
 use rand::Rng as _;
@@ -66,6 +68,141 @@ enum Algo {
 /// wrong (Django would try and possibly fail with `MemoryError`).
 const MAX_HASH_MEMORY: u64 = 1 << 30;
 
+// Upper bounds for the work factors of a **stored** hash (PR-296). The parameters come from the
+// database row; a corrupt or imported row must not keep a worker busy for minutes. All bounds are
+// far above Django's defaults (and above what its future default bumps will reach for years), so
+// every hash a regular installation contains verifies as before. A hash above a bound counts as
+// wrong (login rejected, nothing computed) and a warning without any hash material is logged;
+// recovery: an administrator sets a new password for that account.
+/// PBKDF2 iterations (Django 5.2 default: 1 000 000).
+pub const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+/// Argon2 `m` (KiB) × `t` (Django default: 102 400 × 2).
+pub const MAX_ARGON2_WORK: u64 = 1 << 22;
+/// Argon2 lanes `p` (Django default: 8).
+pub const MAX_ARGON2_PARALLELISM: u32 = 64;
+/// bcrypt cost, log2 of the rounds (Django default: 12).
+pub const MAX_BCRYPT_COST: u32 = 16;
+/// scrypt `n` × `r` × `p` (Django default: 16 384 × 8 × 5).
+pub const MAX_SCRYPT_WORK: u64 = 1 << 24;
+
+fn over_limit(algorithm: &str) {
+    tracing::warn!(
+        target: "paperless.auth",
+        "stored {algorithm} password hash exceeds the work-factor limit; login rejected (set a new password for this account)"
+    );
+}
+
+/// How many password hashes are computed at the same time in this process (PR-296): the number of
+/// CPU threads, at least 2. Further hash runs wait. Bounds CPU and (Argon2/scrypt) memory use of
+/// parallel logins; more parallel runs than cores would not finish earlier anyway.
+pub fn max_parallel_hashes() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| n.get().max(2)))
+}
+
+/// Longest time a request waits for a hashing slot ([`verify_password_gated`] & co.) before it is
+/// answered with 503 (DoS audit 2026-12).
+pub const HASH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Hashing slots for requests (DoS audit 2026-12): half the CPU threads, at least 1, so a flood
+/// of logins with made-up names can never occupy every core or the blocking thread pool. A
+/// request that finds no slot within [`HASH_WAIT`] gets [`HashError::Busy`] (503 with
+/// `Retry-After`, never a 401: a correct password is never reported as wrong). The blocking
+/// [`HashGate`] below stays as a second bound for callers outside this path (CLI).
+static HASH_SLOTS: pl_core::overload::Gate = pl_core::overload::Gate::new(pl_core::overload::half_cores, HASH_WAIT);
+
+/// Number of password hashes requests may compute at the same time.
+pub fn request_hash_slots() -> usize {
+    HASH_SLOTS.capacity()
+}
+
+/// Failure of a gated hash run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HashError {
+    /// No hashing slot within [`HASH_WAIT`]: answer 503 with `Retry-After`.
+    Busy,
+    /// The blocking task failed (panic); a 500.
+    Failed(String),
+}
+
+impl std::fmt::Display for HashError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HashError::Busy => f.write_str("password hashing busy"),
+            HashError::Failed(e) => write!(f, "password hashing task failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for HashError {}
+
+impl From<HashError> for pl_core::ApiError {
+    fn from(e: HashError) -> Self {
+        match e {
+            HashError::Busy => pl_core::ApiError::busy(),
+            HashError::Failed(m) => pl_core::ApiError::internal(m),
+        }
+    }
+}
+
+/// Run one hash computation on the blocking pool under a [`HASH_SLOTS`] slot. The slot moves
+/// into the blocking task, so a cancelled request keeps it until the computation ends.
+async fn gated<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, HashError> {
+    let slot = HASH_SLOTS.enter().await.map_err(|_| HashError::Busy)?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        f()
+    })
+    .await
+    .map_err(|e| HashError::Failed(e.to_string()))
+}
+
+/// [`verify_password`] for request handlers (bounded, see [`HASH_SLOTS`]).
+pub async fn verify_password_gated(password: &str, encoded: &str) -> Result<Verified, HashError> {
+    let (pw, enc) = (password.to_string(), encoded.to_string());
+    gated(move || verify_password(&pw, &enc)).await
+}
+
+/// [`make_password`] for request handlers (bounded, see [`HASH_SLOTS`]).
+pub async fn make_password_gated(password: &str) -> Result<String, HashError> {
+    let pw = password.to_string();
+    gated(move || make_password(&pw)).await
+}
+
+/// [`dummy_hash`] for request handlers (bounded, see [`HASH_SLOTS`]).
+pub async fn dummy_hash_gated(password: &str) -> Result<(), HashError> {
+    let pw = password.to_string();
+    gated(move || dummy_hash(&pw)).await
+}
+
+/// Counting gate for the expensive hash runs ([`verify_password`], [`make_password`]). Blocking:
+/// the callers already run in `spawn_blocking`.
+struct HashGate {
+    running: std::sync::Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+struct HashSlot(&'static HashGate);
+
+impl HashGate {
+    fn enter() -> HashSlot {
+        static GATE: HashGate = HashGate { running: std::sync::Mutex::new(0), freed: std::sync::Condvar::new() };
+        let mut n = GATE.running.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= max_parallel_hashes() {
+            n = GATE.freed.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        HashSlot(&GATE)
+    }
+}
+
+impl Drop for HashSlot {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
 fn pbkdf2_b64(algo: Algo, password: &str, salt: &str, iterations: u32) -> String {
     match algo {
         Algo::Sha256 => {
@@ -96,6 +233,7 @@ pub fn encode_pbkdf2_sha256(password: &str, salt: &str, iterations: u32) -> Stri
 /// `make_password(password)` with the default hasher (pbkdf2_sha256, 1 000 000 iterations,
 /// 22-char random salt).
 pub fn make_password(password: &str) -> String {
+    let _slot = HashGate::enter();
     encode_pbkdf2_sha256(password, &new_salt(), PBKDF2_ITERATIONS)
 }
 
@@ -133,6 +271,7 @@ pub fn verify_password(password: &str, encoded: &str) -> Verified {
     if !is_password_usable(Some(encoded)) {
         return no;
     }
+    let _slot = HashGate::enter();
     // identify_hasher: algorithm = encoded.split("$", 1)[0]. The other default hashers differ
     // from the preferred one, so a correct password always upgrades (hasher_changed) and a
     // wrong one runs no harden_runtime.
@@ -150,6 +289,10 @@ pub fn verify_password(password: &str, encoded: &str) -> Verified {
         return no;
     };
     if d.iterations == 0 || d.salt.contains('$') {
+        return no;
+    }
+    if d.iterations > MAX_PBKDF2_ITERATIONS {
+        over_limit(algo_name(d.algo));
         return no;
     }
     let hasher_changed = d.algo != Algo::Sha256;
@@ -216,6 +359,10 @@ fn verify_argon2(password: &str, encoded: &str) -> bool {
     if u64::from(m) * 1024 > MAX_HASH_MEMORY {
         return false;
     }
+    if u64::from(m) * u64::from(t) > MAX_ARGON2_WORK || p > MAX_ARGON2_PARALLELISM {
+        over_limit("argon2");
+        return false;
+    }
     let (Some(salt), Some(expected)) = (b64_nopad(salt), b64_nopad(hash)) else {
         return false;
     };
@@ -236,6 +383,11 @@ fn verify_bcrypt_sha256(password: &str, encoded: &str) -> bool {
     let Some(data) = encoded.strip_prefix("bcrypt_sha256$") else {
         return false;
     };
+    // `$2b$<cost>$<salt+hash>`: the cost is taken from the stored value (2^cost rounds).
+    if data.split('$').nth(2).and_then(|c| c.parse::<u32>().ok()).is_some_and(|cost| cost > MAX_BCRYPT_COST) {
+        over_limit("bcrypt_sha256");
+        return false;
+    }
     let digest = sha2::Sha256::digest(password.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     bcrypt::verify(hex.as_bytes(), data).unwrap_or(false)
@@ -256,6 +408,10 @@ fn verify_scrypt(password: &str, encoded: &str) -> bool {
         return false;
     }
     if 128u64.saturating_mul(n).saturating_mul(u64::from(r)) > MAX_HASH_MEMORY {
+        return false;
+    }
+    if n.saturating_mul(u64::from(r)).saturating_mul(u64::from(p)) > MAX_SCRYPT_WORK {
+        over_limit("scrypt");
         return false;
     }
     let Ok(log_n) = u8::try_from(n.trailing_zeros()) else {
@@ -327,6 +483,27 @@ mod tests {
         assert!(!is_password_usable(Some(&make_unusable_password())));
         assert_eq!(make_unusable_password().len(), 41);
     }
+
+    /// PR-296: work factors above the bounds are rejected without computing anything (each of
+    /// these would otherwise run for minutes to hours; the test finishing at all is the proof).
+    #[test]
+    fn excessive_work_factors_are_rejected() {
+        let no = Verified { is_correct: false, must_update: false };
+        assert_eq!(verify_password("x", "pbkdf2_sha256$4000000000$seasalt1234567890abcde$AAAA"), no);
+        assert_eq!(verify_password("x", &format!("pbkdf2_sha1${}$seasalt1234567890abcde$AAAA", MAX_PBKDF2_ITERATIONS + 1)), no);
+        // argon2: m within the memory bound, but 4 000 000 000 passes
+        assert!(!check_password("x", "argon2$argon2id$v=19$m=65536,t=4000000000,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"));
+        assert!(!check_password("x", "argon2$argon2id$v=19$m=8,t=1,p=4000000$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"));
+        // bcrypt cost 31 = 2^31 rounds
+        assert!(!check_password("U*U", "bcrypt_sha256$$2b$31$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"));
+        // scrypt: memory (128·n·r) is small, but p = 4 000 000 000
+        assert!(!check_password("x", "scrypt$1024$seasalt$8$4000000000$AAAA"));
+        assert!(max_parallel_hashes() >= 2);
+    }
+
+    // The defaults of Django stay far below the bounds.
+    const _: () = assert!(PBKDF2_ITERATIONS <= MAX_PBKDF2_ITERATIONS / 4);
+    const _: () = assert!(102_400 * 2 <= MAX_ARGON2_WORK / 4 && 16_384 * 8 * 5 <= MAX_SCRYPT_WORK / 4 && 12 < MAX_BCRYPT_COST);
 
     #[test]
     fn salt_rules() {

@@ -147,8 +147,25 @@ Keine (kein upstream-Gegenstück). Die Barcode-Erkennung selbst bleibt unveränd
 Nummernkreise, offen/bewusst:
 - Ablageort-Hook nicht in Massenbearbeitung (`bulk_edit`), Zusammenführen (`merge` übernimmt ASN)
   und MCP/KI-Pfaden – nur Consumer und Einzel-PATCH/PUT.
-- Ändert der Consumer-Hook eine vorhandene leere Instanz (nur möglich, wenn eine Vorgabe das Feld
-  leer setzt), geschieht das per `UPDATE` ohne Audit-Eintrag.
 - Zusatzzeile auf dem Etikett nur im Layout „Code links, Text rechts“ (die meisten Bögen); bei
   „Code oben“ und Code 128 entfällt sie, damit der Code nicht kleiner wird.
 - Kein „Ordnerrücken“-Etikett (optional, nicht umgesetzt).
+
+### Audit 2026-11-29 (PR-038, PR-039, PR-040, PR-391)
+
+- **Startnummer** (`LabelJob::resolve`): `start` > größte speicherbare ASN (2 147 483 647) → 400
+  `fields.start`, ebenso jeder Bereich, dessen letzte Nummer darüber läge; keine ungeprüfte Addition mehr
+  (auch `Resolved::last`/`plan` sättigen statt überzulaufen).
+- **Ablageort-Feld** (`ranges::ensure_location_field`): Anlage mit `ON CONFLICT DO NOTHING` und erneutem
+  Lesen – zwei gleichzeitige erste Importe teilen sich das eine Feld, keiner scheitert an
+  `documents_customfield_unique_name`.
+- **Teiländerung eines Nummernkreises**: neu `ranges::patch(db, id, RangePatch)` – liest und ergänzt den
+  Altstand **in** der gesperrten Transaktion. `PATCH /asn/ranges/{id}` (pl-api-v2) muss darauf umgestellt
+  werden; bis dahin führt der Handler noch vor der Sperre zusammen.
+- **Kollisionen ohne fremde Dokumentdetails**: neu `store::collisions_scoped` / `store::reserve_scoped`
+  mit der Unterabfrage der sichtbaren Dokument-Ids des Aufrufers. `documents`/`documents_total` nennen nur
+  sichtbare, nicht gelöschte Dokumente; alle anderen belegten Nummern erscheinen nur als
+  `documents_hidden: true` (zählt weiter als Kollision, die Eindeutigkeit bleibt global). Das Feld fehlt
+  in der Antwort, wenn es `false` ist. `store::collisions`/`reserve` (alle Dokumente, mit Nummern) bleiben
+  für Aufrufer, die alles sehen dürfen; pl-api-v2 muss für Vorschau und Druck die `_scoped`-Varianten
+  verwenden (offen).

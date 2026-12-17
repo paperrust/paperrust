@@ -137,7 +137,7 @@ pub async fn docs_title_icontains(db: &PgPool, user: &RequestUser, query: &str, 
         p = if binds_user { "$2" } else { "$1" },
         l = if binds_user { "$3" } else { "$2" },
     );
-    let mut q = sqlx::query_as::<_, DocTitleRow>(&sql);
+    let mut q = sqlx::query_as::<_, DocTitleRow>(sqlx::AssertSqlSafe(&*sql));
     if binds_user {
         q = q.bind(user.id);
     }
@@ -156,7 +156,7 @@ pub async fn docs_in_bulk(db: &PgPool, user: &RequestUser, ids: &[i64]) -> Resul
          WHERE d.deleted_at IS NULL AND {cond} AND d.id = ANY({p})",
         p = if binds_user { "$2" } else { "$1" },
     );
-    let mut q = sqlx::query_as::<_, DocTitleRow>(&sql);
+    let mut q = sqlx::query_as::<_, DocTitleRow>(sqlx::AssertSqlSafe(&*sql));
     if binds_user {
         q = q.bind(user.id);
     }
@@ -170,7 +170,7 @@ pub enum MoreLikeLookup {
     Ok(i64),
     /// "Invalid more_like_id"
     Invalid,
-    /// "Insufficient permissions."
+    /// "Insufficient permissions." – not returned by [`more_like_lookup`] any more (PR-236).
     Forbidden,
 }
 
@@ -190,12 +190,13 @@ pub async fn more_like_lookup(db: &PgPool, doc_id: i64, user: Option<&RequestUse
     .fetch_optional(db)
     .await?;
     let Some((root_id, owner, authorizing_id)) = row else {
-        return Ok(MoreLikeLookup::Invalid);
+        return Ok(more_like_outcome(None));
     };
     let target = root_id.unwrap_or(doc_id);
+    let mut allowed = true;
     if let Some(user) = user {
         // has_perms_owner_aware: owner is None or owner == user or guardian has_perm
-        let allowed = match owner {
+        allowed = match owner {
             None => true,
             Some(o) if o == user.id => true,
             Some(_) => {
@@ -208,11 +209,20 @@ pub async fn more_like_lookup(db: &PgPool, doc_id: i64, user: Option<&RequestUse
                 }
             }
         };
-        if !allowed {
-            return Ok(MoreLikeLookup::Forbidden);
-        }
     }
-    Ok(MoreLikeLookup::Ok(target))
+    Ok(more_like_outcome(Some((target, allowed))))
+}
+
+/// Outcome of the lookup: `found` = `(root id, user may view it)`, `None` = no such document.
+///
+/// PR-236: a document the user may not see answers exactly like one that does not exist
+/// ("Invalid more_like_id"); upstream answers "Insufficient permissions." for it, which tells a
+/// user with search access that the id exists. [`MoreLikeLookup::Forbidden`] is no longer returned.
+fn more_like_outcome(found: Option<(i64, bool)>) -> MoreLikeLookup {
+    match found {
+        Some((target, true)) => MoreLikeLookup::Ok(target),
+        Some((_, false)) | None => MoreLikeLookup::Invalid,
+    }
 }
 
 /// guardian `ObjectPermissionChecker(user).has_perm("view_document", obj)`
@@ -271,9 +281,75 @@ pub async fn search_index_clean(db: &PgPool) -> bool {
     .unwrap_or(false)
 }
 
+/// What the database says at request time about the permission columns stored in the search index
+/// (PR-231, see `backend::AclPatch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexAclState {
+    /// `paperrust_search_dirty` exists and is empty.
+    Clean,
+    /// Documents with a pending visibility change, and the ones of them `user` may see now.
+    Dirty { dirty: Vec<i64>, visible: Vec<i64> },
+    /// The table is missing (migration not applied): the index columns cannot be trusted at all.
+    Untracked,
+}
+
+/// One query: every document noted in `paperrust_search_dirty`, each with "is a live root document
+/// the user may view right now" (same condition as the other queries of this module).
+pub async fn index_acl_state(db: &PgPool, user: &RequestUser) -> Result<IndexAclState, sqlx::Error> {
+    let (cond, binds_user) = visibility_sql(user);
+    let sql = format!(
+        "SELECT s.doc_id::bigint, EXISTS (\
+             SELECT 1 FROM documents_document d \
+               LEFT JOIN documents_document r ON r.id = d.root_document_id \
+              WHERE d.id = s.doc_id AND d.deleted_at IS NULL AND d.root_document_id IS NULL AND {cond}) \
+           FROM paperrust_search_dirty s"
+    );
+    let mut q = sqlx::query_as::<_, (i64, bool)>(sqlx::AssertSqlSafe(&*sql));
+    if binds_user {
+        q = q.bind(user.id);
+    }
+    let rows = match q.fetch_all(db).await {
+        Ok(rows) => rows,
+        // undefined_table
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => return Ok(IndexAclState::Untracked),
+        Err(e) => return Err(e),
+    };
+    if rows.is_empty() {
+        return Ok(IndexAclState::Clean);
+    }
+    let visible = rows.iter().filter(|r| r.1).map(|r| r.0).collect();
+    Ok(IndexAclState::Dirty { dirty: rows.into_iter().map(|r| r.0).collect(), visible })
+}
+
+/// Every live root document `user` may view (`permitted_document_ids` restricted to roots outside the
+/// trash) – the exact set when the index permissions cannot be used.
+pub async fn visible_root_ids(db: &PgPool, user: &RequestUser) -> Result<Vec<i64>, sqlx::Error> {
+    let (cond, binds_user) = visibility_sql(user);
+    let sql = format!(
+        "SELECT d.id::bigint FROM documents_document d \
+           LEFT JOIN documents_document r ON r.id = d.root_document_id \
+          WHERE d.deleted_at IS NULL AND d.root_document_id IS NULL AND {cond}"
+    );
+    let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql));
+    if binds_user {
+        q = q.bind(user.id);
+    }
+    q.fetch_all(db).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR-236: "exists but not yours" must not be distinguishable from "does not exist".
+    #[test]
+    fn foreign_and_missing_more_like_source_answer_alike() {
+        assert_eq!(more_like_outcome(None), MoreLikeLookup::Invalid);
+        assert_eq!(more_like_outcome(Some((7, false))), MoreLikeLookup::Invalid);
+        assert_eq!(more_like_outcome(Some((7, false))), more_like_outcome(None));
+        // shared / own sources keep working
+        assert_eq!(more_like_outcome(Some((7, true))), MoreLikeLookup::Ok(7));
+    }
 
     #[test]
     fn like_escape() {

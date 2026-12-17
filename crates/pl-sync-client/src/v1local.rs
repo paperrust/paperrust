@@ -414,7 +414,7 @@ pub async fn list_documents(r: &Replica, path: &str, params: &[(String, String)]
     let expr = order_expr(field);
     let dir = if desc { "DESC" } else { "ASC" };
     let order = format!("ORDER BY {expr} {dir}, d.legacy_id {dir}");
-    let all: Vec<i64> = bind_all(sqlx::query(&format!("SELECT d.legacy_id FROM document d WHERE {where_sql} {order}")), &w.args)
+    let all: Vec<i64> = bind_all(sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT d.legacy_id FROM document d WHERE {where_sql} {order}"))), &w.args)
         .fetch_all(r.pool())
         .await?
         .into_iter()
@@ -429,7 +429,7 @@ pub async fn list_documents(r: &Replica, path: &str, params: &[(String, String)]
     args.push(Arg::I(page_size));
     args.push(Arg::I(offset));
     let rows = bind_all(
-        sqlx::query(&format!("SELECT d.json, d.content, d.notes_json FROM document d WHERE {where_sql} {order} LIMIT ? OFFSET ?")),
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("SELECT d.json, d.content, d.notes_json FROM document d WHERE {where_sql} {order} LIMIT ? OFFSET ?"))),
         &args,
     )
     .fetch_all(r.pool())
@@ -490,7 +490,7 @@ async fn selection_data(r: &Replica, where_sql: &str, args: &[Arg], ids: &Ids) -
             ),
         ),
     ] {
-        let rows = bind_all(sqlx::query(&sql), args).fetch_all(r.pool()).await?;
+        let rows = bind_all(sqlx::query(sqlx::AssertSqlSafe(&*sql)), args).fetch_all(r.pool()).await?;
         let list: Vec<Value> = rows
             .into_iter()
             .filter_map(|row| {

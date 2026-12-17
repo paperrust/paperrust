@@ -139,20 +139,24 @@ pub async fn metadata(
     let user = auth.require_model_perms(&DOCUMENT)?.clone();
     let params = Params::parse(raw.as_deref());
     let pk = lookup_pk(&pk)?;
-    let (etag, lm) = etag_and_last_modified(&state, pk, &params).await?;
     let indent = ctx.negotiation.indent;
+    // Audit PR-097: the object permission is checked **before** any conditional answer is chosen.
+    // upstream's `condition()` evaluates the validators first, so a matching `If-None-Match` /
+    // `If-Modified-Since` got a 304 with ETag (checksum + change time) for a document the caller
+    // may not read. Missing and refused documents never carry validators here.
+    // _resolve_request_and_root_doc(pk, request) – Document.objects (without trash)
+    let Some(pk) = pk else { return Err(ApiError::not_found()) };
+    let Some(request_doc) = pl_files::db::load_doc(state.db(), pk, false).await? else {
+        return Err(ApiError::not_found());
+    };
+    let root = resolve::root_of(state.db(), &request_doc).await?;
+    if !pl_files::perms::has_view_on_root(state.db(), &user, root.id, root.owner_id).await? {
+        return Ok(pl_files::conditional::finish(forbidden(), &method, None, None));
+    }
+    let (etag, lm) = etag_and_last_modified(&state, Some(pk), &params).await?;
     Ok(conditional(&method, &headers, etag, lm, || async move {
         let cx = Ctx::new(&state);
         let db = state.db();
-        // _resolve_request_and_root_doc(pk, request) – Document.objects (without trash)
-        let Some(pk) = pk else { return Err(ApiError::not_found()) };
-        let Some(request_doc) = pl_files::db::load_doc(db, pk, false).await? else {
-            return Err(ApiError::not_found());
-        };
-        let root = resolve::root_of(db, &request_doc).await?;
-        if !pl_files::perms::has_view_on_root(db, &user, root.id, root.owner_id).await? {
-            return Ok(forbidden());
-        }
         let doc = match resolve::effective_file_doc(db, &request_doc, &root, &params).await? {
             Ok(d) => d,
             Err(VersionError::Invalid) => {
@@ -170,6 +174,19 @@ async fn build(state: &AppState, cx: Ctx<'_>, doc: &DocRow) -> ApiResult<Value> 
     let db = state.db();
     let source = docfile::source_path(cx, doc).await?;
     let archive: Option<PathBuf> = if doc.has_archive_version() { docfile::archive_path(cx, doc) } else { None };
+    // audit PR-123: a stored name that leaves its media directory through a link is treated like
+    // a rejected name (no size, no metadata of a file outside the media root)
+    let (source, archive) = {
+        let (odir, adir) = (cx.cfg.originals_dir.clone(), cx.cfg.archive_dir.clone());
+        // DoS audit 2026-12: bounded like the extraction below (503 when overloaded)
+        crate::limits::spawn_gated(&crate::limits::METADATA, "metadata", move || {
+            (
+                source.filter(|p| pl_core::safepath::readable_within(&odir, p)),
+                archive.filter(|p| pl_core::safepath::readable_within(&adir, p)),
+            )
+        })
+        .await?
+    };
     let row =
         sqlx::query("SELECT original_filename, content FROM documents_document WHERE id = $1").bind(doc.id as i32).fetch_one(db).await?;
     let original_filename: Option<String> = row.try_get("original_filename")?;
@@ -192,15 +209,15 @@ async fn build(state: &AppState, cx: Ctx<'_>, doc: &DocRow) -> ApiResult<Value> 
     let mime = doc.mime_type.clone();
     let has_archive = doc.has_archive_version();
     let (src, arc) = (source.clone(), archive.clone());
-    let (original_metadata, archive_metadata, lang) = tokio::task::spawn_blocking(move || {
+    // DoS audit 2026-12: one slot per CPU thread, bounded wait, then 503
+    let (original_metadata, archive_metadata, lang) = crate::limits::spawn_gated(&crate::limits::METADATA, "metadata", move || {
         let original = get_metadata(src.as_deref(), &mime, tz);
         let archive = if has_archive { get_metadata(arc.as_deref(), "application/pdf", tz) } else { Value::Null };
         // lang = detect(doc.content), "en" on error
         let lang = std::panic::catch_unwind(|| crate::langdetect::detect(&content)).ok().flatten().unwrap_or_else(|| "en".to_string());
         (original, archive, lang)
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("metadata task: {e}")))?;
+    .await?;
 
     Ok(json!({
         "original_checksum": doc.checksum,

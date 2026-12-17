@@ -56,12 +56,41 @@ pub fn is_connection_error(e: &sqlx::Error) -> bool {
 
 /// Reports a database error; connection errors mark all idle connections as
 /// needing a check and the database as "unreachable" ([`is_down`], tests/chaos C1).
+///
+/// DoS audit 2026-12: a pool timeout alone does **not** mark the database down (plain load
+/// would otherwise turn into 503 for everybody). It only raises a suspicion ([`suspect`]):
+/// [`watch_health`] then probes with its own connection and marks the database down only if
+/// that probe fails.
 pub fn note_error(e: &sqlx::Error) {
     if is_connection_error(e) {
         LAST_FAILURE_MS.store(now_ms() + 1, Ordering::Relaxed);
     }
-    if is_unavailable(e) {
+    if marks_down(e) {
         mark_down();
+    } else if matches!(e, sqlx::Error::PoolTimedOut) {
+        suspect();
+    }
+}
+
+/// Errors that alone prove the database is gone: connection errors and a closed pool (not a
+/// pool timeout, which also happens under plain load).
+fn marks_down(e: &sqlx::Error) -> bool {
+    is_connection_error(e) || matches!(e, sqlx::Error::PoolClosed)
+}
+
+/// Error that means "overloaded for this request" while the database itself is reachable: no
+/// pool connection within the acquire timeout, or the statement was cancelled by
+/// `statement_timeout` (SQLSTATE 57014, `PAPERRUST_DB_STATEMENT_TIMEOUT`). Answered with
+/// [`crate::ApiError::busy`] (503 for this request only). While the database is marked down
+/// this is `false`, so the "not reachable" answer is kept.
+pub fn is_overload(e: &sqlx::Error) -> bool {
+    if is_down() {
+        return false;
+    }
+    match e {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(d) => d.code().is_some_and(|c| c.as_ref() == "57014"),
+        _ => false,
     }
 }
 
@@ -71,7 +100,8 @@ pub fn note_error(e: &sqlx::Error) {
 // If PostgreSQL is gone (restart, crash, network), sqlx waits at every `acquire` up to the
 // timeout (default 30 s) and keeps trying to connect during that time. Without protection,
 // **every** request hung for 30 s and ended with "Server Error (500)". Instead:
-// * Connection errors/pool timeouts mark the DB as "gone" ([`note_error`]).
+// * Connection errors mark the DB as "gone" ([`note_error`]); a pool timeout only triggers a
+//   probe (DoS audit 2026-12: load alone must not take the API down for everybody).
 // * As long as it is "gone", the API responds immediately with 503 and an understandable message
 //   (middleware in pl-server, [`DB_UNAVAILABLE_DETAIL`]); errors from handlers also become 503.
 // * [`watch_health`] then checks every second with its own connection whether the DB is back,
@@ -265,11 +295,18 @@ pub async fn listener(pool: &sqlx::PgPool) -> Result<sqlx::postgres::PgListener,
 mod tests {
     use super::*;
 
+    /// The down mark and the suspicion are process-wide; tests that change them run one at a time
+    /// (otherwise `down_flag_and_probe` raises a suspicion that the watcher of
+    /// `suspect_marks_unreachable_db_down` consumes).
+    static GLOBAL_STATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// tests/chaos c1: without a reported error (all requests wait in `acquire`) only the
     /// suspicion of a long-running request marks the DB as gone – here against a closed port.
     #[tokio::test]
     async fn suspect_marks_unreachable_db_down() {
+        let _guard = GLOBAL_STATE.lock().await;
         let opts = sqlx::postgres::PgConnectOptions::new().host("127.0.0.1").port(1).username("x");
+        SUSPECT.store(false, Ordering::Relaxed);
         mark_up();
         let watcher = tokio::spawn(watch_health(opts));
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -298,6 +335,7 @@ mod tests {
 
     #[test]
     fn down_flag_and_probe() {
+        let _guard = GLOBAL_STATE.blocking_lock();
         // reachable as soon as the server answers at all
         assert!(!probe_says_up::<()>(&Err(sqlx::Error::Io(std::io::Error::other("refused")))));
         assert!(!probe_says_up::<()>(&Err(sqlx::Error::PoolTimedOut)));
@@ -308,9 +346,16 @@ mod tests {
         assert!(!is_down());
         note_error(&sqlx::Error::RowNotFound);
         assert!(!is_down());
+        // DoS audit 2026-12: a pool timeout is load, not an outage: only a probe is requested
         note_error(&sqlx::Error::PoolTimedOut);
+        assert!(!is_down(), "pool timeout must not mark the database down");
+        assert!(is_overload(&sqlx::Error::PoolTimedOut));
+        assert!(!is_overload(&sqlx::Error::RowNotFound));
+        note_error(&sqlx::Error::PoolClosed);
         assert!(is_down());
+        assert!(!is_overload(&sqlx::Error::PoolTimedOut), "while down the 'not reachable' answer is kept");
         mark_up();
+        SUSPECT.store(false, Ordering::Relaxed);
     }
 
     #[tokio::test]

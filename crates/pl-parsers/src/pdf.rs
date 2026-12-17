@@ -9,11 +9,13 @@
 //! pikepdf 10.13 `models/metadata/_xmp.py` (XmpDocument._get_elements/_get_subelements,
 //! DEFAULT_NAMESPACES).
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use lopdf::{Document, LoadOptions, Object};
 
+use crate::limits::Truncation;
 use crate::xmlutil::{Elem, parse_dom};
 use crate::{DocumentParser, Limits, MetadataEntry, ParseContext, ParseError, ParsedDocument, Result, read_limited};
 
@@ -110,17 +112,33 @@ pub fn is_tagged_pdf(path: &Path, ctx: &ParseContext) -> bool {
     load_path(path, ctx).is_some_and(|d| is_tagged(&d))
 }
 
+/// Extracted PDF text plus the limit that cut it short, if any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PdfText {
+    pub text: Option<String>,
+    /// `Some` when the page, time or text-size limit stopped extraction before the last page;
+    /// `text` then holds only the pages read so far.
+    pub truncated: Option<Truncation>,
+}
+
 /// Text of all pages (replacement for `pdftotext -layout`; pages separated by form feed).
 /// Reading order via text positions ([`crate::pdftext`], gap E14); if a page is not
 /// readable that way, lopdf's simple text is used.
-pub fn extract_text_from(doc: &Document, limits: &Limits) -> Option<String> {
-    let pages: Vec<(u32, lopdf::ObjectId)> = doc.get_pages().into_iter().take(limits.max_pdf_pages as usize).collect();
+///
+/// Page limit, time limit and text-size limit keep the pages read so far and report the
+/// truncation in [`PdfText::truncated`] (also logged at WARN), never silently.
+pub fn extract_text_report(doc: &Document, limits: &Limits) -> PdfText {
+    let all = doc.get_pages();
+    let total = u32::try_from(all.len()).unwrap_or(u32::MAX);
+    let pages: Vec<(u32, lopdf::ObjectId)> = all.into_iter().take(limits.max_pdf_pages as usize).collect();
     let deadline = crate::Deadline::from_limits(limits);
     let limit = limits.max_entry_size.min(usize::MAX as u64) as usize;
     let mut out = String::new();
+    let mut read: u32 = 0;
+    let mut truncated = None;
     for (p, id) in pages {
         if deadline.check().is_err() {
-            tracing::warn!(target: "paperless.parsers.utils", "PDF text extraction timed out");
+            truncated = Some(Truncation::PdfTime { read, total, limit: limits.timeout });
             break;
         }
         let r = catch_unwind(AssertUnwindSafe(|| match crate::pdftext::page_text(doc, id, limit) {
@@ -129,20 +147,38 @@ pub fn extract_text_from(doc: &Document, limits: &Limits) -> Option<String> {
         }));
         if let Ok(Ok(t)) = r {
             if out.len() + t.len() > limits.max_text_chars {
+                truncated = Some(Truncation::PdfText { read, total, limit: limits.max_text_chars });
                 break;
             }
             out.push_str(&t);
         }
         out.push('\x0c');
+        read += 1;
+    }
+    if truncated.is_none() && total > limits.max_pdf_pages {
+        truncated = Some(Truncation::PdfPages { read, total, limit: limits.max_pdf_pages });
+    }
+    if let Some(t) = &truncated {
+        tracing::warn!(target: "paperless.parsers.utils", "PDF text is incomplete: {t}");
     }
     let out = out.replace('\0', "");
-    if out.is_empty() { None } else { Some(out) }
+    PdfText { text: if out.is_empty() { None } else { Some(out) }, truncated }
+}
+
+/// [`extract_text_report`] without the truncation info (a truncation is still logged).
+pub fn extract_text_from(doc: &Document, limits: &Limits) -> Option<String> {
+    extract_text_report(doc, limits).text
 }
 
 /// `extract_pdf_text`.
 pub fn extract_pdf_text(path: &Path, ctx: &ParseContext) -> Option<String> {
+    extract_pdf_text_report(path, ctx).and_then(|r| r.text)
+}
+
+/// `extract_pdf_text` with truncation info; `None` if the PDF is unreadable.
+pub fn extract_pdf_text_report(path: &Path, ctx: &ParseContext) -> Option<PdfText> {
     let doc = load_path(path, ctx)?;
-    extract_text_from(&doc, &ctx.limits)
+    Some(extract_text_report(&doc, &ctx.limits))
 }
 
 fn is_ws_not_nl(c: char) -> bool {
@@ -206,12 +242,20 @@ pub fn is_born_digital_text(text: Option<&str>, tagged: bool) -> bool {
 
 /// `pdf_born_digital_text`: (normalized text, born-digital?).
 pub fn pdf_born_digital_text(path: &Path, ctx: &ParseContext) -> (Option<String>, bool) {
-    let Some(doc) = load_path(path, ctx) else {
-        return (None, false);
-    };
-    let text = post_process_text(extract_text_from(&doc, &ctx.limits).as_deref());
-    let bd = text.is_some() && is_born_digital_text(text.as_deref(), is_tagged(&doc));
+    let (text, bd, _) = pdf_born_digital_text_report(path, ctx);
     (text, bd)
+}
+
+/// [`pdf_born_digital_text`] plus the truncation, if a limit cut the text short
+/// (see [`extract_text_report`]).
+pub fn pdf_born_digital_text_report(path: &Path, ctx: &ParseContext) -> (Option<String>, bool, Option<Truncation>) {
+    let Some(doc) = load_path(path, ctx) else {
+        return (None, false, None);
+    };
+    let r = extract_text_report(&doc, &ctx.limits);
+    let text = post_process_text(r.text.as_deref());
+    let bd = text.is_some() && is_born_digital_text(text.as_deref(), is_tagged(&doc));
+    (text, bd, r.truncated)
 }
 
 // ---------------------------------------------------------------------------
@@ -291,9 +335,11 @@ fn subelements(node: &Elem) -> XmpVal {
         );
     }
     if let Some(bag) = node.find(NS_RDF, "Bag") {
+        // first occurrence of each item, in order; membership through a hash set (PR-302)
+        let mut seen: std::collections::HashSet<&Option<String>> = std::collections::HashSet::with_capacity(bag.children.len());
         let mut v: Vec<Option<String>> = Vec::new();
         for it in &bag.children {
-            if !v.contains(&it.text) {
+            if seen.insert(&it.text) {
                 v.push(it.text.clone());
             }
         }
@@ -314,7 +360,16 @@ fn elem_value(node: &Elem) -> XmpVal {
     subelements(node)
 }
 
+/// Most XMP entries [`xmp_entries`] returns (PR-302).
+pub const MAX_XMP_ENTRIES: usize = 5_000;
+/// Most bytes of XMP values (all entries together) [`xmp_entries`] returns (PR-302).
+pub const MAX_XMP_VALUE_BYTES: usize = 8 * 1024 * 1024;
+
 /// pikepdf `PdfMetadata.items()` → upstream `extract_pdf_metadata`.
+///
+/// Bounded: the XMP tree has at most 200 000 nodes, the work is linear in that, and the result
+/// holds at most [`MAX_XMP_ENTRIES`] entries / [`MAX_XMP_VALUE_BYTES`] bytes of values (the rest
+/// is dropped with a warning).
 pub fn xmp_entries(xmp: &[u8], limits: &Limits) -> Vec<MetadataEntry> {
     if crate::pystr::py_strip(&String::from_utf8_lossy(xmp)).is_empty() {
         return Vec::new();
@@ -341,41 +396,54 @@ pub fn xmp_entries(xmp: &[u8], limits: &Limits) -> Vec<MetadataEntry> {
                 && d.attrs.iter().any(|a| a.ns.as_deref() == Some(NS_RDF) && a.local == "about" && a.value.is_empty())
         })
         .collect();
-    // Keys in iteration order (attributes, then child elements per Description)
-    let mut keys: Vec<(Option<String>, String)> = Vec::new();
+    // PR-302: one pass builds "key -> first definition" (earlier Description first; inside one
+    // Description attributes before child elements, as pikepdf's lookup does). Every value is
+    // formatted once, however often its key occurs.
+    enum Src<'a> {
+        Attr(&'a str),
+        Elem(&'a Elem),
+    }
+    type Key<'a> = (Option<&'a str>, &'a str);
+    let mut first: HashMap<Key<'_>, Src<'_>> = HashMap::new();
     for d in &descs {
         for a in &d.attrs {
-            if a.ns.as_deref() == Some(NS_RDF) {
-                continue;
-            }
-            keys.push((a.ns.clone(), a.local.clone()));
+            first.entry((a.ns.as_deref(), a.local.as_str())).or_insert(Src::Attr(&a.value));
         }
         for c in &d.children {
-            keys.push((c.ns.clone(), c.local.clone()));
+            first.entry((c.ns.as_deref(), c.local.as_str())).or_insert(Src::Elem(c));
         }
     }
-    let lookup = |ns: &Option<String>, local: &str| -> Option<XmpVal> {
-        for d in &descs {
-            if let Some(a) = d.attrs.iter().find(|a| &a.ns == ns && a.local == local) {
-                return Some(XmpVal::Text(a.value.clone()));
-            }
-            if let Some(c) = d.children.iter().find(|c| &c.ns == ns && c.local == local) {
-                return Some(elem_value(c));
-            }
-        }
-        None
-    };
+    let mut formatted: HashMap<Key<'_>, String> = HashMap::new();
     let mut out = Vec::new();
-    for (ns, local) in keys {
-        let Some(ns_uri) = ns.clone() else { continue };
-        let Some(val) = lookup(&ns, &local) else {
-            continue;
-        };
-        let Some((_, prefix)) = XMP_NAMESPACES.iter().find(|(u, _)| *u == ns_uri) else {
-            tracing::warn!(target: "paperless.parsers.utils", "Error reading metadata key {{{ns_uri}}}{local}: unknown namespace");
-            continue;
-        };
-        out.push(MetadataEntry::new(ns_uri.clone(), *prefix, local, val.to_py_string()));
+    let mut bytes = 0usize;
+    // Keys in iteration order (attributes, then child elements per Description). A key that occurs
+    // several times is listed several times with its first value, like pikepdf `items()`.
+    'descs: for d in &descs {
+        let attr_keys = d.attrs.iter().filter(|a| a.ns.as_deref() != Some(NS_RDF)).map(|a| (a.ns.as_deref(), a.local.as_str()));
+        let child_keys = d.children.iter().map(|c| (c.ns.as_deref(), c.local.as_str()));
+        for key in attr_keys.chain(child_keys) {
+            let (Some(ns_uri), local) = key else { continue };
+            let Some(src) = first.get(&key) else { continue };
+            let Some((_, prefix)) = XMP_NAMESPACES.iter().find(|(u, _)| *u == ns_uri) else {
+                tracing::warn!(target: "paperless.parsers.utils", "Error reading metadata key {{{ns_uri}}}{local}: unknown namespace");
+                continue;
+            };
+            let val = formatted.entry(key).or_insert_with(|| match src {
+                Src::Attr(v) => (*v).to_owned(),
+                Src::Elem(c) => elem_value(c).to_py_string(),
+            });
+            if out.len() >= MAX_XMP_ENTRIES || bytes.saturating_add(val.len()) > MAX_XMP_VALUE_BYTES {
+                tracing::warn!(
+                    target: "paperless.parsers.utils",
+                    "XMP metadata cut after {} entries ({} bytes): limit of {MAX_XMP_ENTRIES} entries / {MAX_XMP_VALUE_BYTES} bytes reached",
+                    out.len(),
+                    bytes
+                );
+                break 'descs;
+            }
+            bytes += val.len();
+            out.push(MetadataEntry::new(ns_uri, *prefix, local, val.clone()));
+        }
     }
     out
 }
@@ -431,11 +499,11 @@ impl DocumentParser for RasterisedDocumentParser {
         if mime_type != "application/pdf" {
             return Err(ParseError::OcrRequired);
         }
-        let (text, born_digital) = pdf_born_digital_text(path, ctx);
+        let (text, born_digital, truncated) = pdf_born_digital_text_report(path, ctx);
         if !born_digital {
             return Err(ParseError::OcrRequired);
         }
-        Ok(ParsedDocument { text: text.unwrap_or_default(), date: None, archive_path: None })
+        Ok(ParsedDocument { text: text.unwrap_or_default(), truncated: truncated.into_iter().collect(), ..Default::default() })
     }
     fn page_count(&self, path: &Path, mime_type: &str, ctx: &ParseContext) -> Option<u32> {
         if mime_type == "application/pdf" { get_page_count(path, ctx) } else { None }
@@ -496,5 +564,97 @@ mod tests {
                 ("dc:format".into(), "application/pdf".into()),
             ]
         );
+    }
+
+    /// PR-302: repeated keys keep pikepdf's listing (first value each time) but the value is
+    /// formatted once; bag items are deduplicated in order; the result is capped.
+    #[test]
+    fn xmp_repeated_keys_and_caps() {
+        let head = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">"#;
+        let tail = "</rdf:RDF></x:xmpmeta>";
+        let desc = |inner: &str| format!(r#"<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">{inner}</rdf:Description>"#);
+        let x = format!(
+            "{head}{}{}{tail}",
+            desc("<dc:format>first</dc:format><dc:subject><rdf:Bag><rdf:li>b</rdf:li><rdf:li>a</rdf:li><rdf:li>b</rdf:li></rdf:Bag></dc:subject>"),
+            desc("<dc:format>second</dc:format><dc:rights>R</dc:rights>"),
+        );
+        let e = xmp_entries(x.as_bytes(), &Limits::default());
+        let kv: Vec<(&str, &str)> = e.iter().map(|m| (m.key.as_str(), m.value.as_str())).collect();
+        assert_eq!(kv, [("format", "first"), ("subject", "{'b', 'a'}"), ("format", "first"), ("rights", "R")]);
+
+        // many repeated keys with a large value: entry cap and byte cap hold
+        let many = format!("{head}{}{tail}", desc(&"<dc:format>v</dc:format>".repeat(MAX_XMP_ENTRIES + 50)));
+        assert_eq!(xmp_entries(many.as_bytes(), &Limits::default()).len(), MAX_XMP_ENTRIES);
+        let big = "x".repeat(1024 * 1024);
+        let fat = format!("{head}{}{tail}", desc(&format!("<dc:format>{big}</dc:format>{}", "<dc:format>y</dc:format>".repeat(20))));
+        let e = xmp_entries(fat.as_bytes(), &Limits::default());
+        assert_eq!(e.len(), MAX_XMP_VALUE_BYTES / big.len());
+        assert!(e.iter().map(|m| m.value.len()).sum::<usize>() <= MAX_XMP_VALUE_BYTES);
+    }
+
+    /// PDF with one Helvetica text line per page.
+    fn multipage(texts: &[&str]) -> Document {
+        use lopdf::{Stream, dictionary};
+        let mut d = Document::with_version("1.5");
+        let pages_id = d.new_object_id();
+        let font = d.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let mut kids = Vec::new();
+        for t in texts {
+            let c = d.add_object(Stream::new(dictionary! {}, format!("BT /F1 10 Tf 100 700 Td ({t}) Tj ET").into_bytes()));
+            let page = d.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } }, "Contents" => c,
+            });
+            kids.push(Object::Reference(page));
+        }
+        let n = kids.len() as i64;
+        d.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => n }));
+        let cat = d.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        d.trailer.set("Root", cat);
+        d
+    }
+
+    #[test]
+    fn complete_extraction_reports_no_truncation() {
+        let d = multipage(&["one", "two", "three"]);
+        let r = extract_text_report(&d, &Limits::default());
+        assert_eq!(r.truncated, None);
+        let t = r.text.unwrap();
+        assert!(t.contains("one") && t.contains("three"), "{t:?}");
+    }
+
+    #[test]
+    fn page_limit_keeps_text_but_reports_truncation() {
+        // Regression: the page limit used to return the first pages as if they were the whole document.
+        let d = multipage(&["one", "two", "three"]);
+        let limits = Limits { max_pdf_pages: 2, ..Limits::default() };
+        let r = extract_text_report(&d, &limits);
+        let t = r.text.unwrap();
+        assert!(t.contains("two") && !t.contains("three"), "{t:?}");
+        assert_eq!(r.truncated, Some(Truncation::PdfPages { read: 2, total: 3, limit: 2 }));
+        assert!(r.truncated.unwrap().message().contains("only 2 of 3 pages"));
+    }
+
+    #[test]
+    fn text_limit_keeps_text_but_reports_truncation() {
+        let d = multipage(&["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc"]);
+        let first = extract_text_report(&multipage(&["aaaaaaaaaa"]), &Limits::default()).text.unwrap();
+        // room for the first page (+ form feed) but not for the second
+        let limits = Limits { max_text_chars: first.len() + 2, ..Limits::default() };
+        let r = extract_text_report(&d, &limits);
+        assert!(r.text.unwrap().contains("aaaaaaaaaa"));
+        assert_eq!(r.truncated, Some(Truncation::PdfText { read: 1, total: 3, limit: first.len() + 2 }));
+    }
+
+    #[test]
+    fn time_limit_reports_truncation() {
+        let d = multipage(&["one", "two"]);
+        let limits = Limits { timeout: std::time::Duration::ZERO, ..Limits::default() };
+        let r = extract_text_report(&d, &limits);
+        // the very first check may still see "no time elapsed" on a coarse clock; the second cannot
+        assert!(matches!(r.truncated, Some(Truncation::PdfTime { read: 0 | 1, total: 2, .. })), "{:?}", r.truncated);
+        assert!(!r.text.unwrap_or_default().contains("two"));
     }
 }

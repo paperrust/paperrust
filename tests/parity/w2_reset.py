@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -36,7 +37,14 @@ W2 = REPO / "tests" / "parity" / f".{NAME}"
 DB = os.environ.get("W2_DB") or f"pl_{NAME}_ref"
 TPL = os.environ.get("W2_TPL") or f"pl_{NAME}_snapshot"
 SNAP = "paperless_snapshot"
-assert DB not in ("paperless", SNAP) and TPL not in ("paperless", SNAP) and DB != TPL
+# Positive list instead of an assert (asserts vanish with `python -O`): only W2 copies may be reset.
+# Names outside the pattern - in particular paperless, paperless_snapshot, pl_scale_1m - abort before
+# any connection is made.
+_NAME_RE = re.compile(r"w2[a-z0-9]{0,24}")
+_DB_RE = re.compile(r"pl_w2[a-z0-9]{0,24}_[a-z0-9_]{1,24}")
+if not (_NAME_RE.fullmatch(NAME) and _DB_RE.fullmatch(DB) and _DB_RE.fullmatch(TPL) and DB != TPL):
+    raise SystemExit(f"[w2-reset] refusing: W2_NAME={NAME!r} W2_DB={DB!r} W2_TPL={TPL!r} are not W2 test "
+                     "names (w2<suffix>, pl_w2<suffix>_<kind>); nothing was changed")
 RS_PORT = int(os.environ.get("W2_RS_PORT") or 8101)
 SYNC_CAPTURE = (os.environ.get("PARITY_SYNC_CAPTURE") or "off").lower() in ("1", "on", "true", "yes")
 SYNC_MIGRATION = REPO / "crates" / "pl-sync" / "migrations" / "0001_paperrust_sync.sql"

@@ -54,7 +54,7 @@ pub async fn custom_field_query_matching_ids(
             .to_owned();
         cond.clone().apply_to(&mut q);
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-        for r in sqlx::query_with(&sql, values).fetch_all(&mut *conn).await? {
+        for r in sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await? {
             let id = match r.try_get::<i32, _>(0) {
                 Ok(v) => i64::from(v),
                 Err(_) => r.try_get::<i64, _>(0)?,

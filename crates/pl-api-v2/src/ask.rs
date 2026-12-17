@@ -156,19 +156,31 @@ async fn service(state: &AppState, v2: &V2, p: &Principal) -> V2Result<McpServic
 
 // ------------------------------------------------------------------------------ Throttling
 
+/// Per-process sliding window (one minute) per user. With several PaperRust processes on one
+/// database each process counts on its own (contract pl-api-v2, `/ask`).
 static LIMITER: Mutex<Option<HashMap<i64, VecDeque<Instant>>>> = Mutex::new(None);
+
+const ASK_WINDOW: Duration = Duration::from_secs(60);
 
 fn throttle(user: i64) -> V2Result<()> {
     let mut g = LIMITER.lock().unwrap_or_else(|p| p.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
-    let now = Instant::now();
+    throttle_at(m, user, Instant::now()).map_err(|wait| V2Error(DomainError::Throttled { wait }))
+}
+
+/// Window check at `now`; `Err(wait)` when the user is over the limit. Drops expired timestamps
+/// of **all** users and removes users without timestamps in the window, so the map only holds
+/// users active in the last minute.
+fn throttle_at(m: &mut HashMap<i64, VecDeque<Instant>>, user: i64, now: Instant) -> Result<(), Option<u64>> {
+    m.retain(|_, q| {
+        while q.front().is_some_and(|t| now.duration_since(*t) > ASK_WINDOW) {
+            q.pop_front();
+        }
+        !q.is_empty()
+    });
     let q = m.entry(user).or_default();
-    while q.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
-        q.pop_front();
-    }
     if q.len() >= ASK_PER_MINUTE {
-        let wait = q.front().map(|t| 60u64.saturating_sub(now.duration_since(*t).as_secs()).max(1));
-        return Err(V2Error(DomainError::Throttled { wait }));
+        return Err(q.front().map(|t| ASK_WINDOW.as_secs().saturating_sub(now.duration_since(*t).as_secs()).max(1)));
     }
     q.push_back(now);
     Ok(())
@@ -295,6 +307,33 @@ fn emit(tx: &Emit, ev: &str, data: Value) {
     let _ = tx.unbounded_send((ev.to_string(), data));
 }
 
+/// Statement of [`visible_contents`]: content and document date of the documents `$1` that are in the
+/// visible set `visible` (a one-column subquery) - visibility and content come from the same statement.
+fn visible_contents_sql(visible: &str) -> String {
+    format!(
+        "SELECT d.id::int8, d.content, d.created FROM documents_document d \
+         WHERE d.id = ANY($1) AND d.id IN (SELECT v.id FROM ({visible}) AS v(id))"
+    )
+}
+
+/// Content of the cited documents for the deadline detection, restricted to what the asking user may
+/// see **now** (PR-397). The citations were selected with the rights at the start of the request; the
+/// answer of the model can take a long time. The user is therefore re-read (active flag, groups,
+/// permissions) and the documents are filtered with the visibility of the document list (owner, shares,
+/// trash). A document withdrawn or deleted meanwhile yields no text.
+async fn visible_contents(pool: &sqlx::PgPool, user_id: i64, ids: &[i64]) -> Result<HashMap<i64, (String, NaiveDate)>, sqlx::Error> {
+    let Some(user) = pl_authz::user::load_user_by_id(pool, user_id).await? else {
+        return Ok(HashMap::new());
+    };
+    if !user.is_active || ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let visible = pl_store::visible_ids_sql_for(&user, pl_domain::Kind::Document);
+    let ids32: Vec<i32> = ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
+    let rows: Vec<(i64, String, NaiveDate)> = sqlx::query_as(sqlx::AssertSqlSafe(&*visible_contents_sql(&visible))).bind(&ids32).fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(i, c, d)| (i, (c, d))).collect())
+}
+
 async fn actions(job: &Job, cits: &[(Citation, Option<Uuid>)]) -> Vec<Value> {
     let mut docs: Vec<(Uuid, i64)> = Vec::new();
     let mut titles: HashMap<i64, String> = HashMap::new();
@@ -315,7 +354,7 @@ async fn actions(job: &Job, cits: &[(Citation, Option<Uuid>)]) -> Vec<Value> {
     let ids: Vec<i64> = docs.iter().map(|d| d.1).collect();
     let pool = job.state.db();
     let (Ok(contents), Ok(existing)) = (
-        store::contents(pool, &ids).await,
+        visible_contents(pool, job.user_id, &ids).await,
         store::existing_dates(pool, job.user_id, &ids, pl_timeline::refresh::enabled(&d2::setting)).await,
     ) else {
         return out;
@@ -559,6 +598,7 @@ fn filter_visible(v: &Value, visible: &HashSet<i64>, key: &str) -> Value {
     Value::Array(out)
 }
 
+#[cfg(test)]
 fn legacy_ids(v: &Value, acc: &mut Vec<i64>) {
     if let Some(a) = v.as_array() {
         for x in a {
@@ -575,16 +615,12 @@ fn legacy_ids(v: &Value, acc: &mut Vec<i64>) {
 pub async fn conversation(State(state): State<AppState>, Caller(p): Caller, Path(uuid): Path<String>) -> V2Result<Response> {
     d2::user(&p)?;
     let u = Uuid::parse_str(&uuid).map_err(|_| V2Error(DomainError::NotFound))?;
-    let (c, msgs) = history::get(state.db(), p.user_id, u).await.map_err(tl)?.ok_or(V2Error(DomainError::NotFound))?;
-    let mut ids = Vec::new();
-    for m in &msgs {
-        legacy_ids(&m.citations, &mut ids);
-        legacy_ids(&m.actions, &mut ids);
-    }
-    let visible = match d2::require_view_documents(&p) {
-        Ok(_) => store::visible_documents(state.db(), &d2::visibility(&p)?, &ids).await.map_err(tl)?,
-        Err(_) => HashSet::new(),
-    };
+    // PR-197: a stored answer was generated from its sources. `get_checked` withholds the text of
+    // every answer with a source or action document the caller may no longer see
+    // (`meta.content_withheld = true`); the visibility of all referenced documents is one query.
+    let vis = d2::require_view_documents(&p).ok().map(|_| d2::visibility(&p)).transpose()?;
+    let (c, msgs, visible) =
+        history::get_checked(state.db(), p.user_id, u, vis.as_ref()).await.map_err(tl)?.ok_or(V2Error(DomainError::NotFound))?;
     let messages: Vec<Value> = msgs
         .iter()
         .map(|m| {
@@ -627,6 +663,17 @@ pub async fn delete_all(State(state): State<AppState>, Caller(p): Caller) -> V2R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR-397: the content of cited documents is read through the caller's current visibility.
+    #[test]
+    fn contents_are_read_through_visibility() {
+        let sql = visible_contents_sql("SELECT id FROM visible_now");
+        assert!(sql.contains("d.id = ANY($1)"), "{sql}");
+        assert!(sql.contains("d.id IN (SELECT v.id FROM (SELECT id FROM visible_now) AS v(id))"), "{sql}");
+        // a user without the view permission sees nothing
+        let nobody = "SELECT NULL::int4 WHERE false";
+        assert!(visible_contents_sql(nobody).contains(nobody));
+    }
 
     #[test]
     fn sse_format() {
@@ -686,6 +733,27 @@ mod tests {
         let e = throttle(user).unwrap_err();
         assert!(matches!(e.0, DomainError::Throttled { .. }));
         throttle(user + 1).unwrap();
+    }
+
+    /// Regression: users without requests in the window are removed from the limiter map.
+    #[test]
+    fn throttle_prunes_idle_users() {
+        let mut m = HashMap::new();
+        let t0 = Instant::now();
+        for u in 0..100 {
+            throttle_at(&mut m, u, t0).unwrap();
+        }
+        assert_eq!(m.len(), 100);
+        let later = t0 + ASK_WINDOW + Duration::from_secs(1);
+        throttle_at(&mut m, 500, later).unwrap();
+        assert_eq!(m.len(), 1);
+        assert!(m.contains_key(&500));
+        // still-active users stay, and the limit still applies
+        for _ in 1..ASK_PER_MINUTE {
+            throttle_at(&mut m, 500, later).unwrap();
+        }
+        assert!(throttle_at(&mut m, 500, later).is_err());
+        assert_eq!(m.get(&500).map(VecDeque::len), Some(ASK_PER_MINUTE));
     }
 
     #[test]

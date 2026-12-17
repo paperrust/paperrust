@@ -46,7 +46,7 @@ pub mod migrations {
     /// Applies all migrations (idempotent). Call only deliberately (operator/tests).
     pub async fn apply(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         for (_, sql) in ALL {
-            sqlx::raw_sql(sql).execute(pool).await?;
+            sqlx::raw_sql(*sql).execute(pool).await?;
         }
         Ok(())
     }

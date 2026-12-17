@@ -48,6 +48,12 @@ pub async fn plan(
     Ok(Some(LocationPlan { field_id, location: t.location, instance_id: cur.map(|c| c.0) }))
 }
 
+/// `str(CustomFieldInstance)` of the storage-location instance for the audit entry
+/// (`"<field name> : <value>"`, like the entry of a newly created instance).
+fn location_repr(field_name: Option<&str>, location: &str) -> String {
+    format!("{} : {location}", field_name.unwrap_or_default())
+}
+
 /// Consumer: after `apply_overrides` (document is saved, ASN is fixed).
 pub async fn apply_on_consume(conn: &mut PgConnection, audit: &AuditLog, doc_id: i64, asn: i64) {
     let r: Result<(), String> = async {
@@ -64,10 +70,26 @@ pub async fn apply_on_consume(conn: &mut PgConnection, audit: &AuditLog, doc_id:
                         .map_err(|e| e.to_string())?;
                 }
                 Some(id) => {
+                    // Audit PR-269: the change of an existing (empty or hook-set) instance leaves
+                    // the same audit entry as a change through the API, in this transaction.
+                    // The old value is read on the same transaction right before the UPDATE
+                    // (plain statements: the table may be a view after the data model stages).
+                    let old: Option<String> = sqlx::query_scalar("SELECT value_text FROM documents_customfieldinstance WHERE id = $1")
+                        .bind(id as i32)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .flatten();
                     sqlx::query("UPDATE documents_customfieldinstance SET value_text = $2 WHERE id = $1")
                         .bind(id as i32)
                         .bind(&p.location)
                         .execute(&mut *tx)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let name = db::custom_fields(&mut tx, &[p.field_id]).await.map_err(|e| e.to_string())?.into_iter().next().map(|f| f.name);
+                    let repr = location_repr(name.as_deref(), &p.location);
+                    audit
+                        .custom_field_instance_updated(&mut tx, id, "value_text", old, Some(p.location.clone()), &repr)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
@@ -87,5 +109,22 @@ pub async fn apply_on_consume(conn: &mut PgConnection, audit: &AuditLog, doc_id:
     .await;
     if let Err(e) = r {
         tracing::warn!(target: "paperrust.asn_location", "document {doc_id}: could not set location for ASN {asn}: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-269: the audit entry of the hook names field and new value; the diff is only written
+    /// for a real change (old value != storage location).
+    #[test]
+    fn location_change_is_audited_as_value_text_diff() {
+        assert_eq!(location_repr(Some("Ablageort"), "Keller A"), "Ablageort : Keller A");
+        let d = crate::audit::cfi_update_diff("value_text", None, Some("Keller A".into())).unwrap();
+        assert_eq!(d.get("value_text"), Some(&serde_json::json!(["None", "Keller A"])));
+        let d = crate::audit::cfi_update_diff("value_text", Some("".into()), Some("Keller A".into())).unwrap();
+        assert_eq!(d.get("value_text"), Some(&serde_json::json!(["", "Keller A"])));
+        assert!(crate::audit::cfi_update_diff("value_text", Some("Keller A".into()), Some("Keller A".into())).is_none());
     }
 }

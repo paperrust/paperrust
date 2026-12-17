@@ -185,9 +185,11 @@ async fn execute_inner(state: &AppState, kwargs: &Map<String, Value>) -> Result<
     };
     let kwargs_ok = bulk_edit::kwargs_accepted(method, &call_kwargs);
     drop(conn);
-    crate::views::run_method(state, &user, session_actor, &meta, &ids, method, &params, kwargs_ok, true)
+    // The check above gives the early, cheap answer; `run_method` repeats it inside the write
+    // transaction after locking the rows (audit PR-214).
+    crate::views::run_method(state, &user, session_actor, &meta, &ids, method, &params, kwargs_ok, true, method.needs())
         .await
-        .map_err(|e| fail("Exception", e))?;
+        .map_err(|e| if e == crate::views::PERMISSION_LOST { denied() } else { fail("Exception", e) })?;
     Ok(json!({"operation": method.name(), "document_count": ids.len()}))
 }
 

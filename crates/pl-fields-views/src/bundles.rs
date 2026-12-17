@@ -163,7 +163,7 @@ async fn get_object(db: &PgPool, ctx: &Ctx, _method: &Method, pk: &str) -> ApiRe
     select_columns(&mut q);
     q.and_where(Expr::cust_with_values("b.id = $1", [id]));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let Some(row) = sqlx::query_with(&sql, values).fetch_optional(db).await? else {
+    let Some(row) = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await? else {
         return Err(ApiError::not_found(LABEL));
     };
     let b = from_row(&row)?;
@@ -177,27 +177,30 @@ async fn reload(db: &PgPool, id: i64) -> ApiResult<Bundle> {
     select_columns(&mut q);
     q.and_where(Expr::cust_with_values("b.id = $1", [id]));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_one(db).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
     Ok(from_row(&row)?)
 }
 
-/// `ShareLinkBundle.absolute_file_path` + `remove_file()` (errors are ignored).
-pub(crate) fn remove_file(bundle_dir: &std::path::Path, file_path: &str) {
+/// `ShareLinkBundle.absolute_file_path`: the stored relative name resolved (links followed) and
+/// only if it is an existing regular file inside the bundle directory.
+pub(crate) fn confined_file(bundle_dir: &std::path::Path, file_path: &str) -> Option<PathBuf> {
     if file_path.is_empty() {
-        return;
+        return None;
     }
     let rel = PathBuf::from(file_path);
     if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::Prefix(_))) {
-        return;
+        return None;
     }
-    let Ok(dir) = bundle_dir.canonicalize() else { return };
-    let Ok(abs) = dir.join(&rel).canonicalize() else {
-        return;
-    };
-    if !abs.starts_with(&dir) || !abs.is_file() {
-        return;
+    let dir = bundle_dir.canonicalize().ok()?;
+    let abs = dir.join(&rel).canonicalize().ok()?;
+    (abs.starts_with(&dir) && abs.is_file()).then_some(abs)
+}
+
+/// `ShareLinkBundle.remove_file()` (errors are ignored).
+pub(crate) fn remove_file(bundle_dir: &std::path::Path, file_path: &str) {
+    if let Some(abs) = confined_file(bundle_dir, file_path) {
+        let _ = std::fs::remove_file(abs);
     }
-    let _ = std::fs::remove_file(abs);
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +245,7 @@ async fn list_inner(db: &PgPool, ctx: &Ctx) -> ApiResult<Response> {
     let mut cq = q.clone();
     cq.expr(Expr::cust("COUNT(*)::int8"));
     let (sql, values) = cq.build_sqlx(PostgresQueryBuilder);
-    let count: i64 = sqlx::query_scalar_with(&sql, values).fetch_one(db).await?;
+    let count: i64 = sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
     match ordering_terms(ctx, &["created", "expiration", "status"]) {
         Some(t) => apply_ordering(&mut q, &t, |n| format!("b.{n}")),
         None => {
@@ -254,14 +257,14 @@ async fn list_inner(db: &PgPool, ctx: &Ctx) -> ApiResult<Response> {
         let mut iq = q.clone();
         iq.expr(Expr::cust("b.id::int8"));
         let (sql, values) = iq.build_sqlx(PostgresQueryBuilder);
-        Some(sqlx::query_scalar_with::<_, i64, _>(&sql, values).fetch_all(db).await?)
+        Some(sqlx::query_scalar_with::<_, i64, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?)
     } else {
         None
     };
     select_columns(&mut q);
     q.limit(page.page_size).offset(page.offset());
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     let bundles: Vec<Bundle> = rows.iter().map(from_row).collect::<Result<_, _>>()?;
     let ids: Vec<i64> = bundles.iter().map(|b| b.id).collect();
     let docs = load_documents(db, &ids).await?;
@@ -349,12 +352,7 @@ async fn create_inner(st: &AppState, ctx: &Ctx, body: &[u8]) -> ApiResult<Respon
     let data = require_object(parse_body(&ctx.headers, body)?)?;
     let mut errs = Errors::default();
     // Field order: expiration_days, file_version, document_ids
-    let expiration_days =
-        match int_field(&data, "expiration_days", IntOpts { required: false, allow_null: true, min: Some(1), max: None }, false, &mut errs)
-        {
-            F::Val(v) => v,
-            _ => None,
-        };
+    let expiration_days = validate_expiration_days(&data, &mut errs);
     let file_version = match choice_str(
         &data,
         "file_version",
@@ -389,50 +387,142 @@ async fn create_inner(st: &AppState, ctx: &Ctx, body: &[u8]) -> ApiResult<Respon
          AND id NOT IN ({}) ORDER BY id LIMIT 1",
         permitted_document_ids_sql(ctx)
     );
-    let denied: Option<i64> = sqlx::query_scalar(&denied_sql).bind(&ids).fetch_optional(db).await?;
+    let denied: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*denied_sql)).bind(&ids).fetch_optional(db).await?;
     if let Some(d) = denied {
         return Err(ApiError::bad_request(json!({
             "document_ids": format!("Insufficient permissions to share document {d}.")
         })));
     }
 
+    // PaperRust (audit 2026-12 C): bounded number of live bundles per owner (each holds a ZIP copy).
+    let live: i64 = sqlx::query_scalar(LIVE_BUNDLES_SQL).bind(ctx.user.id).fetch_one(db).await?;
+    if let Some(msg) = bundle_limit_error(live) {
+        return Err(ApiError::detail(StatusCode::BAD_REQUEST, &msg));
+    }
+
     let now = Utc::now();
-    let expiration = match expiration_days {
-        Some(d) if d != 0 => Some(now + chrono::Duration::days(d)),
+    let expiration = expiration_for(now, expiration_days)?;
+    let new = NewBundle { created: now, expiration, slug: get_random_string(50), owner_id: ctx.user.id, file_version };
+    let id = create_flow(db, &new, &ids, |id| enqueue_build_share_link_bundle(st, id)).await?;
+    let b = reload(db, id).await?;
+    Ok(json_response(StatusCode::CREATED, &single_json(db, &b, Some(ids.len() as i64)).await?))
+}
+
+/// PaperRust (audit 2026-12 C): most bundles one owner may have that are not expired yet.
+/// Upstream has no limit; every bundle keeps a full ZIP copy of its documents.
+pub const MAX_LIVE_BUNDLES_PER_OWNER: i64 = 20;
+
+/// Bundles of an owner that are not expired yet.
+const LIVE_BUNDLES_SQL: &str =
+    "SELECT COUNT(*)::int8 FROM documents_sharelinkbundle WHERE owner_id = $1::int8 AND (expiration IS NULL OR expiration > now())";
+
+/// 400 text when an owner already has [`MAX_LIVE_BUNDLES_PER_OWNER`] live bundles.
+fn bundle_limit_error(live: i64) -> Option<String> {
+    (live >= MAX_LIVE_BUNDLES_PER_OWNER).then(|| {
+        format!(
+            "You already have {MAX_LIVE_BUNDLES_PER_OWNER} active share link bundles. Delete one or wait until one expires before creating another."
+        )
+    })
+}
+
+/// Upper bound for `expiration_days` (PaperRust, about 100 years). Upstream has none: a huge
+/// value makes `timezone.now() + timedelta(days=…)` raise `OverflowError` (500). See contract
+/// "Known differences".
+pub const MAX_EXPIRATION_DAYS: i64 = 36_500;
+
+/// `expiration_days`: IntegerField(required=False, allow_null=True, min_value=1) plus the
+/// PaperRust upper bound [`MAX_EXPIRATION_DAYS`] (DRF message "Ensure this value is less than or
+/// equal to 36500.").
+fn validate_expiration_days(data: &Map<String, Value>, errs: &mut Errors) -> Option<i64> {
+    match int_field(
+        data,
+        "expiration_days",
+        IntOpts { required: false, allow_null: true, min: Some(1), max: Some(MAX_EXPIRATION_DAYS) },
+        false,
+        errs,
+    ) {
+        F::Val(v) => v,
         _ => None,
-    };
-    let slug = get_random_string(50);
+    }
+}
+
+/// `timezone.now() + timedelta(days=expiration_days)`; never panics (checked arithmetic). An
+/// out-of-range value is reported like the serializer's bound instead of a 500.
+fn expiration_for(now: DateTime<Utc>, days: Option<i64>) -> ApiResult<Option<DateTime<Utc>>> {
+    match days {
+        Some(d) if d != 0 => chrono::TimeDelta::try_days(d).and_then(|t| now.checked_add_signed(t)).map(Some).ok_or_else(|| {
+            ApiError::bad_request(json!({
+                "expiration_days": [format!("Ensure this value is less than or equal to {MAX_EXPIRATION_DAYS}.")]
+            }))
+        }),
+        _ => Ok(None),
+    }
+}
+
+/// Values of a new bundle row (status fields start as `pending` / empty).
+struct NewBundle {
+    created: DateTime<Utc>,
+    expiration: Option<DateTime<Utc>>,
+    slug: String,
+    owner_id: i64,
+    file_version: String,
+}
+
+/// `serializer.save(owner=…, documents=…)` + the view's status reset, in one transaction (the
+/// reset of upstream's second `save()` is folded into the insert: no file exists yet).
+async fn insert_bundle(db: &PgPool, new: &NewBundle, ids: &[i64]) -> ApiResult<i64> {
+    let mut tx = db.begin().await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO documents_sharelinkbundle \
          (created, expiration, slug, owner_id, file_version, status, size_bytes, last_error, file_path, built_at) \
          VALUES ($1, $2, $3, $4::int8, $5, 'pending', NULL, NULL, '', NULL) RETURNING id::int8",
     )
-    .bind(now)
-    .bind(expiration)
-    .bind(&slug)
-    .bind(ctx.user.id)
-    .bind(&file_version)
-    .fetch_one(db)
+    .bind(new.created)
+    .bind(new.expiration)
+    .bind(&new.slug)
+    .bind(new.owner_id)
+    .bind(&new.file_version)
+    .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
         "INSERT INTO documents_sharelinkbundle_documents (sharelinkbundle_id, document_id) \
          SELECT $1::int8, d FROM unnest($2::int8[]) d ON CONFLICT DO NOTHING",
     )
     .bind(id)
-    .bind(&ids)
-    .execute(db)
+    .bind(ids)
+    .execute(&mut *tx)
     .await?;
-    // View: remove_file() + reset status fields (file does not exist yet)
-    sqlx::query(
-        "UPDATE documents_sharelinkbundle SET status = 'pending', last_error = NULL, \
-         size_bytes = NULL, built_at = NULL, file_path = '' WHERE id = $1::int8",
-    )
-    .bind(id)
-    .execute(db)
-    .await?;
-    enqueue_build_share_link_bundle(st, id).await?;
-    let b = reload(db, id).await?;
-    Ok(json_response(StatusCode::CREATED, &single_json(db, &b, Some(ids.len() as i64)).await?))
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Deletes a bundle row and its document links (compensation when the build task could not be
+/// queued after the insert).
+async fn delete_bundle_rows(db: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query("DELETE FROM documents_sharelinkbundle_documents WHERE sharelinkbundle_id = $1::int8").bind(id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM documents_sharelinkbundle WHERE id = $1::int8").bind(id).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+/// Create: insert the bundle, then queue `build_share_link_bundle`. If queueing fails, the new
+/// bundle is removed again and the error is returned, so no bundle stays `pending` without a
+/// task that would ever build it. (The task must see the committed row, so the insert cannot
+/// wait for the enqueue.)
+async fn create_flow<F, Fut>(db: &PgPool, new: &NewBundle, ids: &[i64], enqueue: F) -> ApiResult<i64>
+where
+    F: FnOnce(i64) -> Fut,
+    Fut: std::future::Future<Output = ApiResult<()>>,
+{
+    let id = insert_bundle(db, new, ids).await?;
+    if let Err(e) = enqueue(id).await {
+        tracing::error!(bundle_id = id, "build task for share link bundle could not be queued; bundle removed again");
+        if let Err(de) = delete_bundle_rows(db, id).await {
+            tracing::error!(bundle_id = id, error = %de, "removing the unqueued share link bundle failed");
+        }
+        return Err(e);
+    }
+    Ok(id)
 }
 
 // ---------------------------------------------------------------------------
@@ -447,27 +537,119 @@ async fn rebuild_inner(st: &AppState, ctx: &Ctx, pk: &str) -> ApiResult<Response
     let db = &st.inner.db;
     require_model_perm(ctx, &OM)?;
     let b = get_object(db, ctx, &Method::POST, pk).await?;
-    if b.status == "processing" {
-        return Err(ApiError::detail(StatusCode::BAD_REQUEST, "Bundle is already being processed."));
-    }
-    remove_file(&ctx.share_link_bundle_dir, &b.file_path);
-    sqlx::query(
-        "UPDATE documents_sharelinkbundle SET status = 'pending', last_error = NULL, \
-         size_bytes = NULL, built_at = NULL, file_path = '' WHERE id = $1::int8",
+    // The `processing` check runs under the row lock in `mark_pending` (and lets an orphaned
+    // bundle through, audit PR-146).
+    rebuild_flow(db, b.id, || enqueue_build_share_link_bundle(st, b.id)).await?;
+    // `file_path` stays internal (not serialized); the old ZIP is replaced by the task.
+    let nb = Bundle { status: "pending".into(), last_error: Value::Null, size_bytes: None, built_at: None, ..b.clone() };
+    Ok(json_response(StatusCode::OK, &single_json(db, &nb, None).await?))
+}
+
+/// Build columns a rebuild resets; kept to restore them if the task cannot be queued.
+#[derive(Debug, Clone, PartialEq)]
+struct BuildState {
+    status: String,
+    last_error: Option<Value>,
+    size_bytes: Option<i64>,
+    built_at: Option<DateTime<Utc>>,
+}
+
+enum MarkPending {
+    Marked(BuildState),
+    Processing,
+    Gone,
+}
+
+/// Status `pending` + cleared build fields under the row lock (`SELECT … FOR UPDATE`), so the
+/// `processing` check and the previous values are consistent with the update. `file_path` and
+/// the ZIP itself are left alone: the build task replaces the file atomically, and the share
+/// download answers 202 while the bundle is `pending`/`processing` anyway.
+async fn mark_pending(db: &PgPool, id: i64) -> ApiResult<MarkPending> {
+    let mut tx = db.begin().await?;
+    let row = sqlx::query(
+        "SELECT status, last_error, size_bytes::int8 AS size_bytes, built_at FROM documents_sharelinkbundle \
+         WHERE id = $1::int8 FOR UPDATE",
     )
-    .bind(b.id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else { return Ok(MarkPending::Gone) };
+    let prev = BuildState {
+        status: row.try_get("status")?,
+        last_error: row.try_get::<Option<sqlx::types::Json<Value>>, _>("last_error")?.map(|j| j.0),
+        size_bytes: row.try_get("size_bytes")?,
+        built_at: row.try_get("built_at")?,
+    };
+    if prev.status == "processing" && !processing_is_orphaned(&mut tx, id).await? {
+        return Ok(MarkPending::Processing);
+    }
+    sqlx::query(
+        "UPDATE documents_sharelinkbundle SET status = 'pending', last_error = NULL, size_bytes = NULL, built_at = NULL \
+         WHERE id = $1::int8",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(MarkPending::Marked(prev))
+}
+
+/// Audit PR-146: a bundle can be left in `processing` when its worker died and the queue gave the
+/// task up, or the final status could not be saved. Such a bundle is orphaned once no build task
+/// for it is queued or running in the PaperRust queue (`paperrust_task_queue`, read only); then a
+/// rebuild may take it over. Without that table (other queue backend) nothing can be told and
+/// `processing` keeps blocking, as upstream.
+const LIVE_BUILD_TASK_SQL: &str = "SELECT EXISTS (SELECT 1 FROM paperrust_task_queue WHERE task_name = $1 AND state IN ('queued', 'running') AND (kwargs->>'bundle_id' = $2 OR args->>0 = $2))";
+
+async fn processing_is_orphaned(conn: &mut sqlx::PgConnection, id: i64) -> ApiResult<bool> {
+    let has_queue: bool = sqlx::query_scalar("SELECT to_regclass('paperrust_task_queue') IS NOT NULL").fetch_one(&mut *conn).await?;
+    if !has_queue {
+        return Ok(false);
+    }
+    let live: bool = sqlx::query_scalar(LIVE_BUILD_TASK_SQL)
+        .bind(crate::celery::BUILD_SHARE_LINK_BUNDLE)
+        .bind(id.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(!live)
+}
+
+/// Undo [`mark_pending`] (only while the row is still `pending`, i.e. nobody picked it up).
+async fn restore_build_state(db: &PgPool, id: i64, prev: &BuildState) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE documents_sharelinkbundle SET status = $2, last_error = $3, size_bytes = $4, built_at = $5 \
+         WHERE id = $1::int8 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(&prev.status)
+    .bind(prev.last_error.clone().map(sqlx::types::Json))
+    .bind(prev.size_bytes)
+    .bind(prev.built_at)
     .execute(db)
     .await?;
-    enqueue_build_share_link_bundle(st, b.id).await?;
-    let nb = Bundle {
-        status: "pending".into(),
-        last_error: Value::Null,
-        size_bytes: None,
-        built_at: None,
-        file_path: String::new(),
-        ..b.clone()
+    Ok(())
+}
+
+/// Rebuild: mark `pending`, then queue the task; if queueing fails, the previous status (e.g.
+/// `ready` with its ZIP) is restored and the error returned. Nothing is deleted here.
+async fn rebuild_flow<F, Fut>(db: &PgPool, id: i64, enqueue: F) -> ApiResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ApiResult<()>>,
+{
+    let prev = match mark_pending(db, id).await? {
+        MarkPending::Marked(p) => p,
+        MarkPending::Processing => return Err(ApiError::detail(StatusCode::BAD_REQUEST, "Bundle is already being processed.")),
+        MarkPending::Gone => return Err(ApiError::not_found(LABEL)),
     };
-    Ok(json_response(StatusCode::OK, &single_json(db, &nb, None).await?))
+    if let Err(e) = enqueue().await {
+        tracing::error!(bundle_id = id, "build task for share link bundle could not be queued; previous state restored");
+        if let Err(re) = restore_build_state(db, id, &prev).await {
+            tracing::error!(bundle_id = id, error = %re, "restoring the share link bundle state failed");
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -481,11 +663,20 @@ pub async fn destroy(State(st): State<AppState>, Path(pk): Path<String>, ctx: Ct
 async fn destroy_inner(db: &PgPool, ctx: &Ctx, pk: &str) -> ApiResult<Response> {
     require_model_perm(ctx, &OM)?;
     let b = get_object(db, ctx, &Method::DELETE, pk).await?;
-    remove_file(&ctx.share_link_bundle_dir, &b.file_path);
     let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM documents_sharelinkbundle_documents WHERE sharelinkbundle_id = $1::int8").bind(b.id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM documents_sharelinkbundle WHERE id = $1::int8").bind(b.id).execute(&mut *tx).await?;
+    // The current name, in case a build finished since the bundle was loaded.
+    let file_path: Option<String> = sqlx::query_scalar("DELETE FROM documents_sharelinkbundle WHERE id = $1::int8 RETURNING file_path")
+        .bind(b.id)
+        .fetch_optional(&mut *tx)
+        .await?;
     tx.commit().await?;
+    // Audit PR-147: the ZIP goes only after the delete is committed (upstream removes it first; a
+    // failed delete then left a bundle without its file).
+    remove_file(&ctx.share_link_bundle_dir, &b.file_path);
+    if let Some(p) = file_path.filter(|p| *p != b.file_path) {
+        remove_file(&ctx.share_link_bundle_dir, &p);
+    }
     Ok(no_content())
 }
 
@@ -495,6 +686,15 @@ mod tests {
 
     fn m(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap_or_default()
+    }
+
+    /// Audit 2026-12 C: the 21st live bundle of an owner is refused.
+    #[test]
+    fn live_bundle_limit() {
+        assert_eq!(bundle_limit_error(0), None);
+        assert_eq!(bundle_limit_error(MAX_LIVE_BUNDLES_PER_OWNER - 1), None);
+        assert!(bundle_limit_error(MAX_LIVE_BUNDLES_PER_OWNER).is_some_and(|m| m.contains("20 active share link bundles")));
+        assert!(LIVE_BUNDLES_SQL.contains("expiration IS NULL OR expiration > now()"));
     }
 
     #[test]
@@ -516,6 +716,210 @@ mod tests {
         let mut e = Errors::default();
         validate_document_ids(&m(json!({})), &mut e);
         assert_eq!(e.0["document_ids"], json!(["This field is required."]));
+    }
+
+    /// Review: a huge `expiration_days` passed the serializer (lower bound only) and then
+    /// panicked in `chrono::Duration::days`. Now a DRF-style validation error.
+    #[test]
+    fn expiration_days_upper_bound() {
+        let mut e = Errors::default();
+        assert_eq!(validate_expiration_days(&m(json!({"expiration_days": 36500})), &mut e), Some(36500));
+        assert!(e.0.is_empty());
+        for big in [json!(36501), json!(i64::MAX), json!(9_000_000_000_000_000i64)] {
+            let mut e = Errors::default();
+            assert_eq!(validate_expiration_days(&m(json!({"expiration_days": big})), &mut e), None);
+            assert_eq!(e.0["expiration_days"], json!(["Ensure this value is less than or equal to 36500."]));
+        }
+        let mut e = Errors::default();
+        validate_expiration_days(&m(json!({"expiration_days": 0})), &mut e);
+        assert_eq!(e.0["expiration_days"], json!(["Ensure this value is greater than or equal to 1."]));
+        let mut e = Errors::default();
+        assert_eq!(validate_expiration_days(&m(json!({"expiration_days": null})), &mut e), None);
+        assert!(e.0.is_empty());
+    }
+
+    #[test]
+    fn expiration_arithmetic_never_panics() {
+        let now = Utc::now();
+        assert_eq!(expiration_for(now, None).ok(), Some(None));
+        assert_eq!(expiration_for(now, Some(2)).ok(), Some(Some(now + chrono::TimeDelta::days(2))));
+        assert!(expiration_for(now, Some(i64::MAX)).is_err());
+        assert!(expiration_for(now, Some(100_000_000_000)).is_err());
+    }
+
+    /// DB tests of the create/rebuild flows against a throwaway schema on a local PostgreSQL
+    /// (`PAPERRUST_TEST_PG=postgres://user:pw@127.0.0.1:5432/db`); ignored without one.
+    mod db {
+        use super::super::*;
+        use sqlx::Executor;
+        use sqlx::postgres::PgPoolOptions;
+
+        async fn schema_pool(name: &str) -> Option<(PgPool, PgPool, String)> {
+            let url = std::env::var("PAPERRUST_TEST_PG").ok()?;
+            assert!(url.contains("127.0.0.1") || url.contains("localhost"), "local servers only");
+            let schema = format!("pl_fv_bundle_{name}_{}", std::process::id());
+            let admin = PgPool::connect(&url).await.expect("connect");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"))).execute(&admin).await.expect("schema");
+            let s = schema.clone();
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .after_connect(move |c, _| {
+                    let s = s.clone();
+                    Box::pin(async move {
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET search_path TO {s}"))).execute(&mut *c).await?;
+                        Ok(())
+                    })
+                })
+                .connect(&url)
+                .await
+                .expect("pool");
+            pool.execute(
+                "CREATE TABLE documents_sharelinkbundle (id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, \
+                 created timestamptz NOT NULL, expiration timestamptz, slug varchar(50) NOT NULL UNIQUE, \
+                 file_version varchar(50) NOT NULL, status varchar(50) NOT NULL, size_bytes integer CHECK (size_bytes >= 0), \
+                 last_error jsonb, file_path varchar(512) NOT NULL, built_at timestamptz, owner_id integer); \
+                 CREATE TABLE documents_sharelinkbundle_documents (id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, \
+                 sharelinkbundle_id integer NOT NULL REFERENCES documents_sharelinkbundle(id), document_id integer NOT NULL, \
+                 UNIQUE (sharelinkbundle_id, document_id));",
+            )
+            .await
+            .expect("tables");
+            Some((admin, pool, schema))
+        }
+
+        async fn drop_schema(admin: PgPool, pool: PgPool, schema: &str) {
+            pool.close().await;
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))).execute(&admin).await;
+            admin.close().await;
+        }
+
+        fn failing() -> ApiError {
+            ApiError::Core(pl_core::ApiError::internal("queue down"))
+        }
+
+        /// Review: on create a bundle could stay `pending` without any build task.
+        #[tokio::test]
+        #[ignore = "needs a local PostgreSQL (PAPERRUST_TEST_PG)"]
+        async fn create_enqueue_failure_leaves_no_bundle() {
+            let Some((admin, pool, schema)) = schema_pool("create").await else { return };
+            let new = NewBundle {
+                created: Utc::now(),
+                expiration: None,
+                slug: get_random_string(50),
+                owner_id: 1,
+                file_version: "archive".into(),
+            };
+            let r = create_flow(&pool, &new, &[3, 4], |_| async { Err(failing()) }).await;
+            assert!(r.is_err());
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM documents_sharelinkbundle").fetch_one(&pool).await.unwrap();
+            let l: i64 = sqlx::query_scalar("SELECT count(*) FROM documents_sharelinkbundle_documents").fetch_one(&pool).await.unwrap();
+            assert_eq!((n, l), (0, 0), "no orphaned pending bundle");
+            let new = NewBundle { slug: get_random_string(50), ..new };
+            let id = create_flow(&pool, &new, &[3, 4], |_| async { Ok(()) }).await.unwrap();
+            let st: String = sqlx::query_scalar("SELECT status FROM documents_sharelinkbundle WHERE id = $1::int8")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(st, "pending");
+            drop_schema(admin, pool, &schema).await;
+        }
+
+        /// Review: rebuild deleted the ZIP and set `pending` before queueing; a failed enqueue
+        /// destroyed a working share. Now the previous state is restored and the file untouched.
+        #[tokio::test]
+        #[ignore = "needs a local PostgreSQL (PAPERRUST_TEST_PG)"]
+        async fn rebuild_enqueue_failure_restores_ready_bundle() {
+            let Some((admin, pool, schema)) = schema_pool("rebuild").await else { return };
+            let built = Utc::now();
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO documents_sharelinkbundle (created, slug, file_version, status, size_bytes, file_path, built_at) \
+                 VALUES (now(), 'abc', 'archive', 'ready', 123, 'abc.zip', $1) RETURNING id::int8",
+            )
+            .bind(built)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let r = rebuild_flow(&pool, id, || async { Err(failing()) }).await;
+            assert!(r.is_err());
+            let (st, size, path): (String, Option<i32>, String) =
+                sqlx::query_as("SELECT status, size_bytes, file_path FROM documents_sharelinkbundle WHERE id = $1::int8")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!((st.as_str(), size, path.as_str()), ("ready", Some(123), "abc.zip"));
+            // success: pending, file_path kept for the task's atomic replace
+            rebuild_flow(&pool, id, || async { Ok(()) }).await.unwrap();
+            let (st, path): (String, String) =
+                sqlx::query_as("SELECT status, file_path FROM documents_sharelinkbundle WHERE id = $1::int8")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!((st.as_str(), path.as_str()), ("pending", "abc.zip"));
+            // processing → 400, nothing changed
+            sqlx::query("UPDATE documents_sharelinkbundle SET status = 'processing' WHERE id = $1::int8")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(rebuild_flow(&pool, id, || async { Ok(()) }).await.is_err());
+            drop_schema(admin, pool, &schema).await;
+        }
+
+        /// Audit PR-146: a bundle left in `processing` without a queued/running build task can be
+        /// rebuilt; with a live task it stays blocked.
+        #[tokio::test]
+        #[ignore = "needs a local PostgreSQL (PAPERRUST_TEST_PG)"]
+        async fn orphaned_processing_bundle_can_be_rebuilt() {
+            let Some((admin, pool, schema)) = schema_pool("orphan").await else { return };
+            pool.execute(
+                "CREATE TABLE paperrust_task_queue (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, task_name varchar(255) NOT NULL, args jsonb NOT NULL DEFAULT '[]', kwargs jsonb NOT NULL DEFAULT '{}', state varchar(16) NOT NULL DEFAULT 'queued')",
+            )
+            .await
+            .unwrap();
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO documents_sharelinkbundle (created, slug, file_version, status, file_path) VALUES (now(), 'abc', 'archive', 'processing', '') RETURNING id::int8",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO paperrust_task_queue (task_name, kwargs, state) VALUES ($1, jsonb_build_object('bundle_id', $2::int8), 'running')")
+                .bind(crate::celery::BUILD_SHARE_LINK_BUNDLE)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(rebuild_flow(&pool, id, || async { Ok(()) }).await.is_err(), "live task: still blocked");
+            sqlx::query("UPDATE paperrust_task_queue SET state = 'failed'").execute(&pool).await.unwrap();
+            rebuild_flow(&pool, id, || async { Ok(()) }).await.unwrap();
+            let st: String = sqlx::query_scalar("SELECT status FROM documents_sharelinkbundle WHERE id = $1::int8")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(st, "pending");
+            drop_schema(admin, pool, &schema).await;
+        }
+    }
+
+    #[test]
+    fn confined_file_only_inside_the_bundle_dir() {
+        let dir = std::env::temp_dir().join(format!("pl-fv-confined-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("b");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("x.zip"), b"x").unwrap();
+        std::fs::write(dir.join("y.zip"), b"y").unwrap();
+        assert!(confined_file(&out, "x.zip").is_some());
+        assert!(confined_file(&out, "../y.zip").is_none());
+        assert!(confined_file(&out, "nope.zip").is_none());
+        remove_file(&out, "../y.zip");
+        assert!(dir.join("y.zip").exists());
+        remove_file(&out, "x.zip");
+        assert!(!out.join("x.zip").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

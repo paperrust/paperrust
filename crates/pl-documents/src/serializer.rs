@@ -376,7 +376,32 @@ fn custom_field_value(r: &sqlx::postgres::PgRow, data_type: &str) -> ApiResult<V
     })
 }
 
-async fn load_custom_fields(db: &sqlx::PgPool, ids: &[i64]) -> ApiResult<HashMap<i64, Vec<Value>>> {
+/// Keeps in a document link value only the target ids in `visible` (audit PR-401). Entries that
+/// are not plain integers cannot be checked and are dropped as well.
+fn retain_visible_links(value: &mut Value, visible: &HashSet<i64>) {
+    if let Value::Array(items) = value {
+        items.retain(|t| t.as_i64().is_some_and(|id| visible.contains(&id)));
+    }
+}
+
+/// The ids of `targets` the caller may see (`permitted_document_ids`, trash included: a link to a
+/// document in the trash stays as upstream shows it). One query for the whole page.
+async fn visible_link_targets(db: &sqlx::PgPool, user: &User, targets: &HashSet<i64>) -> ApiResult<HashSet<i64>> {
+    let ids: Vec<i64> = targets.iter().copied().collect();
+    let permitted = pl_authz::objects::permitted_document_ids(Some(user), "view_document", true);
+    let q = Query::select()
+        .column((a("p"), a("id")))
+        .from_subquery(permitted, a("p"))
+        .and_where(crate::db::id_in_list(Expr::col((a("p"), a("id"))).into(), &ids))
+        .to_owned();
+    crate::db::id_list(db, &q).await.map(|v| v.into_iter().collect())
+}
+
+/// Custom field values of the documents `ids`. `viewer`: the requesting user – a document link
+/// value lists only the linked documents that user may see (audit PR-401; upstream returns the
+/// stored array unfiltered). Costs one extra query per call (not per document), and only if the
+/// page contains document links and the user is not a superuser.
+async fn load_custom_fields(db: &sqlx::PgPool, ids: &[i64], viewer: &User) -> ApiResult<HashMap<i64, Vec<Value>>> {
     let mut q = Query::select();
     for c in [
         "document_id",
@@ -405,11 +430,33 @@ async fn load_custom_fields(db: &sqlx::PgPool, ids: &[i64]) -> ApiResult<HashMap
         .and_where(crate::db::id_in_list(Expr::col((a("ci"), a("document_id"))).into(), ids))
         .and_where(Expr::col((a("ci"), a("deleted_at"))).is_null())
         .order_by((a("ci"), a("created")), Order::Asc);
+    let restricted = !pl_authz::objects::user_is_active_superuser(Some(viewer));
     let mut out: HashMap<i64, Vec<Value>> = HashMap::new();
+    // (document, position in its list) of the document link values and all ids they name
+    let mut links: Vec<(i64, usize)> = Vec::new();
+    let mut targets: HashSet<i64> = HashSet::new();
     for r in fetch_all(db, &q).await? {
         let dt: String = get(&r, "data_type")?;
-        let v = json!({ "value": custom_field_value(&r, &dt)?, "field": i64_col(&r, "field_id")? });
-        out.entry(i64_col(&r, "document_id")?).or_default().push(v);
+        let value = custom_field_value(&r, &dt)?;
+        let doc = i64_col(&r, "document_id")?;
+        let list = out.entry(doc).or_default();
+        if restricted
+            && dt == "documentlink"
+            && let Value::Array(items) = &value
+            && !items.is_empty()
+        {
+            targets.extend(items.iter().filter_map(Value::as_i64));
+            links.push((doc, list.len()));
+        }
+        list.push(json!({ "value": value, "field": i64_col(&r, "field_id")? }));
+    }
+    if !links.is_empty() {
+        let visible = visible_link_targets(db, viewer, &targets).await?;
+        for (doc, pos) in links {
+            if let Some(v) = out.get_mut(&doc).and_then(|l| l.get_mut(pos)).and_then(|e| e.get_mut("value")) {
+                retain_visible_links(v, &visible);
+            }
+        }
     }
     Ok(out)
 }
@@ -495,6 +542,9 @@ pub fn public_archive_filename(created: &NaiveDate, correspondent: Option<&str>,
     sanitize_filename(&format!("{head}{tail}"))
 }
 
+/// Model permission for reading notes (`PaperlessNotePermissions`, GET).
+pub const VIEW_NOTE: &str = "documents.view_note";
+
 /// PaperRust folder view (docs/contract/pl-documents.md "Known differences"): read-only field `folder`
 /// (folder id or `null` = "Unsorted"), appended **after** the upstream fields.
 pub const FOLDER_FIELD: &str = "folder";
@@ -502,7 +552,12 @@ pub const FOLDER_FIELD: &str = "folder";
 /// Folder per document from `paperrust_document_folder`. `None` = no `folder` field: the table is missing
 /// (no PaperRust migrations) or – unless the field was requested explicitly via `fields=` – the instance has
 /// no folder at all, so responses stay byte-identical to paperless-ngx as long as the folder view is unused.
-async fn load_folders(db: &sqlx::PgPool, ids: &[i64], explicit: bool) -> ApiResult<Option<HashMap<i64, i64>>> {
+///
+/// Audit PR-342 (v1 part): the folder id is only shown if `viewer` may see that folder (owner, folder
+/// without owner, view share – the rule of the folder API, `pl_docfilter::sql::folder_visible_sql`);
+/// otherwise the document looks unsorted (`null`), as a hidden parent looks like `null` in the v2
+/// folder list. Same single query as before (one join more for non-superusers).
+async fn load_folders(db: &sqlx::PgPool, ids: &[i64], explicit: bool, viewer: &User) -> ApiResult<Option<HashMap<i64, i64>>> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static READY: AtomicBool = AtomicBool::new(false);
     let map = |e: sqlx::Error| pl_core::ApiError::internal(format!("folders: {e}"));
@@ -515,46 +570,72 @@ async fn load_folders(db: &sqlx::PgPool, ids: &[i64], explicit: bool) -> ApiResu
         READY.store(true, Ordering::Relaxed);
     }
     let ids32: Vec<i32> = ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
-    let (any, docs, folders): (bool, Vec<i64>, Vec<i64>) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM paperrust_folder), coalesce(array_agg(m.document_id::int8), '{}'),          coalesce(array_agg(m.folder_id), '{}') FROM paperrust_document_folder m WHERE m.document_id = ANY($1::int4[])",
-    )
-    .bind(&ids32)
-    .fetch_one(db)
-    .await
-    .map_err(map)?;
+    const SELECT: &str = "SELECT EXISTS (SELECT 1 FROM paperrust_folder), coalesce(array_agg(m.document_id::int8), '{}'), \
+                          coalesce(array_agg(m.folder_id), '{}') FROM paperrust_document_folder m";
+    let (any, docs, folders): (bool, Vec<i64>, Vec<i64>) = if pl_authz::objects::user_is_active_superuser(Some(viewer)) {
+        sqlx::query_as(sqlx::AssertSqlSafe(&*format!("{SELECT} WHERE m.document_id = ANY($1::int4[])"))).bind(&ids32).fetch_one(db).await.map_err(map)?
+    } else {
+        sqlx::query_as(sqlx::AssertSqlSafe(&*folders_sql_restricted(SELECT))).bind(&ids32).bind(viewer.id).bind(folder_subjects(viewer)).fetch_one(db).await.map_err(map)?
+    };
     if !any && !explicit {
         return Ok(None);
     }
     Ok(Some(docs.into_iter().zip(folders).collect()))
 }
 
-/// PaperRust (docs/contract/pl-pdftools.md §4.1): checksums of the redacted versions from
-/// `paperrust_redaction`. Only called if there are versions; if the table is missing (never
-/// redacted), the set is empty.
-async fn load_redacted(db: &sqlx::PgPool, checksums: Vec<String>) -> ApiResult<HashSet<String>> {
+/// Folder lookup for a caller who does not see every folder: `$1` document ids, `$2` user id,
+/// `$3` subjects as CSV.
+fn folders_sql_restricted(select: &str) -> String {
+    // the shared rule uses `$1`/`$2` (user id, subjects); here `$1` is taken by the document ids
+    let visible = pl_docfilter::sql::folder_visible_sql("f").replace("$2", "$3").replace("$1", "$2");
+    format!("{select} JOIN paperrust_folder f ON f.id = m.folder_id WHERE m.document_id = ANY($1::int4[]) AND {visible}")
+}
+
+/// `user_id,-group_id,…` (subjects as in `paperrust_folder_grant`).
+fn folder_subjects(u: &User) -> String {
+    std::iter::once(u.id).chain(u.groups.iter().map(|g| -g)).map(|s| s.to_string()).collect::<Vec<_>>().join(",")
+}
+
+/// Redaction marks per document series: root id → checksums of its redacted versions.
+type RedactedMarks = HashMap<i64, HashSet<String>>;
+
+/// Mark lookup of [`load_redacted`] (audit PR-277): a mark counts only for the series (root
+/// document) whose redaction produced it, never for a byte-identical file of another document.
+const REDACTED_SQL: &str = "SELECT DISTINCT root_document_id, checksum::text FROM paperrust_redaction \
+     WHERE checksum = ANY($1) AND root_document_id = ANY($2::int4[])";
+
+fn is_redacted(marks: &RedactedMarks, root_id: i64, checksum: &str) -> bool {
+    marks.get(&root_id).is_some_and(|s| s.contains(checksum))
+}
+
+/// PaperRust (docs/contract/pl-pdftools.md §4.1): checksums of the redacted versions of the
+/// series `roots` from `paperrust_redaction`. Only called if there are versions; if the table is
+/// missing (never redacted), the result is empty.
+async fn load_redacted(db: &sqlx::PgPool, roots: Vec<i64>, checksums: Vec<String>) -> ApiResult<RedactedMarks> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static READY: AtomicBool = AtomicBool::new(false);
-    if checksums.is_empty() {
-        return Ok(HashSet::new());
+    if checksums.is_empty() || roots.is_empty() {
+        return Ok(HashMap::new());
     }
     let map = |e: sqlx::Error| pl_core::ApiError::internal(format!("redaction marks: {e}"));
     if !READY.load(Ordering::Relaxed) {
         let exists: bool =
             sqlx::query_scalar("SELECT to_regclass('public.paperrust_redaction') IS NOT NULL").fetch_one(db).await.map_err(map)?;
         if !exists {
-            return Ok(HashSet::new());
+            return Ok(HashMap::new());
         }
         READY.store(true, Ordering::Relaxed);
     }
-    let rows: Vec<String> = sqlx::query_scalar("SELECT DISTINCT checksum::text FROM paperrust_redaction WHERE checksum = ANY($1)")
-        .bind(checksums)
-        .fetch_all(db)
-        .await
-        .map_err(map)?;
-    Ok(rows.into_iter().collect())
+    let roots: Vec<i32> = roots.into_iter().filter_map(|r| i32::try_from(r).ok()).collect();
+    let rows: Vec<(i32, String)> = sqlx::query_as(REDACTED_SQL).bind(checksums).bind(roots).fetch_all(db).await.map_err(map)?;
+    let mut out = RedactedMarks::new();
+    for (root, checksum) in rows {
+        out.entry(i64::from(root)).or_default().insert(checksum);
+    }
+    Ok(out)
 }
 
-fn version_info(v: &VersionRow, root_id: i64, redacted: &HashSet<String>) -> Value {
+fn version_info(v: &VersionRow, root_id: i64, redacted: &RedactedMarks) -> Value {
     json!({
         "id": v.id,
         // SerializerMethodField returns datetime raw → DRF JSONEncoder (UTC)
@@ -563,7 +644,7 @@ fn version_info(v: &VersionRow, root_id: i64, redacted: &HashSet<String>) -> Val
         "checksum": v.checksum,
         "is_root": v.id == root_id,
         // PaperRust: version is the result of a redaction (sharing hint)
-        "redacted": redacted.contains(&v.checksum),
+        "redacted": is_redacted(redacted, root_id, &v.checksum),
     })
 }
 
@@ -598,11 +679,15 @@ pub async fn serialize_documents_db(db: &sqlx::PgPool, tz: Tz, user: &User, ids:
 
     let need_versions = has("versions") || has("page_count");
     let want_latest = has("content") && opts.viewset_queryset;
+    // Audit PR-099: the embedded notes need `view_note` like the notes route (`PaperlessNotePermissions`,
+    // GET); without it the field stays an empty list (upstream embeds them for every reader of the
+    // document). No query is spent on them then.
+    let may_view_notes = user.has_perm(VIEW_NOTE);
     let bundle = Bundle {
         content: has("content"),
         truncate: opts.truncate_content,
         tags: has("tags"),
-        notes: has("notes"),
+        notes: has("notes") && may_view_notes,
         // Prefetch case: load versions / latest version only if there are any
         version_flag: opts.viewset_queryset && (need_versions || want_latest),
     };
@@ -640,16 +725,17 @@ pub async fn serialize_documents_db(db: &sqlx::PgPool, tz: Tz, user: &User, ids:
     };
     let versions = if need_versions && !version_keys.is_empty() { load_versions(db, &version_keys).await? } else { HashMap::new() };
     let redacted = if has("versions") && !versions.is_empty() {
-        load_redacted(db, versions.values().flatten().map(|v| v.checksum.clone()).collect()).await?
+        // keys of `versions` are the root documents of the series
+        load_redacted(db, versions.keys().copied().collect(), versions.values().flatten().map(|v| v.checksum.clone()).collect()).await?
     } else {
-        HashSet::new()
+        HashMap::new()
     };
     let mut latest_content = if want_latest && !version_keys.is_empty() {
         load_latest_content(db, &version_keys, opts.truncate_content).await?
     } else {
         HashMap::new()
     };
-    let mut cfs = if has("custom_fields") { load_custom_fields(db, &doc_ids).await? } else { HashMap::new() };
+    let mut cfs = if has("custom_fields") { load_custom_fields(db, &doc_ids, user).await? } else { HashMap::new() };
     // BulkPermissionMixin / get_shared_object_pks: one batch for all documents.
     // The field selection follows `active_fields` (quirk with full_perms + fields).
     let owned_fields = OwnedFields {
@@ -659,7 +745,7 @@ pub async fn serialize_documents_db(db: &sqlx::PgPool, tz: Tz, user: &User, ids:
     };
     let owned = OwnedInfo::load(db, &DOCUMENT, &doc_ids, owned_fields, true).await?;
     let explicit_folder = opts.fields.as_ref().is_some_and(|l| l.iter().any(|x| x == FOLDER_FIELD));
-    let folders = if opts.fields.is_none() || explicit_folder { load_folders(db, &doc_ids, explicit_folder).await? } else { None };
+    let folders = if opts.fields.is_none() || explicit_folder { load_folders(db, &doc_ids, explicit_folder, user).await? } else { None };
 
     let mut out = Vec::with_capacity(docs.len());
     for id in ids {
@@ -819,6 +905,18 @@ fn notes_json(agg: Option<Value>, tz: Tz) -> ApiResult<Value> {
 mod tests {
     use super::*;
 
+    /// PR-277: two independent document series with byte-identical versions keep separate
+    /// redaction marks; the lookup is bound to the series.
+    #[test]
+    fn redaction_marks_are_per_document_series() {
+        let mut marks = RedactedMarks::new();
+        marks.entry(10).or_default().insert("abc".to_string());
+        assert!(is_redacted(&marks, 10, "abc"));
+        assert!(!is_redacted(&marks, 11, "abc"), "same bytes in another series");
+        assert!(!is_redacted(&marks, 10, "def"));
+        assert!(REDACTED_SQL.contains("checksum = ANY($1)") && REDACTED_SQL.contains("root_document_id = ANY($2"));
+    }
+
     fn opts(fields: Option<&str>, full: bool) -> SerializeOpts {
         SerializeOpts { fields: fields.map(|f| f.split(',').map(str::to_string).collect()), full_perms: full, ..Default::default() }
     }
@@ -853,6 +951,46 @@ mod tests {
         let long = "ä".repeat(300);
         let n = public_archive_filename(&d, None, &long);
         assert!(n.len() <= 255 && n.ends_with(".pdf"));
+    }
+
+    /// PR-401: only linked documents the caller may see stay in a document link value.
+    #[test]
+    fn document_link_targets_are_filtered() {
+        let visible: HashSet<i64> = [3, 9].into_iter().collect();
+        let mut v = json!([3, 4, 9, "5", null]);
+        retain_visible_links(&mut v, &visible);
+        assert_eq!(v, json!([3, 9]));
+        let mut none = json!([4]);
+        retain_visible_links(&mut none, &visible);
+        assert_eq!(none, json!([]));
+        // other value types are left alone
+        let mut s = json!("text");
+        retain_visible_links(&mut s, &visible);
+        assert_eq!(s, json!("text"));
+    }
+
+    /// PR-342 (v1): a restricted caller only gets folders that caller may see.
+    #[test]
+    fn folder_lookup_checks_folder_rights() {
+        let sql = folders_sql_restricted("SELECT x FROM paperrust_document_folder m");
+        assert!(sql.contains("JOIN paperrust_folder f ON f.id = m.folder_id WHERE m.document_id = ANY($1::int4[]) AND ("), "{sql}");
+        assert!(sql.contains(r#""f"."owner_id" = $2 OR "f"."owner_id" IS NULL"#), "{sql}");
+        assert!(sql.contains(r#""pfg"."subject" = ANY(string_to_array($3, ',')::bigint[]) AND "pfg"."perms" & 1 <> 0"#), "{sql}");
+        assert!(!sql.contains("$4"));
+        let mut u = crate::db::test_user(7);
+        u.groups = vec![3, 12];
+        assert_eq!(folder_subjects(&u), "7,-3,-12");
+    }
+
+    /// PR-099: the notes subquery is only part of the bundle with `documents.view_note`.
+    #[test]
+    fn notes_need_view_note() {
+        let mut u = crate::db::test_user(7);
+        assert!(!u.has_perm(VIEW_NOTE));
+        u.permissions.insert(VIEW_NOTE.into());
+        assert!(u.has_perm(VIEW_NOTE));
+        // without the right the field is still present, as an empty list
+        assert_eq!(notes_json(None, chrono_tz::UTC).unwrap(), json!([]));
     }
 
     #[test]

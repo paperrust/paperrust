@@ -12,10 +12,32 @@ const STATEMENT_KEYWORDS: &[&str] =
     &["for", "if", "block", "extends", "print", "macro", "include", "from", "import", "set", "with", "autoescape"];
 const COMPARE_OPS: &[&str] = &["eq", "ne", "lt", "lteq", "gt", "gteq"];
 
+/// Budget of the parser (PR-179). Jinja2 itself has none; CPython stops at its recursion limit
+/// (upstream then answers 500). Here a template beyond the budget is a validation error, long
+/// before the thread stack is at risk.
+///
+/// * [`MAX_NESTING`]: nested constructs being parsed at once (blocks, parentheses, lists, unary
+///   operators, ...); one level of parentheses costs four.
+/// * [`MAX_AST_DEPTH`]: height of the syntax tree, which also grows without recursion
+///   (`a + a + a ...`, `a.b.c ...`, `a|f|f ...`).
+/// * [`MAX_BLOCK_NESTING`]: block tags inside each other (`{% if %}{% for %}...`); a level of
+///   these needs far more stack than a level of an expression.
+///
+/// Sized so that the worst template of a debug build (large frames) stays below 1 MiB of stack, half of
+/// a tokio worker's 2 MiB; `jinja::tests` runs the limits on such a thread. Release builds need a fraction.
+pub const MAX_NESTING: usize = 60;
+pub const MAX_BLOCK_NESTING: usize = 12;
+pub const MAX_AST_DEPTH: u32 = 64;
+pub const TOO_DEEP: &str = "template is nested too deeply";
+
 pub struct Parser {
     stream: TokenStream,
     tag_stack: Vec<String>,
     end_token_stack: Vec<Vec<&'static str>>,
+    /// Current nesting of the guarded parse functions (not reset on errors: an error ends the parse).
+    nesting: usize,
+    /// Current nesting of block tags.
+    blocks: usize,
 }
 
 fn n(node: Node) -> F {
@@ -30,7 +52,24 @@ fn opt(node: Option<Node>) -> F {
 
 impl Parser {
     pub fn new(source: &str) -> R<Self> {
-        Ok(Parser { stream: TokenStream::new(source)?, tag_stack: Vec::new(), end_token_stack: Vec::new() })
+        Ok(Parser { stream: TokenStream::new(source)?, tag_stack: Vec::new(), end_token_stack: Vec::new(), nesting: 0, blocks: 0 })
+    }
+
+    /// One more guarded level; refuses beyond [`MAX_NESTING`].
+    fn enter(&mut self) -> R<()> {
+        self.nesting += 1;
+        if self.nesting > MAX_NESTING {
+            return self.fail(TOO_DEEP, None);
+        }
+        Ok(())
+    }
+
+    /// `node` if its tree is still within [`MAX_AST_DEPTH`].
+    fn shallow(&self, node: Node) -> R<Node> {
+        if node.depth > MAX_AST_DEPTH {
+            return self.fail(TOO_DEEP, Some(node.lineno));
+        }
+        Ok(node)
     }
 
     fn fail<T>(&self, msg: impl Into<String>, lineno: Option<usize>) -> R<T> {
@@ -86,6 +125,18 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> R<Vec<Node>> {
+        self.enter()?;
+        self.blocks += 1;
+        if self.blocks > MAX_BLOCK_NESTING {
+            return self.fail(TOO_DEEP, None);
+        }
+        let r = self.parse_statement_inner();
+        self.blocks -= 1;
+        self.nesting -= 1;
+        r
+    }
+
+    fn parse_statement_inner(&mut self) -> R<Vec<Node>> {
         let token = self.stream.current.clone();
         if token.ty != "name" {
             return self.fail("tag name expected", Some(token.lineno));
@@ -423,12 +474,19 @@ impl Parser {
     }
 
     fn parse_condexpr(&mut self) -> R<Node> {
+        self.enter()?;
+        let r = self.parse_condexpr_inner();
+        self.nesting -= 1;
+        r
+    }
+
+    fn parse_condexpr_inner(&mut self) -> R<Node> {
         let mut lineno = self.stream.current.lineno;
         let mut expr1 = self.parse_or()?;
         while self.stream.skip_if("name:if")? {
             let expr2 = self.parse_or()?;
             let expr3 = if self.stream.skip_if("name:else")? { Some(self.parse_condexpr()?) } else { None };
-            expr1 = Node::new(K::CondExpr, lineno, vec![n(expr2), n(expr1), opt(expr3)]);
+            expr1 = self.shallow(Node::new(K::CondExpr, lineno, vec![n(expr2), n(expr1), opt(expr3)]))?;
             lineno = self.stream.current.lineno;
         }
         Ok(expr1)
@@ -439,7 +497,7 @@ impl Parser {
         let mut left = self.parse_and()?;
         while self.stream.skip_if("name:or")? {
             let right = self.parse_and()?;
-            left = Node::new(K::Or, lineno, vec![n(left), n(right)]);
+            left = self.shallow(Node::new(K::Or, lineno, vec![n(left), n(right)]))?;
             lineno = self.stream.current.lineno;
         }
         Ok(left)
@@ -450,13 +508,20 @@ impl Parser {
         let mut left = self.parse_not()?;
         while self.stream.skip_if("name:and")? {
             let right = self.parse_not()?;
-            left = Node::new(K::And, lineno, vec![n(left), n(right)]);
+            left = self.shallow(Node::new(K::And, lineno, vec![n(left), n(right)]))?;
             lineno = self.stream.current.lineno;
         }
         Ok(left)
     }
 
     fn parse_not(&mut self) -> R<Node> {
+        self.enter()?;
+        let r = self.parse_not_inner();
+        self.nesting -= 1;
+        r
+    }
+
+    fn parse_not_inner(&mut self) -> R<Node> {
         if self.stream.current.test("name:not") {
             let lineno = self.stream.next()?.lineno;
             let inner = self.parse_not()?;
@@ -500,7 +565,7 @@ impl Parser {
             let k = if self.cur_ty() == "add" { K::Add } else { K::Sub };
             self.stream.next()?;
             let right = self.parse_concat()?;
-            left = Node::new(k, lineno, vec![n(left), n(right)]);
+            left = self.shallow(Node::new(k, lineno, vec![n(left), n(right)]))?;
             lineno = self.stream.current.lineno;
         }
         Ok(left)
@@ -531,7 +596,7 @@ impl Parser {
             };
             self.stream.next()?;
             let right = self.parse_pow()?;
-            left = Node::new(k, lineno, vec![n(left), n(right)]);
+            left = self.shallow(Node::new(k, lineno, vec![n(left), n(right)]))?;
             lineno = self.stream.current.lineno;
         }
         Ok(left)
@@ -543,13 +608,20 @@ impl Parser {
         while self.cur_ty() == "pow" {
             self.stream.next()?;
             let right = self.parse_unary(true)?;
-            left = Node::new(K::Pow, lineno, vec![n(left), n(right)]);
+            left = self.shallow(Node::new(K::Pow, lineno, vec![n(left), n(right)]))?;
             lineno = self.stream.current.lineno;
         }
         Ok(left)
     }
 
     fn parse_unary(&mut self, with_filter: bool) -> R<Node> {
+        self.enter()?;
+        let r = self.parse_unary_inner(with_filter);
+        self.nesting -= 1;
+        r.and_then(|node| self.shallow(node))
+    }
+
+    fn parse_unary_inner(&mut self, with_filter: bool) -> R<Node> {
         let tt = self.cur_ty();
         let lineno = self.stream.current.lineno;
         let mut node = if tt == "sub" {
@@ -571,6 +643,13 @@ impl Parser {
     }
 
     fn parse_primary(&mut self, with_namespace: bool) -> R<Node> {
+        self.enter()?;
+        let r = self.parse_primary_inner(with_namespace);
+        self.nesting -= 1;
+        r
+    }
+
+    fn parse_primary_inner(&mut self, with_namespace: bool) -> R<Node> {
         let token = self.stream.current.clone();
         match token.ty {
             "name" => {
@@ -695,6 +774,7 @@ impl Parser {
             } else {
                 break;
             }
+            node = self.shallow(node)?;
         }
         Ok(node)
     }
@@ -711,6 +791,7 @@ impl Parser {
             } else {
                 break;
             }
+            node = self.shallow(node)?;
         }
         Ok(node)
     }

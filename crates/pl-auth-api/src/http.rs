@@ -303,8 +303,16 @@ pub fn drf_char(v: &Value, allow_blank: bool, max_length: Option<usize>, trim: b
 }
 
 /// Django `EmailValidator` (simplified to the same accept/reject rules for common input).
+///
+/// PaperRust (PR-361) is stricter than Django in three places: no control character (line
+/// breaks included) anywhere in the address, a quoted local part is checked character by
+/// character, and an ACE top-level label (`xn--…`) may only contain letters, digits and `-`.
+/// Django's quoted-string pattern lets most control characters through.
 pub fn is_valid_email(value: &str) -> bool {
     if value.is_empty() || value.len() > 320 {
+        return false;
+    }
+    if value.chars().any(char::is_control) {
         return false;
     }
     let Some((user, domain)) = value.rsplit_once('@') else {
@@ -313,8 +321,8 @@ pub fn is_valid_email(value: &str) -> bool {
     if user.is_empty() || domain.is_empty() {
         return false;
     }
-    let user_ok = if user.starts_with('"') && user.ends_with('"') && user.len() >= 2 {
-        true
+    let user_ok = if user.starts_with('"') {
+        quoted_local_part_ok(user)
     } else {
         user.split('.').all(|atom| !atom.is_empty() && atom.chars().all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+/=?^_`{|}~-".contains(c)))
     };
@@ -329,8 +337,11 @@ pub fn is_valid_email(value: &str) -> bool {
         return domain == "localhost";
     }
     let tld = labels.last().copied().unwrap_or("");
-    let tld_ok = (tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic() || c == '-') && !tld.starts_with('-') && !tld.ends_with('-'))
-        || (tld.starts_with("xn--") && tld.len() > 4);
+    let tld_ok = if tld.starts_with("xn--") {
+        tld.len() > 4 && tld.len() <= 63 && !tld.ends_with('-') && tld.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    } else {
+        tld.len() >= 2 && tld.chars().all(|c| c.is_alphabetic() || c == '-') && !tld.starts_with('-') && !tld.ends_with('-')
+    };
     tld_ok
         && labels[..labels.len() - 1].iter().all(|l| {
             !l.is_empty()
@@ -339,6 +350,32 @@ pub fn is_valid_email(value: &str) -> bool {
                 && !l.ends_with('-')
                 && l.chars().all(|c| c.is_alphanumeric() || c == '-')
         })
+}
+
+/// Quoted local part (`"..."`): opening and closing quote, in between printable ASCII or a space
+/// without `"` and backslash, or a backslash followed by one such character. A lone trailing
+/// backslash is not allowed. (Django's pattern refuses an unescaped space; it stays accepted here
+/// as before, RFC 5322 allows it.)
+fn quoted_local_part_ok(user: &str) -> bool {
+    if user.len() < 2 {
+        return false;
+    }
+    let Some(inner) = user.strip_prefix('"').and_then(|u| u.strip_suffix('"')) else {
+        return false;
+    };
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(n) if n == ' ' || n.is_ascii_graphic() => {}
+                _ => return false,
+            },
+            '"' => return false,
+            c if c == ' ' || c.is_ascii_graphic() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Django `UnicodeUsernameValidator`: `^[\w.@+-]+\Z`.
@@ -391,6 +428,37 @@ mod tests {
         assert!(is_valid_email("a@example.com"));
         assert!(!is_valid_email("a@b"));
         assert!(!is_valid_email("not an email"));
+        // PR-361: control characters, broken quoted local parts, ACE labels
+        for bad in [
+            "a\r\nBcc: x@example.com@example.com",
+            "a@example.com\n",
+            "a\u{0}b@example.com",
+            "\"a\nb\"@example.com",
+            "\"a\"b\"@example.com",
+            "\"a\\\"@example.com",
+            "\"@example.com",
+            "\"ä\"@example.com",
+            "a@example.xn--",
+            "a@example.xn--p1ai>",
+            "a@example.xn--p1 ai",
+            "a@example.xn--p1ai-",
+        ] {
+            assert!(!is_valid_email(bad), "{bad:?}");
+        }
+        for ok in [
+            "\"a.b\"@example.com",
+            "\"a b\"@example.com",
+            "\"\"@example.com",
+            "\"a\\ b\"@example.com",
+            "\"a\\\"b\"@example.com",
+            "a@example.xn--p1ai",
+            "a@example.xn--vermgensberater-ctb",
+            "joerg@bücher.example",
+            "a@[127.0.0.1]",
+            "root@localhost",
+        ] {
+            assert!(is_valid_email(ok), "{ok}");
+        }
         assert!(is_valid_username("max.power+1@x"));
         assert!(!is_valid_username("max power"));
     }

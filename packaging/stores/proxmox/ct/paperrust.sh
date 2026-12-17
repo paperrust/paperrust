@@ -41,8 +41,19 @@ function update_script() {
     CLEAN_INSTALL=1 fetch_and_deploy_gh_release "paperrust" "paperrust/paperrust" "prebuild" "latest" "/opt/paperrust" "PaperRust-*-linux-x86_64.tar.gz"
 
     msg_info "Migrating PaperRust Database"
+    if ! id -u paperrust &>/dev/null; then
+      useradd --system --user-group --home-dir /opt/paperrust_data --no-create-home --shell /usr/sbin/nologin paperrust
+    fi
+    if grep -q '^User=root$' /etc/systemd/system/paperrust.service; then
+      chown -R paperrust:paperrust /opt/paperrust_data
+      chmod 750 /opt/paperrust_data
+      chown root:paperrust /etc/paperrust.conf
+      chmod 640 /etc/paperrust.conf
+      sed -i 's/^User=root$/User=paperrust\nGroup=paperrust\nNoNewPrivileges=true/' /etc/systemd/system/paperrust.service
+      systemctl daemon-reload
+    fi
     cd /opt/paperrust
-    $STD /opt/paperrust/paperrust manage migrate
+    $STD runuser -u paperrust -- /opt/paperrust/paperrust manage migrate
     msg_ok "Migrated PaperRust Database"
 
     msg_info "Starting PaperRust"

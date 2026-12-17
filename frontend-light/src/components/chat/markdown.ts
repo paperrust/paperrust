@@ -4,7 +4,36 @@
 // upstream). Supported: paragraphs with line breaks, headings, ordered/unordered lists, fenced code blocks (no
 // indented ones), blockquotes, GFM tables, inline code, bold, italic, strikethrough, links.
 
+// Rendering runs synchronously in the UI thread on text written by other users (shared notes) or a model, so
+// depth, work and output are bounded. Beyond a limit the text is shown as escaped plain text instead (fallback).
+
 const ALLOWED_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:'])
+
+/** Limits of one renderMarkdown call */
+export const MD_LIMITS = {
+  /** characters of input rendered as Markdown */
+  input: 200_000,
+  /** nesting of blockquotes and of inline markers */
+  depth: 12,
+  /** characters of one inline run (line, cell) that are still scanned for markers */
+  inline: 10_000,
+  /** table cells (columns x rows, missing cells included) */
+  cells: 10_000,
+  /** characters of generated HTML */
+  output: 1_000_000,
+}
+
+class OverBudget extends Error {}
+interface Budget {
+  cells: number
+  out: number
+}
+const newBudget = (): Budget => ({ cells: 0, out: 0 })
+function spend(b: Budget, html: string): string {
+  b.out += html.length
+  if (b.out > MD_LIMITS.output) throw new OverBudget()
+  return html
+}
 
 export function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
@@ -23,6 +52,16 @@ const INLINE = /`([^`\n]+)`|!?\[([^\]\n]*)\]\(([^)\s]+)(?:\s+"[^"\n]*")?\)|\*\*(
 
 /** Inline Markdown → HTML (escaped) */
 export function renderInline(raw: string): string {
+  try {
+    return inline(raw, newBudget(), 0)
+  } catch {
+    return escapeHtml(raw)
+  }
+}
+
+function inline(raw: string, b: Budget, depth: number): string {
+  // too long or too deeply nested: plain text, no marker scan (the scan is quadratic in the worst case)
+  if (raw.length > MD_LIMITS.inline || depth > MD_LIMITS.depth) return spend(b, escapeHtml(raw))
   let out = ''
   let last = 0
   const re = new RegExp(INLINE.source, 'g')
@@ -37,18 +76,19 @@ export function renderInline(raw: string): string {
         continue
       }
       const url = allowedUrl(m[3])
-      const text = renderInline(m[2] ?? '')
+      const text = inline(m[2] ?? '', b, depth + 1)
       if (!url) out += text
       else {
         out += `<a target="_blank" rel="noopener noreferrer nofollow" href="${escapeHtml(m[3])}">${text}</a>`
         if (url.hostname) out += ` <span class="text-muted small">(${escapeHtml(url.hostname)})</span>`
       }
-    } else if (m[4] !== undefined || m[5] !== undefined) out += `<strong>${renderInline(m[4] ?? m[5])}</strong>`
-    else if (m[6] !== undefined) out += `<del>${renderInline(m[6])}</del>`
-    else if (m[7] !== undefined) out += `<em>${renderInline(m[7])}</em>`
+    } else if (m[4] !== undefined || m[5] !== undefined) out += `<strong>${inline(m[4] ?? m[5], b, depth + 1)}</strong>`
+    else if (m[6] !== undefined) out += `<del>${inline(m[6], b, depth + 1)}</del>`
+    else if (m[7] !== undefined) out += `<em>${inline(m[7], b, depth + 1)}</em>`
   }
   out += escapeHtml(raw.slice(last))
-  return out
+  // nested calls were already counted: only this level's own share is new, counting it in full stays conservative
+  return spend(b, out)
 }
 
 const UL = /^\s{0,3}[-*+]\s+(.*)$/
@@ -66,9 +106,26 @@ function splitRow(line: string): string[] {
   return s.split('|').map((c) => c.trim())
 }
 
+/** Readable replacement when a limit is exceeded: the text itself, escaped, line breaks kept */
+function fallback(value: string): string {
+  const cut = value.length > MD_LIMITS.input
+  return `<pre class="md-fallback">${escapeHtml(cut ? value.slice(0, MD_LIMITS.input) : value)}${cut ? '\n…' : ''}</pre>`
+}
+
 /** Block Markdown → HTML */
 export function renderMarkdown(value: string | null | undefined): string {
   if (!value) return ''
+  if (value.length > MD_LIMITS.input) return fallback(value)
+  try {
+    return blocks(value, newBudget(), 0)
+  } catch {
+    // over budget (or stack exhausted by an input the limits did not foresee): never break the surrounding view
+    return fallback(value)
+  }
+}
+
+function blocks(value: string, b: Budget, depth: number): string {
+  const renderInline = (raw: string) => inline(raw, b, 0)
   const lines = value.replace(/\r\n?/g, '\n').split('\n')
   const out: string[] = []
   let i = 0
@@ -85,7 +142,7 @@ export function renderMarkdown(value: string | null | undefined): string {
       i++
       while (i < lines.length && !lines[i].trimStart().startsWith(fence[1])) code.push(lines[i++])
       i++ // closing fence (or end)
-      out.push(`<pre><code>${escapeHtml(code.join('\n'))}${code.length ? '\n' : ''}</code></pre>`)
+      out.push(spend(b, `<pre><code>${escapeHtml(code.join('\n'))}${code.length ? '\n' : ''}</code></pre>`))
       continue
     }
     const h = line.match(HEADING)
@@ -104,6 +161,9 @@ export function renderMarkdown(value: string | null | undefined): string {
       i += 2
       const rows: string[][] = []
       while (i < lines.length && lines[i].trim() && lines[i].includes('|')) rows.push(splitRow(lines[i++]))
+      // every row is padded to the header width: bound the product, not just the input
+      b.cells += head.length * (rows.length + 1)
+      if (b.cells > MD_LIMITS.cells) throw new OverBudget()
       const th = head.map((c) => `<th>${renderInline(c)}</th>`).join('')
       const body = rows.map((r) => `<tr>${head.map((_, k) => `<td>${renderInline(r[k] ?? '')}</td>`).join('')}</tr>`).join('')
       out.push(`<table><thead><tr>${th}</tr></thead>${body ? `<tbody>${body}</tbody>` : ''}</table>`)
@@ -112,7 +172,8 @@ export function renderMarkdown(value: string | null | undefined): string {
     if (QUOTE.test(line)) {
       const inner: string[] = []
       while (i < lines.length && QUOTE.test(lines[i])) inner.push((lines[i++].match(QUOTE) as RegExpMatchArray)[1])
-      out.push(`<blockquote>${renderMarkdown(inner.join('\n'))}</blockquote>`)
+      if (depth >= MD_LIMITS.depth) throw new OverBudget()
+      out.push(`<blockquote>${blocks(inner.join('\n'), b, depth + 1)}</blockquote>`)
       continue
     }
     const ordered = OL.test(line)

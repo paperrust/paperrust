@@ -211,7 +211,7 @@ pub async fn doc_state(conn: &mut PgConnection, id: i64) -> Result<Option<DocSta
              WHERE ct.app_label = 'documents' AND ct.model = 'document' AND x.object_pk = $1 \
              AND p.codename IN ('view_document', 'change_document') ORDER BY x.{col}"
         );
-        for row in sqlx::query(&sql).bind(&pk).fetch_all(&mut *conn).await? {
+        for row in sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(&pk).fetch_all(&mut *conn).await? {
             let code: String = row.try_get(0)?;
             let who = i64::from(row.try_get::<i32, _>(1)?);
             let slot = if code == "view_document" { view } else { change };

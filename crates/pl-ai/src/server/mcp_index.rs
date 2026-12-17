@@ -88,6 +88,12 @@ impl KnowledgeIndex for LlmIndexKnowledge {
             })
             .await
             .map_err(|e| e.to_string())??;
+            drop(_r);
+            // PR-249: no passage of a document that no longer exists (orphaned index entries)
+            let cand: Vec<i64> = hits.iter().filter_map(|h| h.node.document_id()).collect();
+            let live = data::live_doc_ids(db, &cand).await.map_err(|e| e.status().to_string())?;
+            let mut hits = hits;
+            crate::chat::retain_permitted(&mut hits, &live);
             Ok(hits
                 .into_iter()
                 .filter_map(|h| {

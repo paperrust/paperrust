@@ -24,7 +24,17 @@ W="${CH_WORK:-$CH_ROOT/$CH_DB}"
 SRC_BIN="${CH_BIN:-$REPO/target/debug/paperrust.exe}"
 BIN="$CH_ROOT/bin/paperrust.exe"
 PIDF="$W/run/rust.pid"
-mkdir -p "$W/run" "$W/logs"
+# reset/drop delete below $W, so it must be a folder of this script: marked, new/empty, or the default
+# folder of an earlier version (run/ + logs/ present). A foreign non-empty folder is refused untouched.
+MARK=".paperrust-chaos"
+if [[ -e "$W" && ! -d "$W" ]]; then echo "[chaos] $W ist kein Ordner"; exit 2; fi
+if [[ -d "$W" && ! -f "$W/$MARK" && -n "$(ls -A "$W")" ]]; then
+  if [[ "$W" != "$CH_ROOT/$CH_DB" || ! -d "$W/run" || ! -d "$W/logs" ]]; then
+    echo "[chaos] $W ist nicht leer und wurde nicht von server.sh angelegt ($MARK fehlt) - Abbruch, nichts geändert"; exit 2
+  fi
+fi
+mkdir -p "$W/run" "$W/logs" || exit 2
+echo "managed by tests/chaos/server.sh - removed by 'drop'" >"$W/$MARK"
 
 export PAPERLESS_DBHOST=127.0.0.1 PAPERLESS_DBPORT="$CH_PGPORT" PAPERLESS_DBNAME="$CH_DB"
 export PAPERLESS_DBUSER=paperless PAPERLESS_DBPASS=paperless

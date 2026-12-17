@@ -25,7 +25,9 @@ use header::{EmailAddress, HeaderValue, MailDate};
 use message::{Message, Payload};
 
 /// HTML → text (upstream: Tika server). Signature: (html, max_chars).
-pub type HtmlToText = fn(&str, usize) -> Result<String>;
+/// HTML → text with the text-size limit; returns the text plus the truncation, if the limit cut
+/// it short (see [`crate::html::html_to_text_report`]).
+pub type HtmlToText = fn(&str, usize) -> Result<(String, Option<crate::limits::Truncation>)>;
 
 /// imap_tools `MailMessage` view of a parsed MIME tree.
 #[derive(Debug, Clone)]
@@ -299,7 +301,7 @@ pub struct MailDocumentParser {
 
 impl Default for MailDocumentParser {
     fn default() -> Self {
-        Self { html_to_text: crate::html::html_to_text, converter: None }
+        Self { html_to_text: crate::html::html_to_text_report, converter: None }
     }
 }
 
@@ -323,36 +325,67 @@ impl MailDocumentParser {
         Ok(m)
     }
 
-    /// `build_formatted_text`.
-    pub fn build_formatted_text(&self, mail: &MailMessage, ctx: &ParseContext) -> Result<String> {
-        let mut t = format!("Subject: {}\n\n", mail.subject());
-        t.push_str(&format!("From: {}\n\n", mail.from_values().map(|a| a.full()).unwrap_or_default()));
-        let to: Vec<String> = mail.to_values().iter().map(EmailAddress::full).collect();
-        t.push_str(&format!("To: {}\n\n", to.join(", ")));
-        let cc = mail.cc_values();
-        if !cc.is_empty() {
-            let v: Vec<String> = cc.iter().map(EmailAddress::full).collect();
-            t.push_str(&format!("CC: {}\n\n", v.join(", ")));
+    /// `build_formatted_text`, bounded by `max_text_chars` (PaperRust).
+    ///
+    /// The limit covers the whole formatted text: subject, addresses, attachment names, the HTML
+    /// part and the plain text (PR-091). When it is reached, the prefix that fits is kept and a
+    /// [`Truncation::Text`](crate::limits::Truncation::Text) is returned instead of failing the mail.
+    pub fn build_formatted_text(&self, mail: &MailMessage, ctx: &ParseContext) -> Result<(String, Option<crate::limits::Truncation>)> {
+        use crate::limits::{TextSink, Truncation};
+        let max = ctx.limits.max_text_chars;
+        let mut sink = TextSink::new(max);
+        let mut html_cut = false;
+        let mut fill = || -> Result<()> {
+            let join = |v: Vec<EmailAddress>| v.iter().map(EmailAddress::full).collect::<Vec<_>>().join(", ");
+            sink.push_str("Subject: ")?;
+            sink.push_str(&mail.subject())?;
+            sink.push_str("\n\nFrom: ")?;
+            sink.push_str(&mail.from_values().map(|a| a.full()).unwrap_or_default())?;
+            sink.push_str("\n\nTo: ")?;
+            sink.push_str(&join(mail.to_values()))?;
+            sink.push_str("\n\n")?;
+            let cc = mail.cc_values();
+            if !cc.is_empty() {
+                sink.push_str("CC: ")?;
+                sink.push_str(&join(cc))?;
+                sink.push_str("\n\n")?;
+            }
+            let bcc = mail.bcc_values();
+            if !bcc.is_empty() {
+                sink.push_str("BCC: ")?;
+                sink.push_str(&join(bcc))?;
+                sink.push_str("\n\n")?;
+            }
+            let atts = mail.attachments();
+            if !atts.is_empty() {
+                sink.push_str("Attachments: ")?;
+                for (i, a) in atts.iter().enumerate() {
+                    if i > 0 {
+                        sink.push_str(", ")?;
+                    }
+                    sink.push_str(&a.filename)?;
+                    sink.push_str(&format!(" ({})", naturalsize_binary(a.size() as u64)))?;
+                }
+                sink.push_str("\n\n")?;
+            }
+            let html = mail.html();
+            if !html.is_empty() {
+                sink.push_str("HTML content: ")?;
+                // the HTML text only gets what is left of the budget
+                let (converted, tr) = (self.html_to_text)(&html, max.saturating_sub(sink.buf.len()))?;
+                html_cut = tr.is_some();
+                sink.push_str(&strip_text(crate::pystr::py_strip(&converted)))?;
+            }
+            sink.push_str("\n\n")?;
+            sink.push_str(&strip_text(&mail.text()))
+        };
+        let filled = fill();
+        let mut truncated = sink.truncation(filled)?;
+        if html_cut && truncated.is_none() {
+            // HTML text cut, but whitespace collapsing left room for the rest: still incomplete
+            truncated = Some(Truncation::Text { limit: max });
         }
-        let bcc = mail.bcc_values();
-        if !bcc.is_empty() {
-            let v: Vec<String> = bcc.iter().map(EmailAddress::full).collect();
-            t.push_str(&format!("BCC: {}\n\n", v.join(", ")));
-        }
-        let atts = mail.attachments();
-        if !atts.is_empty() {
-            let v: Vec<String> = atts.iter().map(|a| format!("{} ({})", a.filename, naturalsize_binary(a.size() as u64))).collect();
-            t.push_str(&format!("Attachments: {}\n\n", v.join(", ")));
-        }
-        let html = mail.html();
-        if !html.is_empty() {
-            let converted = (self.html_to_text)(&html, ctx.limits.max_text_chars)?;
-            t.push_str("HTML content: ");
-            t.push_str(&strip_text(crate::pystr::py_strip(&converted)));
-        }
-        t.push_str("\n\n");
-        t.push_str(&strip_text(&mail.text()));
-        Ok(t)
+        Ok((sink.buf, truncated))
     }
 
     pub fn metadata_for(mail: &MailMessage, tz: Tz) -> Vec<MetadataEntry> {
@@ -397,7 +430,7 @@ impl DocumentParser for MailDocumentParser {
     }
     fn parse(&self, path: &Path, _m: &str, ctx: &ParseContext) -> Result<ParsedDocument> {
         let mail = Self::parse_file_to_message(path, ctx)?;
-        let text = self.build_formatted_text(&mail, ctx)?;
+        let (text, truncated) = self.build_formatted_text(&mail, ctx)?;
         let (date, _) = aware_date(mail.date(), ctx.time_zone);
         // upstream: with a rule `MailRule.PdfLayout(rule.pdf_layout)`, otherwise
         // `EMAIL_PARSE_DEFAULT_LAYOUT`; the caller sets the effective value in `mail_pdf_layout`.
@@ -416,7 +449,7 @@ impl DocumentParser for MailDocumentParser {
             }
             None => None,
         };
-        Ok(ParsedDocument { text, date: Some(date), archive_path })
+        Ok(ParsedDocument { text, date: Some(date), archive_path, truncated: truncated.into_iter().collect() })
     }
     fn page_count(&self, _p: &Path, _m: &str, _c: &ParseContext) -> Option<u32> {
         None
@@ -460,5 +493,62 @@ mod tests {
         let (d, name) = make_aware(n, chrono_tz::Europe::Zurich);
         assert_eq!(d.to_rfc3339(), "1900-01-01T00:00:00+01:00");
         assert_eq!(name, "CET");
+    }
+
+    #[test]
+    fn html_text_size_limit_sets_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.eml");
+        let eml = "From: Anna <anna@example.com>\r\nTo: bert@example.com\r\nSubject: Test\r\n\
+                   Date: Mon, 6 Jan 2025 08:00:00 +0000\r\nMIME-Version: 1.0\r\n\
+                   Content-Type: text/html; charset=utf-8\r\n\r\n<p>eins zwei drei vier fuenf</p>\r\n";
+        std::fs::write(&p, eml).unwrap();
+        let parser = MailDocumentParser::default();
+        let mut ctx = ParseContext::default();
+        let full = parser.parse(&p, "message/rfc822", &ctx).unwrap();
+        assert!(full.truncated.is_empty());
+        assert!(full.text.contains("eins zwei drei vier fuenf"), "{}", full.text);
+        // PR-091: the limit covers the whole formatted text; cut inside the HTML part
+        let limit = full.text.find("drei").unwrap() - 1;
+        ctx.limits.max_text_chars = limit;
+        let d = parser.parse(&p, "message/rfc822", &ctx).unwrap();
+        assert_eq!(d.truncated, vec![crate::limits::Truncation::Text { limit }]);
+        assert!(d.text.ends_with("HTML content: eins zwei"), "{}", d.text);
+        assert!(d.text.len() <= limit);
+    }
+
+    /// PR-091: headers, attachment names and the plain text count against the limit too; the
+    /// kept text is a prefix of the full text and the cut is always reported.
+    #[test]
+    fn whole_formatted_text_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.eml");
+        let eml = format!(
+            "From: Anna <anna@example.com>\r\nTo: bert@example.com\r\nCc: c@example.com\r\nSubject: {}\r\n\
+             Date: Mon, 6 Jan 2025 08:00:00 +0000\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=B\r\n\r\n\
+             --B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n\
+             --B\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"anhang.bin\"\r\n\r\nxyz\r\n\
+             --B--\r\n",
+            "Betreff ".repeat(20).trim_end(),
+            "klartext wort ".repeat(200).trim_end(),
+        );
+        std::fs::write(&p, eml).unwrap();
+        let parser = MailDocumentParser::default();
+        let mut ctx = ParseContext::default();
+        let full = parser.parse(&p, "message/rfc822", &ctx).unwrap();
+        assert!(full.truncated.is_empty());
+        assert!(full.text.contains("Attachments: anhang.bin (3 Bytes)"), "{}", full.text);
+        assert!(full.text.ends_with("klartext wort"));
+        for limit in [5usize, 40, 200, 300, 1000, full.text.len() - 1] {
+            ctx.limits.max_text_chars = limit;
+            let d = parser.parse(&p, "message/rfc822", &ctx).unwrap();
+            assert_eq!(d.truncated, vec![crate::limits::Truncation::Text { limit }], "{limit}");
+            assert_eq!(d.text, &full.text[..limit], "{limit}");
+        }
+        ctx.limits.max_text_chars = full.text.len();
+        let d = parser.parse(&p, "message/rfc822", &ctx).unwrap();
+        assert!(d.truncated.is_empty());
+        assert_eq!(d.text, full.text);
     }
 }

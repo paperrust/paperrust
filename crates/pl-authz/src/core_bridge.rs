@@ -43,6 +43,7 @@ impl From<AuthError> for ApiError {
                 tracing::warn!(target: "paperless.auth", "database not reachable: {message}");
                 ApiError::db_unavailable()
             }
+            AuthError::Busy => ApiError::busy(),
         }
     }
 }

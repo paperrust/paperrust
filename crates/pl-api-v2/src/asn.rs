@@ -146,9 +146,18 @@ async fn next(state: &AppState) -> V2Result<NextAsn> {
     store::next_asn(&mut c).await.map_err(label_err)
 }
 
-async fn collisions(state: &AppState, first: u64, last: u64) -> V2Result<Collisions> {
+/// Ids of the documents the caller may see (not in the trash), as a trusted SQL subquery built from
+/// the caller's permissions (audit PR-391). Collision answers name numbers and counts only for these;
+/// a number held by any other document is reported as `documents_hidden` without details.
+fn visible_documents_sql(p: &Principal) -> V2Result<String> {
+    let user = crate::d2::user(p)?;
+    Ok(pl_authz::objects::permitted_document_ids(Some(user), "view_document", false).to_string(sea_query::PostgresQueryBuilder))
+}
+
+async fn collisions(state: &AppState, p: &Principal, first: u64, last: u64) -> V2Result<Collisions> {
+    let visible = visible_documents_sql(p)?;
     let mut c = state.db().acquire().await.map_err(DomainError::internal)?;
-    store::collisions(&mut c, first, last).await.map_err(label_err)
+    store::collisions_scoped(&mut c, first, last, &visible).await.map_err(label_err)
 }
 
 pub async fn presets(Caller(p): Caller) -> V2Result<Response> {
@@ -333,13 +342,14 @@ pub async fn patch_range(
     require_superuser(&require(&p)?)?;
     ensure_table(&state).await?;
     let id = parse_id(&id)?;
-    let cur = {
-        let mut c = state.db().acquire().await.map_err(DomainError::internal)?;
-        ranges::get(&mut c, id).await.map_err(label_err)?
+    // PR-040: the stored row is read and merged inside the locked transaction of pl-labels, so two
+    // parallel patches of different properties both survive.
+    let mut c = state.db().acquire().await.map_err(DomainError::internal)?;
+    let Some(r) = ranges::patch(&mut c, id, patch).await.map_err(label_err)? else {
+        return Err(V2Error(DomainError::NotFound));
     };
-    let Some(cur) = cur else { return Err(V2Error(DomainError::NotFound)) };
-    let input = patch.merge(&cur.range);
-    Ok(json(&save_range(&state, &p, Some(id), &input).await?))
+    tracing::info!(target: "paperrust.asn_labels", "user {} saved ASN number range {} ({} {}–{})", p.username, r.range.id, r.range.code, r.range.first_asn, r.range.last_asn);
+    Ok(json(&r))
 }
 
 pub async fn delete_range(State(state): State<AppState>, Caller(p): Caller, Path(id): Path<String>) -> V2Result<Response> {
@@ -380,7 +390,7 @@ pub async fn preview(
             ),
         });
     }
-    let c = collisions(&state, r.start, r.last()).await?;
+    let c = collisions(&state, &p, r.start, r.last()).await?;
     let plan = r.plan();
     Ok(json(&json!({
         "svg": svg,
@@ -446,7 +456,8 @@ pub async fn labels(
         .collect::<String>();
     let mut extra = vec![("x-paperrust-asn-first", r.start.to_string()), ("x-paperrust-asn-last", r.last().to_string())];
     if record {
-        match store::reserve(state.db(), &r, Some(p.user_id), allow).await.map_err(label_err)? {
+        let visible = visible_documents_sql(&p)?;
+        match store::reserve_scoped(state.db(), &r, Some(p.user_id), allow, &visible).await.map_err(label_err)? {
             Reserve::Conflict(c) => return Ok(collision_response(&c)),
             Reserve::Recorded(range) => {
                 tracing::info!(target: "paperrust.asn_labels", "user {} printed ASN labels {}–{} ({} labels, {})", p.username, r.start, r.last(), r.count, r.sheet.id);
@@ -454,7 +465,7 @@ pub async fn labels(
             }
         }
     } else if !allow {
-        let c = collisions(&state, r.start, r.last()).await?;
+        let c = collisions(&state, &p, r.start, r.last()).await?;
         if !c.is_empty() {
             return Ok(collision_response(&c));
         }

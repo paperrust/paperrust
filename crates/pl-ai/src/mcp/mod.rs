@@ -85,6 +85,11 @@ pub struct McpSettings {
     pub allow_url_fetch: bool,
     /// Largest file for `add_document` in bytes (`PAPERRUST_AI_MCP_MAX_UPLOAD_BYTES`).
     pub max_upload_bytes: usize,
+    /// Largest content inside one request (`file_base64`, `text`) when the transport in front
+    /// accepts less than [`Self::max_upload_bytes`] needs (audit PR-328; behind pl-server:
+    /// [`crate::config::mcp_inline_upload_max`]). `None` = same as `max_upload_bytes` (own router,
+    /// whose body limit follows that value). A URL fetch always uses `max_upload_bytes`.
+    pub max_inline_upload_bytes: Option<usize>,
     /// `add_document` per token and hour (`PAPERRUST_AI_MCP_MAX_INGESTS_PER_HOUR`).
     pub max_ingests_per_hour: u32,
     /// For tests only: URL fetch also to internal addresses (never settable from the configuration).
@@ -112,6 +117,7 @@ impl Default for McpSettings {
             tool_groups: vec!["read".into(), "write".into()],
             allow_url_fetch: false,
             max_upload_bytes: 1_572_864,
+            max_inline_upload_bytes: None,
             max_ingests_per_hour: 30,
             url_fetch_allow_internal_for_tests: false,
         }
@@ -177,7 +183,28 @@ impl<B: Backend> McpService<B> {
         let enabled = scopes::parse(&self.settings.tool_groups);
         match self.backend.token_scopes(actor).await {
             Ok(t) => Ok(scopes::effective(&enabled, t.as_deref())),
+            // PR-251: scope storage missing → refused with a clear reason, never "all groups"
+            Err(backend::BackendError::Invalid(m)) => Err((codes::INTERNAL_ERROR, m)),
             Err(_) => Err((codes::INTERNAL_ERROR, "Internal error (token scopes)".into())),
+        }
+    }
+
+    /// PR-318: checks the credential of `actor` against the backend **now** (not the login cache).
+    /// For side effects that leave the server before the primary API checks the token again
+    /// (URL fetch of `add_document`). A revoked token or a deactivated user is refused and dropped
+    /// from the cache; the fresh actor (current permissions) is returned.
+    pub async fn reverify(&self, actor: &Actor) -> Result<Actor, String> {
+        let token = actor.credential.expose();
+        match self.backend.authenticate(token).await {
+            Ok(Some(a)) if a.principal.is_active && a.user_id() == actor.user_id() => {
+                self.auth_cache.put(token, &a);
+                Ok(a)
+            }
+            Ok(_) => {
+                self.auth_cache.invalidate(token);
+                Err("authentication is no longer valid (token revoked or user deactivated)".into())
+            }
+            Err(_) => Err("the token could not be verified; try again".into()),
         }
     }
 

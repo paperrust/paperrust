@@ -30,8 +30,8 @@ async fn fresh_db(server: &str, name: &str, max_conn: u32) -> PgPool {
     // Template is migrated (data model stage 5): row table paperrust_document as in the server
     pl_authz::grants::set_native(true);
     let admin = PgPool::connect(&format!("{server}/postgres")).await.expect("admin");
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).execute(&admin).await.expect("drop");
-    sqlx::query(&format!("CREATE DATABASE {name} TEMPLATE {TEMPLATE}")).execute(&admin).await.expect("create");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&admin).await.expect("drop");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE DATABASE {name} TEMPLATE {TEMPLATE}"))).execute(&admin).await.expect("create");
     admin.close().await;
     PgPoolOptions::new().max_connections(max_conn).connect(&format!("{server}/{name}")).await.expect("connect")
 }
@@ -39,7 +39,7 @@ async fn fresh_db(server: &str, name: &str, max_conn: u32) -> PgPool {
 async fn drop_db(server: &str, pool: PgPool, name: &str) {
     pool.close().await;
     let admin = PgPool::connect(&format!("{server}/postgres")).await.expect("admin");
-    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).execute(&admin).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&admin).await;
     admin.close().await;
 }
 
@@ -337,5 +337,48 @@ async fn b6_coalesce_pending_bulk_update() {
     assert_eq!(r.expect("merge"), None);
     drop(tx);
     drop(holder);
+    drop_db(&server, pool, name).await;
+}
+
+/// Follow-up to audit PR-003/PR-216 (`softdelete::empty_trash_rows`): a restore that commits
+/// between the selection and the deletion wins - the rows are locked and selected again, the
+/// restored document is not deleted. (Written without access to the reference database; run once.)
+#[tokio::test]
+#[ignore = "braucht PAPERRUST_FIX2_SERVER und die Vorlage pl_fix2_tpl (siehe Modulkopf)"]
+async fn empty_trash_spares_a_document_restored_meanwhile() {
+    let Some(server) = server() else { return };
+    let name = "pl_fix2_trash_restore";
+    let pool = fresh_db(&server, name, 4).await;
+    let id = live_doc_ids(&pool).await[0];
+    let table = pl_authz::grants::document_lock_table(&mut pool.acquire().await.expect("conn")).await.expect("table");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE {table} SET deleted_at = now() WHERE id = $1"))).bind(id as i32).execute(&pool).await.expect("trash");
+
+    // the restore: holds the row, not yet committed
+    let mut restore = pool.begin().await.expect("restore tx");
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE {table} SET deleted_at = NULL, restored_at = now() WHERE id = $1")))
+        .bind(id as i32)
+        .execute(&mut *restore)
+        .await
+        .expect("restore");
+
+    // emptying the trash sees the document as deleted and then waits for the row lock
+    let mut tx = pool.begin().await.expect("tx");
+    let pid = backend_pid(&mut tx).await;
+    let log = ctx().log;
+    let emptying = tokio::spawn(async move {
+        let r = pl_documents_write::softdelete::empty_trash_rows(&mut tx, &log, &[id]).await.map(|e| e.docs.len());
+        tx.commit().await.expect("commit");
+        r
+    });
+    wait_until_blocked(&pool, pid).await;
+    restore.commit().await.expect("restore commit");
+    let deleted = emptying.await.expect("join").expect("empty_trash_rows");
+    assert_eq!(deleted, 0, "the restored document must not be deleted");
+    let alive: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents_document WHERE id = $1 AND deleted_at IS NULL)")
+        .bind(id as i32)
+        .fetch_one(&pool)
+        .await
+        .expect("exists");
+    assert!(alive);
     drop_db(&server, pool, name).await;
 }

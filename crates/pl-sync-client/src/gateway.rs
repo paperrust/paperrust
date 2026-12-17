@@ -288,11 +288,32 @@ impl Gateway {
         // paperless-ngx knows no API v2 → v2 always from the replica
         let ngx_v2 = is_v2 && self.client.is_ngx();
         if !want_local && !ngx_v2 && self.online() {
+            let is_get = req.method.eq_ignore_ascii_case("GET");
+            // owner of a cached answer = the account the request is sent for, not whoever is logged
+            // in when the answer arrives (account switch while the request is on its way)
+            let scope = if is_v1 && is_get && cacheable(&path) { self.client.replica().cache_scope().await.ok() } else { None };
             match self.forward(&req).await {
                 Ok(r) => {
-                    if is_v1 && req.method.eq_ignore_ascii_case("GET") && r.status == 200 && cacheable(&path) {
+                    if let Some(scope) = &scope {
                         let key = cache_key(&path, req.query.as_deref());
-                        let _ = self.client.replica().cache_put(&key, r.status, r.header("content-type"), &r.body).await;
+                        match r.status {
+                            200 => {
+                                let _ = self.client.replica().cache_put_scoped(scope, &key, r.status, r.header("content-type"), &r.body).await;
+                            }
+                            // access refused now: earlier answers of this endpoint (list, pages,
+                            // details) must not be served offline any more
+                            401 | 403 => {
+                                let _ = self.client.replica().cache_delete_prefix(&endpoint_prefix(&path)).await;
+                            }
+                            404 => {
+                                let _ = self.client.replica().cache_delete_prefix(&path).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    // the document list itself is refused → check the mirrored documents now
+                    if is_get && r.status == 403 && matches!(path.trim_end_matches('/'), "/api/documents" | "/rs/api/v2/documents") {
+                        self.client.note_denied().await;
                     }
                     return r;
                 }
@@ -319,17 +340,20 @@ impl Gateway {
         }
         let r = self.client.raw(&req.method, &pq, &headers, req.body.clone()).await?;
         if r.status == 401 {
-            self.client.mark_unauthenticated();
+            // confirmed by the server: stays locked after a restart, until a new login
+            self.client.lock_session().await;
         }
         let mut out_headers: Vec<(String, String)> =
             r.headers.into_iter().filter(|(k, _)| RETURN_HEADERS.iter().any(|f| f.eq_ignore_ascii_case(k))).collect();
         out_headers.push(("x-paperrust-source".into(), "remote".into()));
         out_headers.push(("x-content-type-options".into(), "nosniff".into()));
-        // Server HTML (e.g. Django pages) never runs with the prapi origin: sandbox without scripts
-        if out_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("html")) {
-            out_headers.push(("content-security-policy".into(), "sandbox; default-src 'none'".into()));
+        // Server content that a WebView would execute (Django pages, HTML/SVG/XML originals) never
+        // runs with the prapi origin: sandbox without scripts (opaque origin, no access to the API)
+        if out_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && is_active_content(v)) {
+            out_headers.push(("content-security-policy".into(), SANDBOX_CSP.into()));
         }
-        Ok(GwResponse { status: r.status, headers: out_headers, body: r.body.to_vec() })
+        // `Bytes` → `Vec` without a second copy when the buffer is not shared
+        Ok(GwResponse { status: r.status, headers: out_headers, body: Vec::from(r.body) })
     }
 
     // ------------------------------------------------------------------ Anmeldung (Seite)
@@ -404,6 +428,7 @@ impl Gateway {
                         if *sub == "download" && resp.status == 200 {
                             let d = r.document_json(&key).await?.unwrap_or(Value::Null);
                             let name = d["original_filename"].as_str().unwrap_or("document").to_string();
+                            resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-disposition"));
                             resp.headers.push(("content-disposition".into(), crate::app::attachment(&name)));
                         }
                         Ok(resp)
@@ -549,6 +574,10 @@ impl Gateway {
     }
 
     /// File from the cache (ETag/304, Range/206/416), `preview` = archive if local, otherwise original.
+    ///
+    /// Memory: `HEAD`, `304` and `416` read no file data, a `Range` request reads only the requested
+    /// section; only a `GET` without `Range` loads the whole file (the response body of the shell's
+    /// scheme handler is one buffer).
     async fn local_file(&self, req: &GwRequest, uuid: &str, variant: &str) -> crate::Result<GwResponse> {
         let r = self.client.replica();
         let files = self.client.files();
@@ -570,11 +599,12 @@ impl Gateway {
         let Some(f) = found else {
             return Ok(GwResponse::error(404, "not_cached", "File is not available offline.", "local"));
         };
-        let data = tokio::fs::read(&f.path).await?;
+        let path = std::path::PathBuf::from(&f.path);
+        let len = tokio::fs::metadata(&path).await?.len();
         let etag = match (&f.etag, &f.checksum) {
             (Some(e), _) => e.clone(),
             (None, Some(c)) => format!("\"{c}\""),
-            _ => format!("W/\"{}\"", data.len()),
+            _ => format!("W/\"{len}\""),
         };
         let content_type = match f.variant.as_str() {
             "thumb" => "image/webp".to_string(),
@@ -588,11 +618,18 @@ impl Gateway {
             ("accept-ranges".to_string(), "bytes".to_string()),
             ("cache-control".to_string(), "private, max-age=0".to_string()),
             ("x-paperrust-source".to_string(), "local".to_string()),
+            ("x-content-type-options".to_string(), "nosniff".to_string()),
         ];
+        // An original is untrusted content with the type the server detected. Types a WebView
+        // would execute (HTML, SVG, XML …) are never shown under the app origin: sandbox (opaque
+        // origin, no scripts) and download instead of inline display.
+        if headers.iter().any(|(k, v)| k == "content-type" && is_active_content(v)) {
+            headers.push(("content-security-policy".into(), SANDBOX_CSP.into()));
+            headers.push(("content-disposition".into(), "attachment".into()));
+        }
         if hv("if-none-match").is_some_and(|v| v.split(',').any(|e| e.trim() == etag || e.trim() == "*")) {
             return Ok(GwResponse { status: 304, headers, body: vec![] });
         }
-        let len = data.len() as u64;
         let range_ok = hv("if-range").is_none_or(|v| v.trim() == etag);
         let range = if range_ok { parse_range(hv("range"), len) } else { None };
         let head = req.method.eq_ignore_ascii_case("HEAD");
@@ -604,12 +641,12 @@ impl Gateway {
             Some(Ok((a, b))) => {
                 headers.push(("content-range".into(), format!("bytes {a}-{b}/{len}")));
                 headers.push(("content-length".into(), (b - a + 1).to_string()));
-                let body = if head { vec![] } else { data[a as usize..=b as usize].to_vec() };
+                let body = if head { vec![] } else { read_section(&path, a, b - a + 1).await? };
                 Ok(GwResponse { status: 206, headers, body })
             }
             None => {
                 headers.push(("content-length".into(), len.to_string()));
-                Ok(GwResponse { status: 200, headers, body: if head { vec![] } else { data } })
+                Ok(GwResponse { status: 200, headers, body: if head { vec![] } else { tokio::fs::read(&path).await? } })
             }
         }
     }
@@ -630,6 +667,33 @@ impl Gateway {
             if b.is_empty() { Ok(json!({})) } else { serde_json::from_slice(b).map_err(|e| Error::Invalid(e.to_string())) }
         };
         let ok = |v: Value| Ok(GwResponse::json(200, &v, "local"));
+        // Logged out or locked (revoked): only what the login needs stays reachable – state, log
+        // in/out, mode. Nothing that reads the replica (search, selection, profile details).
+        if !c.status().logged_in {
+            match (method.as_str(), req.path.as_str()) {
+                ("GET", "/local/status") => {
+                    let mut st = c.status();
+                    st.documents = 0;
+                    st.last_sync = None;
+                    let row = c.replica().remote().await?.unwrap_or_default();
+                    return ok(json!({
+                        "status": st,
+                        "force_offline": self.force_offline.load(Ordering::SeqCst),
+                        "source": "local",
+                        "profile": {"id": c.config().profile_id, "url": row.url, "user_name": null,
+                                    "server_uuid": null, "last_full_sync": null},
+                        "limits": c.limits().await?,
+                        "selection": [],
+                        "cache_bytes": 0,
+                        "documents": 0,
+                        "objects": {"tag": 0, "correspondent": 0, "document_type": 0, "saved_view": 0},
+                    }));
+                }
+                (_, "/local/status" | "/local/login" | "/local/logout" | "/local/ws" | "/local/sync" | "/local/mode") => {}
+                (_, p) if LOCAL_FUNCTIONS.contains(&p) => return Err(Error::Unauthenticated),
+                _ => {}
+            }
+        }
         match (method.as_str(), req.path.as_str()) {
             ("GET", "/local/status") => {
                 let st = c.status();
@@ -700,6 +764,49 @@ impl Gateway {
             }
             _ => Ok(GwResponse::error(404, "not_found", "Not found.", "local")),
         }
+    }
+}
+
+/// All `/local/…` functions (for the login gate: unknown paths keep answering 404).
+const LOCAL_FUNCTIONS: [&str; 10] = [
+    "/local/status",
+    "/local/login",
+    "/local/logout",
+    "/local/selection",
+    "/local/selection/preview",
+    "/local/limits",
+    "/local/ws",
+    "/local/sync",
+    "/local/mode",
+    "/local/search",
+];
+
+/// CSP for untrusted documents: opaque origin, no scripts, no loads.
+const SANDBOX_CSP: &str = "sandbox; default-src 'none'";
+
+/// Content types a WebView executes or renders with script support (HTML, XHTML, SVG, XML with
+/// stylesheets, scripts). Everything else is inert with `X-Content-Type-Options: nosniff`.
+fn is_active_content(content_type: &str) -> bool {
+    let t = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    t.contains("html") || t.contains("xml") || t.contains("svg") || t.contains("javascript") || t.contains("ecmascript")
+}
+
+/// Bytes `start .. start + len` of a file (only this section is read).
+async fn read_section(path: &std::path::Path, start: u64, len: u64) -> crate::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut f = tokio::fs::File::open(path).await?;
+    f.seek(std::io::SeekFrom::Start(start)).await?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+/// `/api/<endpoint>/` of a v1 path (all cached answers of one endpoint).
+fn endpoint_prefix(path: &str) -> String {
+    let mut it = path.trim_start_matches('/').split('/');
+    match (it.next(), it.next()) {
+        (Some(a), Some(b)) if !b.is_empty() => format!("/{a}/{b}/"),
+        _ => path.to_string(),
     }
 }
 
@@ -807,5 +914,34 @@ mod tests {
         assert_eq!(query_without_source(Some("source=local")), None);
         assert_eq!(kind_of("tags"), Some("tag"));
         assert_eq!(kind_of("documents"), None);
+    }
+
+    /// PR-281: types a WebView executes are sandboxed; PDFs and images are shown as before.
+    #[test]
+    fn active_content_types() {
+        for t in ["text/html", "TEXT/HTML; charset=utf-8", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/javascript"] {
+            assert!(is_active_content(t), "{t}");
+        }
+        for t in ["application/pdf", "image/png", "image/webp", "text/plain", "application/json", "application/octet-stream", ""] {
+            assert!(!is_active_content(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn endpoint_prefixes() {
+        assert_eq!(endpoint_prefix("/api/users/"), "/api/users/");
+        assert_eq!(endpoint_prefix("/api/users/3/"), "/api/users/");
+        assert_eq!(endpoint_prefix("/api/"), "/api/");
+    }
+
+    /// PR-186: a range is read without loading the file.
+    #[tokio::test]
+    async fn section_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        std::fs::write(&p, b"0123456789").unwrap();
+        assert_eq!(read_section(&p, 3, 4).await.unwrap(), b"3456");
+        assert_eq!(read_section(&p, 9, 1).await.unwrap(), b"9");
+        assert!(read_section(&p, 8, 5).await.is_err(), "file shorter than announced");
     }
 }

@@ -299,6 +299,11 @@ async fn run(cli: Cli) -> Result<(), String> {
     let routes_cfg = routing::load_routes_file(&cfg.routes_file, cfg.routes_file_required).map_err(|e| e.to_string())?;
     let plan = routing::plan(crate::all_routes(), &routes_cfg).map_err(|e| e.to_string())?;
     let state = build_state(core)?;
+    // Audit PR-447: the search settings resolved from the configuration (index directory, search
+    // language, time zone) become the ones of this process before the first index writer is built
+    // (`IndexerConfig::from_env` in the worker, the L3 sync, pl-documents-write, pl-consumer), so
+    // reader and writer never disagree.
+    pl_search::routes::register_settings(state.config());
     // Django's `default` cache: process-local, or shared in PostgreSQL (PAPERRUST_CACHE=postgres).
     let cache_backend = state.cache().backend();
     match cache_backend {
@@ -315,7 +320,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     // locks always live there (S4, pl_core::cache); there a failure only falls back to per-process.
     let cache_migration = async {
         for (name, sql) in pl_core::cache::migrations::ALL {
-            if let Err(e) = sqlx::raw_sql(sql).execute(state.db()).await {
+            if let Err(e) = sqlx::raw_sql(*sql).execute(state.db()).await {
                 if cache_backend == pl_core::cache::Backend::Postgres {
                     return Err(format!("applying the cache migration {name} failed: {e}"));
                 }
@@ -368,6 +373,23 @@ async fn run(cli: Cli) -> Result<(), String> {
         crate::shutdown::signal(cfg.stop_on_stdin_eof).await;
         Ok(())
     };
+    // Audit PR-266: writing requests run detached from their connection ([`crate::detach`]); the
+    // server above only waited for connections. Wait for the handlers that are still working (also
+    // those of clients that have gone) before the worker, the pool and the runtime are stopped.
+    if cli.mode.serves_http() {
+        let running = crate::detach::active();
+        if running > 0 {
+            tracing::info!(running, "waiting for writing requests to finish");
+        }
+        let left = crate::detach::wait_idle(crate::detach::SHUTDOWN_GRACE).await;
+        if left > 0 {
+            tracing::warn!(
+                left,
+                grace_secs = crate::detach::SHUTDOWN_GRACE.as_secs(),
+                "writing requests still running at shutdown; they are aborted (open transactions roll back)"
+            );
+        }
+    }
     tracing::info!("stopping worker, scheduler and consumer");
     let _ = stop_tx.send(true);
     background.join().await;

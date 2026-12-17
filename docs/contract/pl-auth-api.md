@@ -97,7 +97,8 @@ Quelle: `paperless/views.py::PaperlessObtainAuthTokenView` → DRF `ObtainAuthTo
   `5/min`; Perioden `s/m/h/d` nach erstem Zeichen): Prüfung in `initial()` **vor** Methoden-Dispatch
   (zählt also auch GET/405 und fehlgeschlagene Logins). Schlüssel `throttle_login_<ident>`,
   `ident` = User-PK bei authentifiziertem Request, sonst `''.join(X-Forwarded-For.split())` falls
-  Header vorhanden, sonst `REMOTE_ADDR` (`NUM_PROXIES=None`). Sliding Window über Zeitstempelliste.
+  Header vorhanden, sonst `REMOTE_ADDR` (`NUM_PROXIES=None`) – **PaperRust: siehe Known difference
+  #42** (Client-IP nur über vertrauenswürdige Proxys). Sliding Window über Zeitstempelliste.
   Gedrosselt → **429** `{"detail":"Request was throttled. Expected available in N seconds."}`
   (`N=ceil(wait)`, Singular `second` bei N=1), Header `Retry-After: N`.
 - **Andere Methoden** (Paritätslauf 2026-11-20, F2): die Route nimmt jede Methode an
@@ -127,7 +128,8 @@ Quelle: `paperless/views.py::PaperlessObtainAuthTokenView` → DRF `ObtainAuthTo
      `TOTP.validate_code(code)`: Code normalisieren (Satzzeichen + Whitespace entfernen, lower),
      HOTP-SHA1 mit Zähler `now//30` (Toleranz 0), 6 Stellen; danach Replay-Sperre
      `cache.add("allauth.mfa.totp.used?user=<id>&code=<code>", "y", timeout=30)` – schon benutzt →
-     ungültig. Ungültig → 400 `{"non_field_errors":["Invalid MFA code"]}`.
+     ungültig. Ungültig → 400 `{"non_field_errors":["Invalid MFA code"]}`. PaperRust: vor dem
+     Vergleich zählt der Versuch im gemeinsamen MFA-Budget (Known difference #43, sonst 429).
 - Erfolg: `Token.objects.get_or_create(user)` → **200** `{"token":"<40 hex>"}`. Neuer Token:
   `key = binascii.hexlify(os.urandom(20))`, `created = now()`.
 
@@ -194,10 +196,16 @@ Quelle: `TOTPView.get`, allauth `get_totp_secret(regenerate=True)`, `build_totp_
   (auch bei Token-/Basic-Auth: dann neue Sitzung mit nur diesem Schlüssel). Rust: `src/session.rs`
   `set_session_value` – vorhandene, gültige Sitzung aus dem Cookie laden (sonst neuer 32-Zeichen-
   Schlüssel `[a-z0-9]`), Wert setzen, `signing.dumps(compress=True)` wie `SessionBase.encode` in
-  `django_session` schreiben (Ablauf `get_expiry_age`), danach den `cached_db`-Eintrag im
+  `django_session` schreiben (Ablauf `get_expiry_age`: fehlendes oder falsches `_session_expiry`
+  – `None`, `0` = Browser-Ende – ergibt `SESSION_COOKIE_AGE`, nur das Cookie wird dann ein
+  Sitzungs-Cookie), danach den `cached_db`-Eintrag im
   Django-Cache löschen (Django lädt beim nächsten Zugriff die DB-Fassung); Cookie wie
   `SessionMiddleware.process_response` (`expires`, `HttpOnly`, `Max-Age`, `Path=/`, `SameSite=Lax`;
-  bei Browser-Ende-Sitzungen ohne Ablauf).
+  bei Browser-Ende-Sitzungen ohne Ablauf). Eine vorhandene Sitzung wird wie
+  `save(must_create=False)` **nur per `UPDATE`** gespeichert (`session::save_row`,
+  `UPDATE_SESSION_SQL`); ist die Zeile inzwischen gelöscht (Logout in einem parallelen Request),
+  wird sie nicht neu angelegt: `UpdateError` → `SessionInterrupted` → Djangos 400-Seite
+  (`ApiError::django_bad_request`). Ein neuer Schlüssel entsteht nur ohne gültige Sitzung (`create`).
 - `url` = `otpauth://totp/{quote(label)}?secret=<secret>&issuer=Paperless-ngx`
   (`label` = E-Mail, sonst Username, sonst `str(user)`; `quote` safe=`/`; Query via
   `urlencode(quote_via=quote)` safe=``; `digits`/`period` nur wenn ≠ 6/30 → nie).
@@ -220,6 +228,8 @@ Quelle: `TOTPView.post`.
   `recovery_codes` = unbenutzte Codes: HMAC-SHA1 (Key = Seed ASCII), kumulativ
   `update(f"{i:3},")` für i=0..9, erste 4 Bytes big-endian `% 10**8`, 8-stellig mit Nullen.
   Existierten Recovery-Codes schon → `recovery_codes: null`.
+  Rust: TOTP-Eintrag und Recovery-Codes in **einer** Transaktion (`db::activate_totp`, Known
+  differences 24).
 - Antwort 200: `{"success": <bool>, "recovery_codes": [..]|null}`.
 
 ### `profile.totp.delete` – DELETE `/api/profile/totp/`
@@ -271,6 +281,7 @@ Quelle: `UserViewSet.update`, `UserSerializer.update`.
 - Nicht-Superuser: Ziel ist Superuser → 403 `Superusers can only be modified by other superusers`;
   `is_superuser` angegeben und ≠ aktuell → 403 `Superuser status can only be changed by a superuser`;
   `is_staff` angegeben und ≠ aktuell → 403 `Staff status can only be changed by a superuser`.
+  Maßgeblich ist auch der validierte Wert, der geschrieben würde (Known differences 28, 30).
 - PUT: `username` Pflicht; PATCH: alles optional. Passwortvalidierung mit `user = Zielnutzer`
   (alte Werte). Echtes Passwort → `set_password` + save; dann Felder + m2m `.set()`.
   Ändert man das eigene Passwort, wird die eigene Session ungültig (kein `update_session_auth_hash`).
@@ -329,7 +340,7 @@ mit Präfix `/api/ui_settings/` landet hier.
   7. `remote_ocr` = `{"configured": engine=="azureai" && api_key!=None && endpoint!=None,
      "mode": DB-Mode oder PAPERLESS_REMOTE_OCR_MODE (Default "always")}` (DB-Wert `or` Env).
   8. Gmail-/Outlook-OAuth aktiv → `gmail_oauth_url`/`outlook_oauth_url` und Session-Key
-     `oauth_state` (**Session-Schreibzugriff**).
+     `oauth_state` (**Session-Schreibzugriff**; PaperRust: Liste `oauth_states`, Known differences 39).
   9. `email_enabled` = `EMAIL_HOST != "localhost" or EMAIL_HOST_USER != ""`.
   10. `ai_enabled` = DB `ai_enabled` falls nicht null, sonst `PAPERLESS_AI_ENABLED`.
 - `user` = `{id, username, is_staff, is_superuser, groups:[ids], [first_name], [last_name]}`
@@ -442,13 +453,177 @@ Crates, z. B. allauth-Seiten in pl-accounts), antwortet 404. Stand der Liste unt
 21. **Geräte-Token nach Passwortwechsel widerrufen** (PaperRust-Erweiterung, Sicherheitsprüfung
     2026-11-19 F13): `PATCH /api/profile/` mit neuem Passwort und `PUT`/`PATCH /api/users/{id}/` mit
     neuem Passwort widerrufen danach alle Geräte-Token (`prt_…`, `paperrust_device_token`) des
-    betroffenen Nutzers (`pl_authz::device::revoke_all_for_user`, bei `users` nach dem Commit). Der
+    betroffenen Nutzers – seit 2026-11-27 in **derselben Transaktion** wie das Passwort-`UPDATE`
+    (`db::update_user_and_revoke` bzw. `pl_authz::device::revoke_all_for_user_tx` im `users`-Update vor dem Commit;
+    fehlt die Tabelle, fängt ein Savepoint den Fehler ab). Vorher wurde erst das Passwort gespeichert
+    und dann in einem zweiten Zugriff widerrufen; scheiterte der zweite, blieben die Geräte-Token
+    trotz neuem Passwort gültig (externe Prüfung 2026-11-27). Der
     DRF-Token (`authtoken_token`) bleibt wie upstream bestehen; ein Wert wie `**********` (kein
     echtes Passwort) widerruft nichts.
 22. **`OPTIONS /api/token/` – Labels** (2026-11-20): die `label`-Texte der Metadaten (`Username`,
     `Password`, `Token`, `MFA Code`) sind immer Englisch; upstream übersetzt DRFs `gettext_lazy`-Labels
     mit der aktiven Sprache.
 23. **Passwort-Maske konstant** (2026-11-21, upstream 64bf7f845 / #14784, nach v3.4.2): `password`-Felder werden immer als `"**********"` (10 Sterne) ausgegeben; v3.4.2 sendete `"*" * max(10, len(passwort))` und verriet damit die Länge. „Nur Sterne oder leer“ = unverändert, wie bisher. Betrifft `password` in `/api/profile/`.
+24. **TOTP-Einrichtung atomar** (externe Prüfung 2026-11-27): `TOTPView.post` legt upstream den
+    TOTP-Authenticator und danach (`auto_generate_recovery_codes`) die Recovery-Codes ohne Transaktion
+    an (paperless setzt kein `ATOMIC_REQUESTS`). Scheitert der zweite Schritt, wäre TOTP aktiv ohne
+    Codes und ein neuer Versuch liefe in den Unique-Fehler (500). Rust (`db::activate_totp`) macht beides
+    in einer Transaktion: alles oder nichts. Bei Erfolg identische Antwort und Daten. Test:
+    `tests/tx_regressions.rs::totp_activation_with_recovery_codes_is_atomic` (`#[ignore]`, DB).
+25. **Sitzung gelöscht während des Requests** (externe Prüfung 2026-11-27): wie Django
+    (`SessionInterrupted`, 400); vorher speicherte Rust per `INSERT … ON CONFLICT` und legte einen
+    per Logout gelöschten Sitzungsschlüssel mit den alten Anmeldedaten wieder an. Keine Abweichung
+    mehr, nur Hinweis. Test: `tests/tx_regressions.rs::saving_a_deleted_session_does_not_resurrect_it`.
+26. **Geräte-Token und Kontozugangsdaten** (Audit 2026-11-29, PR-057): Eine Anfrage mit Geräte-Token
+    (`Bearer prt_…`) bekommt in `/api/profile/` `auth_token: null` statt des dauerhaften API-Tokens,
+    und `POST /api/profile/generate_auth_token/` sowie das Setzen des **eigenen** Passworts
+    (`PATCH /api/profile/`, `PUT|PATCH /api/users/{eigene id}/`) antworten 403
+    `{"detail":"A device token cannot read or change the credentials of its account. Sign in with the password."}`.
+    Grund: sonst überlebt ein vom Gerät geholter Zugang den Widerruf des Geräts. Alle anderen
+    Anmeldearten unverändert. Nicht erfasst (bewusst): Passwörter **anderer** Konten durch einen
+    Verwalter per Geräte-Token, TOTP an-/abschalten. Tests `profile::tests::device_token_cannot_touch_credentials`.
+27. **TOTP-Schlüssel-Mindestlänge** (PR-058): `totp::hotp_value` lehnt fehlende, leere und kürzere
+    Schlüssel als 10 Byte (16 Base32-Zeichen) ab (`BadSecret`). `/api/token/`, die Anmeldeseite
+    (pl-accounts) und `POST /api/profile/totp/` antworten dann 500 wie bei ungültigem Base32, es wird
+    kein Zugang ausgestellt und kein solcher Schlüssel aktiviert. upstream/allauth rechnet auch mit
+    leerem Schlüssel (der Code wäre dann ohne Kontowissen berechenbar). Test
+    `totp::tests::empty_and_short_secrets_are_rejected`.
+28. **Superuser-Grenze unter der Zeilensperre** (PR-059): `users.update`/`users.destroy` prüfen die
+    Grenze („Superusers can only be modified/deleted by other superusers“, Staff-/Superuser-Flags)
+    zusätzlich auf dem Zeilenstand, der mit `SELECT … FOR UPDATE` gelesen wurde. Gleiche Texte,
+    gleiche Statuscodes; nur der Zeitpunkt ist jetzt verbindlich. Test `users::tests::superuser_guard_on_locked_state`.
+    Zusatz (Lean-Beweis `AuthApi.lean`, Befund B1): die Prüfung unter der Sperre rechnet mit den
+    Werten, die geschrieben werden. Ein formularkodiertes PUT ohne `is_staff`/`is_superuser`
+    validiert die Felder zu `false` (DRF `BooleanField` bei HTML-Eingabe); upstream und PaperRust
+    bisher werteten nur den Rohwert („nicht angegeben“) und ließen so einen Nicht-Superuser einem
+    Staff-Konto das Staff-Flag nehmen. Jetzt 403 `Staff status can only be changed by a superuser`.
+    JSON-Anfragen und PATCH sind unverändert. Test `users::tests::omitted_form_flag_cannot_remove_staff`.
+29. **API-Token-Rotation atomar** (PR-060): `generate_auth_token` ersetzt die Zeile in **einer**
+    Anweisung (`INSERT … ON CONFLICT (user_id) DO UPDATE … RETURNING key`); upstream löscht und legt
+    neu an (zwei Schritte ohne Transaktion). Bei Fehler bleibt der alte Schlüssel gültig, die Antwort
+    enthält genau den selbst aktivierten Schlüssel, bei Parallelaufrufen gilt der zuletzt
+    festgeschriebene. Test `db::tests::token_rotation_is_one_atomic_statement`.
+30. **Delegationsgrenze bei Benutzeranlage/-änderung** (PR-369, PaperRust): Nicht-Superuser dürfen
+    einem Konto nur Gruppen **hinzufügen**, in denen sie selbst Mitglied sind, und nur direkte Rechte,
+    die sie selbst haben (direkt oder über Gruppen); sonst 403 `You can only assign groups you are a
+    member of` bzw. `You can only grant permissions you have yourself`. Was das Konto schon hat, darf
+    bleiben; Entfernen ist frei; Superuser sind nicht beschränkt. upstream prüft nur Staff-/Superuser-
+    Flags. Test `users::tests::group_delegation_boundary` (Rechte-Teil nur per SQL, ohne DB ungeprüft).
+    Dieselbe Grenze gilt seit dem Lean-Beweis (`verification/lean/PaperRustProof/AuthApi.lean`,
+    Befund B2) für `groups.create`/`groups.update`/`groups.partial_update`: Nicht-Superuser dürfen
+    einer Gruppe nur Rechte **hinzufügen**, die sie selbst haben; sonst 403 `You can only grant
+    permissions you have yourself`. Vorher konnte, wer `auth.change_group` hatte, der eigenen Gruppe
+    jedes Recht geben. Geprüft wird in der Schreibtransaktion (bei Änderung unter der Gruppen-
+    Zeilensperre) gegen den Stand von `auth_group_permissions`. Test
+    `groups::tests::group_permission_delegation_boundary` (SQL-Teil ohne DB ungeprüft).
+31. **Benutzerlöschung übergibt Eigentum** (PR-372, PaperRust; **Entscheidung des Eigentümers
+    ausstehend**): upstream setzt `owner` der Objekte des gelöschten Kontos auf NULL – damit sieht sie
+    jedes Konto mit dem Modellrecht. PaperRust übergibt Dokumente, Korrespondenten, Dokumenttypen,
+    Speicherpfade, Tags, gespeicherte Ansichten, Freigabelinks(-Bündel), Aufgaben, Mailkonten,
+    Mailregeln und verarbeitete Mails an das **löschende Konto**; löscht ein Konto sich selbst, an
+    den aktiven Superuser mit der kleinsten id (gibt es keinen: 400, nichts wird gelöscht).
+    Objektfreigaben (guardian) bleiben unverändert. Ausnahme: Tags/Korrespondenten/Dokumenttypen/
+    Speicherpfade/Mailregeln, deren Name beim neuen Eigentümer schon existiert (Eindeutigkeit
+    Name+Eigentümer), bleiben wie upstream ohne Eigentümer. Nicht erfasst: `paperrust_folder`
+    (Trigger in pl-api-v2 setzt weiter NULL), `paperrust_scan_device.owner_id`. Test
+    `users::tests::owned_objects_are_handed_over` (nur SQL-Form; gegen eine Datenbank ungeprüft).
+32. **Persönliche PaperRust-Daten werden mitgelöscht** (PR-380): `users.destroy` löscht
+    `paperrust_ask_conversation` (+ Nachrichten per Kaskade), `paperrust_timeline_state`,
+    `paperrust_life_area` (nur eigene, nicht die Instanz-Vorgaben) und `paperrust_doc_date`
+    (eigene Terminnotizen, `created_by`) des Kontos. Aufbewahrungsregel: persönliche Daten eines
+    gelöschten Kontos werden gelöscht. Test `users::tests::personal_data_is_deleted_with_the_account`.
+33. **Feldfehler statt 500 im Profil** (PR-373): E-Mail länger als 254 Zeichen → 400
+    `Ensure this field has no more than 254 characters.` (vorher scheiterte das UPDATE); Passwort,
+    das kein Text ist → 400 `Not a valid string.` in Profil und Benutzerverwaltung (upstream: 500).
+    Test `profile::tests::profile_input_errors_are_field_errors`.
+34. **`Debug` ohne Geheimnisse** (PR-061): `db::Authenticator` gibt `data` (TOTP-Schlüssel,
+    Recovery-Seed) in `Debug` als `***` aus. Test `db::tests::authenticator_debug_masks_secrets`.
+35. **E-Mail-Prüfung strenger als Django** (PR-361): `http::is_valid_email` lehnt jede Adresse mit
+    Steuerzeichen (auch Zeilenumbruch) ab, prüft einen zitierten lokalen Teil Zeichen für Zeichen
+    (druckbares ASCII oder Leerzeichen ohne `"` und `\`, oder `\` + ein solches Zeichen; schließendes
+    Anführungszeichen nötig) und lässt in einer ACE-Endung (`xn--…`) nur Buchstaben, Ziffern und `-`
+    zu (höchstens 63 Zeichen, nicht auf `-` endend). Djangos Muster für den zitierten Teil lässt die
+    meisten Steuerzeichen durch. Gilt für Profil, Benutzerverwaltung und (über pl-accounts) alle
+    Konto-Formulare. Übliche, zitierte und internationalisierte Adressen (IDN-Domain) bleiben gültig.
+    Test `http::tests::email_and_username`.
+36. **Recovery-Codes nur aus gültigem Datensatz** (PR-362): `totp::generate_recovery_codes` liefert
+    für einen fehlenden, zu kurzen (< 40 Hex-Zeichen) oder nicht hexadezimalen Seed **keine** Codes;
+    `totp::unused_recovery_codes` zusätzlich keine bei fehlender/ungültiger `used_mask` (keine Zahl,
+    negativ, Bits jenseits der 10 Codes). upstream rechnet dann mit leerem Seed bzw. Maske 0
+    (vorhersagbare Codes). Migrierte Listen (`migrated_codes`) unverändert. Gleiche Regel wie
+    `pl_accounts::views::recovery_state`. Test `totp::tests::broken_recovery_records_give_no_codes`.
+37. **Sitzungs-Cookie mit `Secure`** (PR-363): mit `PAPERRUST_COOKIE_SECURE=true` (Standard aus;
+    derselbe Schalter wie in pl-accounts) hängt auch der Sitzungs-Cookie, den diese API setzt
+    (`GET /api/profile/totp/`, `GET /api/ui_settings/` mit Mail-OAuth), `; Secure` an
+    (`session::session_cookie_with`). Test `session::tests::secure_cookie_switch`.
+38. **Ersetzte Profiladresse wird zurückgezogen** (PR-365): ändert oder leert `PATCH /api/profile/`
+    bzw. `PUT|PATCH /api/users/{id}/` die Adresse (`auth_user.email`), wird in derselben Transaktion
+    die `account_emailaddress`-Zeile der **alten** Adresse dieses Kontos gelöscht (samt offener
+    `account_emailconfirmation`), Vergleich ohne Groß-/Kleinschreibung. Andere Adressen des Kontos
+    bleiben; eine reine Änderung der Schreibweise löscht nichts; fehlen die Tabellen, passiert
+    nichts. upstream ändert nur `auth_user.email`, die alte Adresse bliebe für Wiederherstellung und
+    Anmeldung per Anbieter-Adresse gültig. `db::withdraw_replaced_email_tx`; Test
+    `db::tests::replaced_address_is_withdrawn` (Regel und SQL-Form; gegen eine Datenbank ungeprüft).
+39. **Mehrere Mail-OAuth-Zustände je Sitzung** (PR-453): `GET /api/ui_settings/` schreibt den neuen
+    `state` nicht mehr als einzelnen Wert `oauth_state`, sondern in die Sitzungsliste `oauth_states`
+    (`{"<state>": <Unix-Sekunden>}`; Einträge älter als 600 s fallen heraus, höchstens 5, die
+    neuesten bleiben; ein alter Einzelwert `oauth_state` wird dabei entfernt). Ein zweiter Abruf
+    (anderer Tab, Neuladen) macht eine begonnene Anmeldung nicht mehr ungültig. Die Sitzung wird
+    dafür unter Zeilensperre gelesen und geschrieben (`session::update_session`, `SELECT … FOR
+    UPDATE`), damit zwei gleichzeitige Abrufe sich nicht überschreiben. Regeln in
+    `pl_authz::session` (`add_oauth_state`, `consume_oauth_state` für den Callback in pl-mail).
+40. **Passwort-Mindestlänge einstellbar** (PR-320): `password::validate_password` nimmt
+    `PAPERRUST_PASSWORD_MIN_LENGTH` (ganze Zahl ≥ 1; Umgebung oder in der Oberfläche gespeichert),
+    sonst 8 wie Django; der Fehlertext nennt die wirksame Zahl. Gilt für Profil, Benutzerverwaltung
+    und die Konto-Seiten (pl-accounts ruft dieselbe Funktion). Test
+    `password::tests::configured_minimum_length`.
+41. **Vorgaben für neue Nutzer** (PR-368): hat ein Konto noch keinen `UiSettings`-Datensatz, beginnt
+    `settings` in `GET /api/ui_settings/` mit `PAPERRUST_UI_DEFAULTS` (JSON-Objekt, sonst ignoriert)
+    und, falls dort keine `language` steht, mit `language` = `PAPERRUST_DEFAULT_LANGUAGE`. upstream:
+    leeres Objekt. Gespeichert wird dabei nichts; ein vorhandener Datensatz hat immer Vorrang. Test
+    `ui_settings::tests::defaults_for_new_users`. Offen (nicht in diesem Crate): Sprache vor der
+    Anmeldung (Oberfläche, Anmeldeseite).
+42. **Throttle-Schlüssel ohne rohes `X-Forwarded-For`** (Audit 2026-12, Befund A): `ident` für
+    anonyme Anfragen ist nicht mehr DRFs `''.join(X-Forwarded-For.split())`, sondern
+    `throttle::client_ident` = `pl_authz::clientip::throttle_client_ip`: der Header zählt nur, wenn die
+    TCP-Gegenstelle in `PAPERLESS_TRUSTED_PROXIES` steht, und dann nur die rechteste nicht
+    vertrauenswürdige, **als IP-Adresse lesbare** Angabe; sonst die TCP-Gegenstelle (ohne
+    `ConnectInfo`: `None`). Grund: beliebige Header-Werte erzeugten unbegrenzt viele (und beliebig lange)
+    Einträge im nie verdrängten Schutzbereich des Caches; bei 100 000 Einträgen hätte er alle
+    Anmeldungen abgelehnt (fail-closed). Ohne Proxy-Liste teilen sich alle Clients hinter einem
+    Reverse-Proxy die Drossel der Proxy-Adresse – dann `PAPERLESS_TRUSTED_PROXIES` setzen. Gilt auch
+    für `POST /rs/api/v2/auth/devices`. Test `throttle::tests::client_ident_ignores_untrusted_forwarded_for`.
+43. **Ein gemeinsames MFA-Budget je Nutzer** (Audit 2026-12, Befund B): jede Prüfung des zweiten
+    Faktors – `/api/token/`, `POST /rs/api/v2/auth/devices` und die Anmeldeseite (pl-accounts,
+    `clean_code`) – zählt **vor** dem Codevergleich gegen denselben Zähler: allauths `login_failed`-
+    Grenze `5/300s/key` mit Schlüssel `mfa-auth-user-<uid>` (Cache-Schlüssel
+    `allauth:rl:allauth.account:login_failed:300s:<sha256>`, `mfa_budget::cache_key`). Aufgebraucht →
+    `/api/token/` **429** `{"detail":"Request was throttled. Expected available in N seconds."}` (der
+    Code wird nicht geprüft); ein richtiger Code leert den Zähler (wie allauths `ratelimit.clear`).
+    upstream prüft den Code an `/api/token/` ohne eigene Grenze (nur die DRF-Drossel 5/min), sodass mit
+    gestohlenem Passwort 5 Versuche/min an der API plus 5 je 300 s an der Anmeldeseite möglich waren.
+    Keine Sperrtabelle, keine Mail. Zählt nur, wer das Passwort kennt (Prüfung nach dem Passwort).
+    Tests `mfa_budget::tests::*`, `pl_accounts::ratelimit::tests::mfa_budget_*`.
+
+44. **DoS audit 2026-12: the per-username limit of `/api/token/` counts failed passwords only and no
+    longer locks the owner out.** (`token::username_limit_reached`, `record_login_failure`,
+    `pair_limit_reached`, `clear_username_failures`.) The upstream per-address throttle (`login`
+    scope, every attempt, `PAPERLESS_TOKEN_THROTTLE_RATE`) stays a hard limit and runs first. The
+    per-username history (`throttle_login_user_<hex>`, same rate) now records only wrong passwords
+    (before: every attempt, so anybody could lock a known name by repeating it). While it is full, an
+    address with fewer than `LOCKED_PAIR_MAX` (2) failures of its own for the name within the rate's
+    window (`throttle_login_pair_<hex ip>_<hex name>`) still gets its password checked (under the
+    bounded hashing slots, pl-authz item 25): correct → token as usual and the username history is
+    deleted; wrong → **429** `Request was throttled. Expected available in N seconds.` as before.
+    Per address nothing gets more guesses than before (the per-address throttle counts every attempt);
+    while a name is locked, many addresses together get up to 2 checks each per window (before: none).
+    The check-then-record steps are not atomic: parallel wrong passwords can pass the check before the
+    first is recorded (bounded by the per-address throttle). `check_username_throttle` (old behaviour,
+    counts every attempt) is kept for `POST /rs/api/v2/auth/devices` (pl-api-v2) until that caller
+    switches. Hash failures under overload: **503** with `Retry-After` (`ApiError::busy`), also for
+    password changes in `/api/profile/` and `/api/users/`. Tests
+    `token::username_throttle_tests::locked_name_admits_fresh_address`,
+    `throttle::tests::failure_history_record`.
 
 ## Umsetzungsstand (Rust, `crates/pl-auth-api`)
 

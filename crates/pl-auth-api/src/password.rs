@@ -13,7 +13,19 @@ use std::io::Read;
 use std::sync::OnceLock;
 
 const MAX_SIMILARITY: f64 = 0.7;
+/// Django's default of `MinimumLengthValidator`; used when the setting is missing or invalid.
 const MIN_LENGTH: usize = 8;
+
+/// Effective minimum password length (PR-320): `PAPERRUST_PASSWORD_MIN_LENGTH` (integer >= 1,
+/// environment or a value saved in the UI), else Django's default of 8. Every caller of
+/// [`validate_password`] (profile, users API, account pages of pl-accounts) uses it.
+pub fn min_length() -> usize {
+    parse_min_length(pl_core::config::var("PAPERRUST_PASSWORD_MIN_LENGTH").as_deref())
+}
+
+fn parse_min_length(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n >= 1).unwrap_or(MIN_LENGTH)
+}
 
 static COMMON_GZ: &[u8] = include_bytes!("../data/common-passwords.txt.gz");
 
@@ -116,6 +128,11 @@ fn is_unicode_decimal(c: char) -> bool {
 /// `validate_password(password, user)` with paperless' four validators.
 /// Returns all error messages in validator order (empty = valid).
 pub fn validate_password(password: &str, user: Option<&UserAttrs>) -> Vec<String> {
+    validate_password_with_min(password, user, min_length())
+}
+
+/// [`validate_password`] with an explicit minimum length.
+pub fn validate_password_with_min(password: &str, user: Option<&UserAttrs>, min_length: usize) -> Vec<String> {
     let mut errors = Vec::new();
 
     // 1. UserAttributeSimilarityValidator
@@ -143,8 +160,13 @@ pub fn validate_password(password: &str, user: Option<&UserAttrs>) -> Vec<String
     }
 
     // 2. MinimumLengthValidator
-    if password.chars().count() < MIN_LENGTH {
-        errors.push(format!("This password is too short. It must contain at least {MIN_LENGTH} characters."));
+    // Django `ngettext`: singular text for a minimum of exactly one character
+    if password.chars().count() < min_length {
+        errors.push(if min_length == 1 {
+            "This password is too short. It must contain at least 1 character.".to_string()
+        } else {
+            format!("This password is too short. It must contain at least {min_length} characters.")
+        });
     }
 
     // 3. CommonPasswordValidator
@@ -186,6 +208,26 @@ mod tests {
         assert!(validate_password("correct horse battery staple 77", Some(&user())).is_empty());
         assert_eq!(validate_password("testuser1", Some(&user())), vec!["The password is too similar to the username.".to_string()]);
         assert_eq!(validate_password("maxpower!", Some(&user())), vec!["The password is too similar to the email address.".to_string()]);
+    }
+
+    /// PR-320: the configured minimum length is used by the validator and named in its message.
+    #[test]
+    fn configured_minimum_length() {
+        assert_eq!(parse_min_length(None), 8);
+        assert_eq!(parse_min_length(Some(" 12 ")), 12);
+        for bad in ["0", "-3", "", "abc", "1.5"] {
+            assert_eq!(parse_min_length(Some(bad)), 8, "{bad}");
+        }
+        let ten = "kq7!xw2#pz"; // 10 characters, not common, not numeric
+        assert!(validate_password_with_min(ten, None, 8).is_empty());
+        assert_eq!(
+            validate_password_with_min(ten, None, 12),
+            vec!["This password is too short. It must contain at least 12 characters.".to_string()]
+        );
+        assert_eq!(
+            validate_password_with_min("", None, 1),
+            vec!["This password is too short. It must contain at least 1 character.".to_string()]
+        );
     }
 
     #[test]

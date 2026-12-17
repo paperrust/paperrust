@@ -40,6 +40,58 @@ pub async fn shared_link(State(state): State<AppState>, Path(slug): Path<String>
     }
 }
 
+/// What a public link hands out.
+#[derive(Debug, Clone, Copy)]
+enum Shared {
+    /// One document (share link; the document may be in the trash, as upstream).
+    Document(i64),
+    /// The documents of a bundle (id of the bundle).
+    Bundle(i64),
+}
+
+/// Is the document one the creator may see? (`$1` document id; trash included like the link itself.)
+fn document_shared_sql(permitted_sql: &str) -> String {
+    format!("SELECT EXISTS (SELECT 1 FROM ({permitted_sql}) p(id) WHERE p.id = $1::int8)")
+}
+
+/// May the creator see every linked, non-deleted document of the bundle? (`$1` bundle id; the same
+/// set the build checks, `pl_fields_views::bundle_task`.)
+fn bundle_shared_sql(permitted_sql: &str) -> String {
+    format!(
+        "SELECT NOT EXISTS (SELECT 1 FROM documents_sharelinkbundle_documents t JOIN documents_document d ON d.id = t.document_id WHERE t.sharelinkbundle_id = $1::int8 AND d.deleted_at IS NULL AND d.id NOT IN ({permitted_sql}))"
+    )
+}
+
+/// PaperRust (audit PR-140, Known difference 17): a share link is handed to people without an
+/// account, on the authority of the user who created it. That authority is checked again at every
+/// request, not only when the link or the bundle was made: the creator must still exist, be
+/// active, hold `documents.view_document` and may still see the document(s). Otherwise the link
+/// answers like an unknown one. A link without a creator has nobody to answer for it and is not
+/// served. Costs one query for the creator and, unless they are a superuser, one for the documents.
+async fn creator_may_share(db: &sqlx::PgPool, owner_id: Option<i64>, what: Shared) -> Result<bool, sqlx::Error> {
+    let Some(owner_id) = owner_id else {
+        return Ok(false);
+    };
+    let Some(owner) = pl_authz::user::load_user_by_id(db, owner_id).await? else {
+        return Ok(false);
+    };
+    if !owner.has_perm("documents.view_document") {
+        // also covers an inactive creator
+        return Ok(false);
+    }
+    if pl_authz::objects::user_is_unrestricted(Some(&owner)) {
+        return Ok(true);
+    }
+    let permitted = |include_deleted: bool| {
+        pl_authz::objects::permitted_document_ids(Some(&owner), "view_document", include_deleted).to_string(sea_query::PostgresQueryBuilder)
+    };
+    let (sql, id) = match what {
+        Shared::Document(id) => (document_shared_sql(&permitted(true)), id),
+        Shared::Bundle(id) => (bundle_shared_sql(&permitted(false)), id),
+    };
+    sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(id).fetch_one(db).await
+}
+
 async fn inner(state: &AppState, slug: &str, headers: &HeaderMap) -> Result<Response, sqlx::Error> {
     let cx = Ctx::new(state);
     let db = cx.db;
@@ -49,6 +101,10 @@ async fn inner(state: &AppState, slug: &str, headers: &HeaderMap) -> Result<Resp
     if let Some(link) = db::share_link(db, slug).await? {
         if link.expiration.is_some_and(|e| e < now) {
             return Ok(compat::redirect(&format!("{login}?sharelink_expired=1")));
+        }
+        if !creator_may_share(db, link.owner_id, Shared::Document(link.document_id)).await? {
+            tracing::info!(target: "paperrust.share", "share link refused: its creator may no longer share the document");
+            return Ok(compat::redirect(&format!("{login}?sharelink_notfound=1")));
         }
         // share_link.document: FK access through the base manager (trash included).
         let Some(doc) = db::load_doc(db, link.document_id, true).await? else {
@@ -69,6 +125,10 @@ async fn inner(state: &AppState, slug: &str, headers: &HeaderMap) -> Result<Resp
     };
     if bundle.expiration.is_some_and(|e| e < now) {
         return Ok(compat::redirect(&format!("{login}?sharelink_expired=1")));
+    }
+    if !creator_may_share(db, bundle.owner_id, Shared::Bundle(bundle.id)).await? {
+        tracing::info!(target: "paperrust.share", "share link bundle refused: its creator may no longer share its documents");
+        return Ok(compat::redirect(&format!("{login}?sharelink_notfound=1")));
     }
     let lang = active_language(headers, &state.config().language_cookie_name);
     if bundle.status == "pending" || bundle.status == "processing" {
@@ -100,6 +160,12 @@ fn bundle_absolute_path(dir: &std::path::Path, file_path: &str) -> Option<std::p
     if rel.is_absolute() || file_path.starts_with('/') {
         return None;
     }
+    // `config::resolve` keeps a path it cannot canonicalize as it is, and `Path::starts_with`
+    // compares components without interpreting `..`: `dir/../x` "starts with" `dir`. So a name with
+    // a parent, root or drive component is refused before anything is resolved.
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        return None;
+    }
     let bundle_dir = config::resolve(dir);
     let abs = config::resolve(&bundle_dir.join(rel));
     if !abs.starts_with(&bundle_dir) {
@@ -111,6 +177,40 @@ fn bundle_absolute_path(dir: &std::path::Path, file_path: &str) -> Option<std::p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR-140: the request-time check uses the creator's current permission set; a bundle is judged
+    /// on the same documents its build is.
+    #[test]
+    fn share_checks_use_current_permissions() {
+        let d = document_shared_sql("SELECT 7");
+        assert_eq!(d, "SELECT EXISTS (SELECT 1 FROM (SELECT 7) p(id) WHERE p.id = $1::int8)");
+        let b = bundle_shared_sql("SELECT 7");
+        assert!(b.starts_with("SELECT NOT EXISTS"));
+        assert!(b.contains("t.sharelinkbundle_id = $1::int8") && b.contains("d.deleted_at IS NULL") && b.contains("d.id NOT IN (SELECT 7)"));
+    }
+
+    /// Lean finding Files F-1: a stored bundle name must not leave the bundle directory, also when
+    /// the target cannot be canonicalized (missing file) and the check is purely lexical.
+    #[test]
+    fn bundle_path_stays_in_bundle_dir() {
+        let tmp = std::env::temp_dir().join(format!("plfiles-bundle-{}", uuid::Uuid::new_v4().simple()));
+        let dir = tmp.join("bundles");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.zip"), b"x").unwrap();
+        std::fs::write(tmp.join("outside.zip"), b"x").unwrap();
+        let inside = bundle_absolute_path(&dir, "a.zip").unwrap();
+        assert!(inside.starts_with(config::resolve(&dir)));
+        assert!(bundle_absolute_path(&dir, "sub/later.zip").is_some());
+        assert_eq!(bundle_absolute_path(&dir, ""), None);
+        assert_eq!(bundle_absolute_path(&dir, "/etc/passwd"), None);
+        // existing target outside
+        assert_eq!(bundle_absolute_path(&dir, "../outside.zip"), None);
+        // missing targets: nothing to canonicalize, previously accepted
+        assert_eq!(bundle_absolute_path(&dir, "../missing.zip"), None);
+        assert_eq!(bundle_absolute_path(&dir, "missing/../../outside.zip"), None);
+        assert_eq!(bundle_absolute_path(&dir, "sub/../a.zip"), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn slugs() {

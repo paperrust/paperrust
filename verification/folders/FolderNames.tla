@@ -43,7 +43,8 @@ Ops ==
 
 Steps(o) ==
   CASE o.k = "create" ->
-         \* create: tree_lock + check_parent only with a parent; INSERT .. RETURNING id; commit
+         \* create: (fresh_caller, not modelled); tree_lock + check_parent (parent FOR SHARE) only with a
+         \* parent; INSERT .. RETURNING id; commit
          IF o.t = 0 THEN <<"insert", "commit">> ELSE <<"lock", "chkparent", "insert", "commit">>
     [] o.k = "rename"    -> <<"forupd", "update", "commit">>                 \* patch without parent: no tree_lock
     [] o.k = "patchmove" -> <<"lock", "forupd", "chkparent", "readtree", "update", "commit">>
@@ -93,13 +94,14 @@ Need(p) ==
   CASE Lbl(p) = "lock"     -> {<<R("t", 0), "X">>}
     [] Lbl(p) = "forupd"   -> {<<R("f", o.f), "X">>}
     [] Lbl(p) = "insert"   -> IF o.t # 0 THEN {<<R("f", o.t), "KS">>} ELSE {}
-    [] Lbl(p) = "update"   -> IF o.k = "patchmove" THEN {<<R("f", o.t), "KS">>} ELSE {}
+    [] Lbl(p) = "update"   -> IF o.k = "patchmove" /\ V(p, o.f).p # o.t THEN {<<R("f", o.t), "KS">>} ELSE {}
+    [] Lbl(p) = "chkparent" -> {<<R("f", o.t), "S">>}      \* check_parent: visible_folder(.., RowLock::Share)
     [] Lbl(p) = "children" -> {<<R("f", x[1]), "NK">> : x \in Writes(p)}
                               \cup (IF Writes(p) # {} /\ V(p, o.f).p # 0 THEN {<<R("f", V(p, o.f).p), "KS">>} ELSE {})
     [] Lbl(p) = "delete"   -> {<<R("f", o.f), "X">>}
     [] OTHER               -> {}
 
-Conflict(m1, m2) == m1 = "X" \/ m2 = "X" \/ (m1 = "NK" /\ m2 = "NK")
+Conflict(m1, m2) == m1 = "X" \/ m2 = "X" \/ (m1 = "NK" /\ m2 \in {"NK", "S"}) \/ (m1 = "S" /\ m2 = "NK")
 Blockers(p) == {q \in Procs \ {p} : \E n \in Need(p), l \in locks : l[1] = q /\ l[2] = n[1] /\ Conflict(n[2], l[3])}
                \cup UniqWaitFor(p)
 G(p) == ~Done(p) /\ Blockers(p) = {}
@@ -143,15 +145,18 @@ DoWrites(p) ==
 SLock(p) == /\ G(p) /\ Lbl(p) = "lock"
             /\ Acquire(p) /\ Adv(p) /\ UNCHANGED <<cv, nv, w, op, res>>
 
-(* visible_folder(.., true): SELECT .. FOR UPDATE; gone -> 404 *)
+(* visible_folder(.., RowLock::Update): SELECT .. FOR UPDATE; gone -> 404. A PATCH naming the current
+   parent skips check_parent and the cycle check (`if pid != f.parent_id`) *)
 SForUpd(p) == /\ G(p) /\ Lbl(p) = "forupd"
               /\ IF ~V(p, op[p].f).e THEN Abort(p, "err_mapped")
-                 ELSE Acquire(p) /\ Adv(p) /\ UNCHANGED <<cv, nv, w, op, res>>
+                 ELSE /\ Acquire(p) /\ UNCHANGED <<cv, nv, w, op, res>>
+                      /\ IF op[p].k = "patchmove" /\ V(p, op[p].f).p = op[p].t
+                         THEN pc' = [pc EXCEPT ![p] = @ + 3] ELSE Adv(p)
 
-(* check_parent: parent gone -> 400 fields.parent *)
+(* check_parent: SELECT .. FOR SHARE OF f of the parent (PR-290); parent gone -> 400 fields.parent *)
 SChkParent(p) == /\ G(p) /\ Lbl(p) = "chkparent"
                  /\ IF ~V(p, op[p].t).e THEN Abort(p, "err_mapped")
-                    ELSE Adv(p) /\ UNCHANGED <<cv, nv, w, locks, op, res>>
+                    ELSE Acquire(p) /\ Adv(p) /\ UNCHANGED <<cv, nv, w, op, res>>
 
 (* patch: creates_cycle -> 400 fields.parent *)
 SReadTree(p) == /\ G(p) /\ Lbl(p) = "readtree"

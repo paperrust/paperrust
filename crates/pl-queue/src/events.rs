@@ -241,9 +241,15 @@ fn write_py_str(s: &str, out: &mut String) {
 }
 
 /// In-process event channel (several receivers, e.g. one per WebSocket connection).
+///
+/// Two views (audit PR-426): [`Self::subscribe`] sees every message (what a WebSocket shows),
+/// [`Self::subscribe_local`] only those that originated in this process ([`Self::send`]), not the
+/// ones another process sent over PostgreSQL ([`Self::send_relayed`]). The forwarder to PostgreSQL
+/// ([`forward_local_events`]) reads the local view, so a relayed message is never forwarded again.
 #[derive(Debug, Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<WsPayload>,
+    local: broadcast::Sender<WsPayload>,
 }
 
 impl Default for EventBus {
@@ -257,12 +263,28 @@ impl EventBus {
     /// full Channels channel).
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(1));
-        Self { tx }
+        let (local, _) = broadcast::channel(capacity.max(1));
+        Self { tx, local }
     }
 
     /// `group_send("status_updates", payload)`; without receivers it is dropped (like Channels).
     pub fn send(&self, payload: WsPayload) {
+        // Cloned only when a forwarder listens on the local view.
+        if self.local.receiver_count() > 0 {
+            let _ = self.local.send(payload.clone());
+        }
         let _ = self.tx.send(payload);
+    }
+
+    /// A message that another process sent (received over `LISTEN`): goes to the WebSocket
+    /// receivers only, not to [`Self::subscribe_local`].
+    pub fn send_relayed(&self, payload: WsPayload) {
+        let _ = self.tx.send(payload);
+    }
+
+    /// Receiver for messages that originated in this process only (see the type's comment).
+    pub fn subscribe_local(&self) -> broadcast::Receiver<WsPayload> {
+        self.local.subscribe()
     }
 
     /// New receiver (corresponds to `group_add`).
@@ -336,6 +358,62 @@ pub async fn notify<'e, E: sqlx::PgExecutor<'e>>(executor: E, payload: &WsPayloa
     // PG-specific (pg_notify); SQLite operation only uses the in-process bus.
     sqlx::query("SELECT pg_notify($1, $2)").bind(NOTIFY_CHANNEL).bind(text).execute(executor).await?;
     Ok(())
+}
+
+/// Key in the NOTIFY JSON that names the process a forwarded message came from.
+const ORIGIN_KEY: &str = "_origin";
+
+/// Random id of this process (one per start).
+fn process_origin() -> &'static str {
+    static ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
+/// NOTIFY text of a forwarded message: the payload plus the origin of this process.
+fn forwarded_text(payload: &WsPayload, origin: &str) -> String {
+    let mut v = payload.to_value();
+    if let Value::Object(m) = &mut v {
+        m.insert(ORIGIN_KEY.into(), Value::String(origin.to_string()));
+    }
+    v.to_string()
+}
+
+/// Was this notification forwarded by the process with id `origin`?
+fn forwarded_by(v: &Value, origin: &str) -> bool {
+    v.get(ORIGIN_KEY).and_then(Value::as_str) == Some(origin)
+}
+
+/// Forward every message that originates in this process to the other processes
+/// (`pg_notify`) until `shutdown` becomes true (audit PR-426).
+///
+/// Safe in every process kind, also in one that runs [`relay_notifications`] itself (web server
+/// with built-in worker): it reads [`EventBus::subscribe_local`], so messages received from other
+/// processes are not forwarded again (no loop), and the forwarded text carries this process's
+/// origin id, so the own relay drops it (the local receivers already got it from the bus – each
+/// subscriber of every process sees a message exactly once).
+pub async fn forward_local_events(pool: sqlx::PgPool, bus: EventBus, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    let mut rx = bus.subscribe_local();
+    loop {
+        tokio::select! {
+            r = shutdown.changed() => {
+                if r.is_err() || *shutdown.borrow() { return; }
+            }
+            m = rx.recv() => match m {
+                Ok(p) => {
+                    let text = forwarded_text(&p, process_origin());
+                    if text.len() >= 8000 {
+                        tracing::warn!(len = text.len(), "status payload too large for NOTIFY, dropped");
+                        continue;
+                    }
+                    if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)").bind(NOTIFY_CHANNEL).bind(text).execute(&pool).await {
+                        tracing::warn!(error = %e, "status NOTIFY failed");
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => tracing::warn!(n, "status events dropped"),
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+        }
+    }
 }
 
 /// Relay wait times between connection attempts (exponential, capped).
@@ -426,8 +504,14 @@ async fn relay_once(
                 let Some(n) = n? else {
                     return Err(sqlx::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "listener connection closed")));
                 };
-                match serde_json::from_str::<Value>(n.payload()).ok().as_ref().and_then(WsPayload::from_value) {
-                    Some(p) => bus.send(p),
+                let v = serde_json::from_str::<Value>(n.payload()).ok();
+                if v.as_ref().is_some_and(|v| forwarded_by(v, process_origin())) {
+                    // Forwarded by this very process: its receivers already have it.
+                    continue;
+                }
+                match v.as_ref().and_then(WsPayload::from_value) {
+                    // Not `send`: a relayed message must not reach the forwarder again (loop).
+                    Some(p) => bus.send_relayed(p),
                     None => tracing::warn!("invalid status notification ignored"),
                 }
             }
@@ -465,6 +549,32 @@ mod tests {
         let d = WsPayload::DocumentsDeleted { documents: vec![1, 2] };
         assert_eq!(d.to_ws_text(), "{\"type\": \"documents_deleted\", \"data\": {\"documents\": [1, 2]}}");
         assert!(visible_to(&d, 9, false, &[]));
+    }
+
+    /// Audit PR-426: local messages reach both views, relayed ones only the WebSocket view, so a
+    /// forwarder on the local view cannot loop; a forwarded text still parses and is recognised
+    /// by its own process only.
+    #[tokio::test]
+    async fn relayed_messages_are_not_forwarded_again() {
+        let bus = EventBus::new(8);
+        let mut all = bus.subscribe();
+        let mut local = bus.subscribe_local();
+        let mine = WsPayload::DocumentsDeleted { documents: vec![1] };
+        let theirs = WsPayload::DocumentsDeleted { documents: vec![2] };
+        bus.send(mine.clone());
+        bus.send_relayed(theirs.clone());
+        assert_eq!(all.recv().await.unwrap(), mine);
+        assert_eq!(all.recv().await.unwrap(), theirs);
+        assert_eq!(local.recv().await.unwrap(), mine);
+        assert!(matches!(local.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+
+        let v: Value = serde_json::from_str(&forwarded_text(&mine, "abc")).unwrap();
+        assert!(forwarded_by(&v, "abc"));
+        assert!(!forwarded_by(&v, "other"));
+        assert_eq!(WsPayload::from_value(&v), Some(mine.clone()));
+        // A plain `notify` (no origin) is never taken for an own forward.
+        assert!(!forwarded_by(&mine.to_value(), process_origin()));
+        assert_eq!(process_origin(), process_origin());
     }
 
     #[tokio::test]

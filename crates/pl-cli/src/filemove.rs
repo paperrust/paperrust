@@ -33,12 +33,43 @@ fn matches_checksum(p: &Path, checksum: Option<&str>) -> bool {
 }
 
 /// `shutil.move` (rename, otherwise copy + delete).
-fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+///
+/// PaperRust (PR-206): the fallback never writes to the final path directly. The copy goes to a
+/// temporary sibling, is flushed to disk and only then renamed; a failed copy (disk full) removes
+/// the fragment and leaves `from` untouched, `to` never holds partial content.
+pub(crate) fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            crate::export::copy_file_with_basic_stats(from, to)?;
-            std::fs::remove_file(from)
+        Err(_) => copy_then_remove(from, to),
+    }
+}
+
+fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
+    let name = to.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = to.with_file_name(format!(".{name}.paperrust-move-{}", uuid::Uuid::new_v4().simple()));
+    let copied = crate::export::copy_file_with_basic_stats(from, &tmp)
+        .and_then(|_| std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all())
+        .and_then(|_| std::fs::rename(&tmp, to));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::remove_file(from) {
+        // the source stays the only copy: the caller must not see a half-done move
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Takes back the moves that this run completed (`(new, old)`, newest first). Only these: a file
+/// that merely exists at a new path (foreign file, fragment of a failed copy) is never moved back
+/// over the intact source (PR-206).
+fn restore_moved(done: &[(PathBuf, PathBuf, &'static str)]) {
+    for (new, old, what) in done.iter().rev() {
+        tracing::info!(target: "paperless.handlers", "Restoring previous {what} path");
+        if let Err(e) = move_file(new, old) {
+            tracing::error!(target: "paperless.handlers", "Could not move {} back to {}: {e}", new.display(), old.display());
         }
     }
 }
@@ -165,16 +196,20 @@ pub async fn update_filename_and_move_files(c: &Ctx, conn: &mut PgConnection, do
                 } else {
                     let new_source = norm(&mjoin(originals, &new_filename));
                     let new_archive_path = new_archive.as_ref().map(|f| norm(&mjoin(archive_dir, f)));
+                    // moves this run completed, for the way back (PR-206)
+                    let mut done: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
                     let r: Result<(), String> = async {
                         if move_original {
                             validate_move(&repr, &old_source, &new_source, originals)?;
                             let _ = pl_templating::create_source_path_directory(&new_source);
                             move_file(&old_source, &new_source).map_err(|e| e.to_string())?;
+                            done.push((new_source.clone(), old_source.clone(), "original"));
                         }
                         if move_archive && let (Some(oa), Some(na)) = (&old_archive, &new_archive_path) {
                             validate_move(&repr, oa, na, archive_dir)?;
                             let _ = pl_templating::create_source_path_directory(na);
                             move_file(oa, na).map_err(|e| e.to_string())?;
+                            done.push((na.clone(), oa.clone(), "archive"));
                         }
                         sqlx::query("UPDATE documents_document SET filename = $2, archive_filename = $3, modified = now() WHERE id = $1")
                             .bind(doc_id as i32)
@@ -193,17 +228,7 @@ pub async fn update_filename_and_move_files(c: &Ctx, conn: &mut PgConnection, do
                         }
                         Err(e) => {
                             tracing::warn!(target: "paperless.handlers", "Exception during file handling: {e}");
-                            if move_original && new_source.is_file() {
-                                tracing::info!(target: "paperless.handlers", "Restoring previous original path");
-                                let _ = move_file(&new_source, &old_source);
-                            }
-                            if move_archive
-                                && let (Some(oa), Some(na)) = (&old_archive, &new_archive_path)
-                                && na.is_file()
-                            {
-                                tracing::info!(target: "paperless.handlers", "Restoring previous archive path");
-                                let _ = move_file(na, oa);
-                            }
+                            restore_moved(&done);
                         }
                     }
                 }
@@ -274,4 +299,49 @@ pub async fn rename_all(c: &Ctx) -> CliResult<usize> {
         }
     }
     Ok(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-206: the cross-device fallback copies to a temporary sibling; a failed copy leaves neither
+    /// a target nor a fragment, a successful one leaves exactly the target.
+    #[test]
+    fn fallback_copy_never_writes_the_final_path_directly() {
+        let d = tempfile::tempdir().unwrap();
+        let from = d.path().join("a.pdf");
+        let to = d.path().join("sub").join("b.pdf");
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        // failing copy (source unreadable/missing)
+        assert!(copy_then_remove(&d.path().join("missing.pdf"), &to).is_err());
+        assert!(!to.exists());
+        assert_eq!(std::fs::read_dir(to.parent().unwrap()).unwrap().count(), 0, "no fragment left behind");
+        std::fs::write(&from, b"%PDF-1.4 complete").unwrap();
+        copy_then_remove(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"%PDF-1.4 complete");
+        assert_eq!(std::fs::read_dir(to.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    /// PR-206: a failed move is not "undone" – a fragment at the new path must not replace the
+    /// complete source. Completed moves are taken back.
+    #[test]
+    fn only_completed_moves_are_taken_back() {
+        let d = tempfile::tempdir().unwrap();
+        let old = d.path().join("old.pdf");
+        let new = d.path().join("new.pdf");
+        std::fs::write(&old, b"complete original").unwrap();
+        std::fs::write(&new, b"part").unwrap();
+        // the move failed: nothing recorded, nothing restored
+        restore_moved(&[]);
+        assert_eq!(std::fs::read(&old).unwrap(), b"complete original");
+        assert_eq!(std::fs::read(&new).unwrap(), b"part");
+        // a completed move is taken back
+        std::fs::remove_file(&new).unwrap();
+        move_file(&old, &new).unwrap();
+        restore_moved(&[(new.clone(), old.clone(), "original")]);
+        assert_eq!(std::fs::read(&old).unwrap(), b"complete original");
+        assert!(!new.exists());
+    }
 }

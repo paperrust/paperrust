@@ -261,7 +261,8 @@ impl FolderWatcher {
                     if self.opts.recursive {
                         stack.push(p);
                     }
-                } else if p.is_file() {
+                } else if is_consumable_file(&self.opts.directory, &p) {
+                    // PR-014: regular files only; a link is neither followed nor queued
                     out.push(p);
                 }
             }
@@ -275,13 +276,18 @@ impl FolderWatcher {
         let rel = filepath.strip_prefix(&self.opts.directory).map_err(|e| e.to_string())?;
         let mut conn = self.pool.acquire().await.map_err(|e| e.to_string())?;
         let mut ids = BTreeSet::new();
+        // PR-279: files from the consume folder have no owner; with the setting only unowned tags
+        let scope = match crate::settings::unowned_public_only_from_env() {
+            Ok(true) => crate::db::TagScope::Unowned,
+            _ => crate::db::TagScope::Everyone,
+        };
         if let Some(parent) = rel.parent() {
             for part in parent.components() {
                 let name = part.as_os_str().to_string_lossy();
                 if name.is_empty() {
                     continue;
                 }
-                ids.insert(crate::db::get_or_create_tag(&mut conn, &name).await.map_err(|e| e.to_string())?);
+                ids.insert(crate::db::get_or_create_tag_for(&mut conn, &name, scope).await.map_err(|e| e.to_string())?);
             }
         }
         Ok(ids.into_iter().collect())
@@ -291,6 +297,17 @@ impl FolderWatcher {
     pub async fn consume_path(&self, filepath: &Path) -> bool {
         if !filepath.is_file() {
             tracing::debug!(target: "paperless.management.consumer", "Not consuming {}: not a file or doesn't exist", filepath.display());
+            return false;
+        }
+        // PR-014: only a regular file that really lies in the consume folder. A link (or a path
+        // that leads out of the folder through one) would let the consumer read and later delete a
+        // file somewhere else.
+        if !is_consumable_file(&self.opts.directory, filepath) {
+            tracing::warn!(
+                target: "paperless.management.consumer",
+                "Not consuming {}: it is a link or lies outside the consumption directory",
+                filepath.display()
+            );
             return false;
         }
         let mut tag_ids = None;
@@ -388,6 +405,9 @@ impl FolderWatcher {
         let mut tracker = FileStabilityTracker::new(stability);
         let mut snapshot = if events.is_none() { self.snapshot() } else { BTreeMap::new() };
         let mut last_rescan = Instant::now();
+        // PR-208: size/time of each queued file. A queued path whose file looks different later was
+        // replaced by a new document (scanner reusing the name) and is tracked again.
+        let mut queued_stat: HashMap<PathBuf, Option<(SystemTime, u64)>> = queued.iter().map(|p| (p.clone(), stat(p))).collect();
         loop {
             if *stop.borrow() {
                 break;
@@ -431,25 +451,34 @@ impl FolderWatcher {
                 let path = absolute(&path);
                 if change == Change::Deleted {
                     queued.remove(&path);
+                    queued_stat.remove(&path);
                 }
                 if !path.is_file() {
                     continue;
                 }
                 if queued.contains(&path) {
-                    tracing::debug!(target: "paperless.management.consumer", "Ignoring event for queued file: {}", path.display());
-                    continue;
+                    if !replaced_since_queued(queued_stat.get(&path), stat(&path)) {
+                        tracing::debug!(target: "paperless.management.consumer", "Ignoring event for queued file: {}", path.display());
+                        continue;
+                    }
+                    tracing::info!(target: "paperless.management.consumer", "Queued file was replaced by a new one: {}", path.display());
+                    queued.remove(&path);
+                    queued_stat.remove(&path);
                 }
                 tracing::debug!(target: "paperless.management.consumer", "Event: {change:?} for {}", path.display());
                 tracker.track(&path, change);
             }
             for p in tracker.take_stable_files() {
+                let seen = stat(&p);
                 if self.consume_path(&p).await {
+                    queued_stat.insert(p.clone(), seen);
                     queued.insert(p);
                 }
             }
             let forced = events.as_mut().is_some_and(|e| std::mem::take(&mut e.needs_rescan));
             if forced || (!self.opts.rescan_interval.is_zero() && last_rescan.elapsed() >= self.opts.rescan_interval) {
                 self.rescan(&mut tracker, &mut queued);
+                queued_stat.retain(|p, _| queued.contains(p));
                 last_rescan = Instant::now();
             }
         }
@@ -481,6 +510,27 @@ impl FolderWatcher {
                 (absolute(&p), v)
             })
             .collect()
+    }
+}
+
+/// PR-014: `path` is a regular file itself (no symbolic link, junction or other special file)
+/// and its real location is inside `dir` (no link in the folders above it leads elsewhere).
+pub fn is_consumable_file(dir: &Path, path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    match (std::fs::canonicalize(dir), std::fs::canonicalize(path)) {
+        (Ok(d), Ok(f)) => f.starts_with(&d),
+        _ => false,
+    }
+}
+
+/// PR-208: whether the file at a queued path is another one than at queueing time (`queued` =
+/// its size/time then, `now` = current). Unknown state on either side: not replaced.
+fn replaced_since_queued(queued: Option<&Option<(SystemTime, u64)>>, now: Option<(SystemTime, u64)>) -> bool {
+    match (queued, now) {
+        (Some(Some(q)), Some(n)) => *q != n,
+        _ => false,
     }
 }
 
@@ -606,6 +656,63 @@ mod tests {
 
     fn filter() -> ConsumerFilter {
         ConsumerFilter::new(BTreeSet::from([".pdf".to_string(), ".txt".to_string()]), &[r"^ignore".into()], &["skipme".into()])
+    }
+
+    /// PR-014: only regular files inside the consume folder are taken.
+    #[test]
+    fn only_regular_files_inside_the_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let consume = t.path().join("consume");
+        std::fs::create_dir_all(consume.join("sub")).unwrap();
+        let inside = consume.join("sub").join("a.pdf");
+        std::fs::write(&inside, b"x").unwrap();
+        let outside = t.path().join("secret.pdf");
+        std::fs::write(&outside, b"x").unwrap();
+        assert!(is_consumable_file(&consume, &inside));
+        assert!(!is_consumable_file(&consume, &outside));
+        assert!(!is_consumable_file(&consume, &consume.join("sub")), "a folder is not a file");
+        assert!(!is_consumable_file(&consume, &consume.join("missing.pdf")));
+        assert!(!is_consumable_file(&consume, &consume.join("sub").join("..").join("..").join("secret.pdf")));
+    }
+
+    /// PR-014: a link in the consume folder (to a file outside or inside) is refused, also below a
+    /// linked folder.
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_consumable() {
+        let t = tempfile::tempdir().unwrap();
+        let consume = t.path().join("consume");
+        std::fs::create_dir_all(&consume).unwrap();
+        let outside_dir = t.path().join("elsewhere");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside = outside_dir.join("secret.pdf");
+        std::fs::write(&outside, b"x").unwrap();
+        let link = consume.join("scan.pdf");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(link.is_file(), "the plain check follows the link");
+        assert!(!is_consumable_file(&consume, &link));
+        let dir_link = consume.join("linked");
+        std::os::unix::fs::symlink(&outside_dir, &dir_link).unwrap();
+        assert!(!is_consumable_file(&consume, &dir_link.join("secret.pdf")));
+        let real = consume.join("real.pdf");
+        std::fs::write(&real, b"x").unwrap();
+        let inner_link = consume.join("alias.pdf");
+        std::os::unix::fs::symlink(&real, &inner_link).unwrap();
+        assert!(!is_consumable_file(&consume, &inner_link));
+        assert!(is_consumable_file(&consume, &real));
+    }
+
+    /// PR-208: a queued path counts as replaced only when both states are known and differ.
+    #[test]
+    fn replaced_file_is_detected() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000);
+        assert!(!replaced_since_queued(Some(&Some((t0, 10))), Some((t0, 10))));
+        assert!(replaced_since_queued(Some(&Some((t0, 10))), Some((t1, 10))));
+        assert!(replaced_since_queued(Some(&Some((t0, 10))), Some((t0, 11))));
+        assert!(!replaced_since_queued(Some(&None), Some((t0, 10))));
+        assert!(!replaced_since_queued(None, Some((t0, 10))));
+        assert!(!replaced_since_queued(Some(&Some((t0, 10))), None));
     }
 
     #[test]

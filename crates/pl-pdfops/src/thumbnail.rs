@@ -21,6 +21,8 @@ const FONT_SIZE: f32 = 20.0;
 const SPACING: f32 = 4.0;
 const MAX_CHARS: usize = 100_000;
 const FILE_SIZE_LIMIT: u64 = 50 * 1024 * 1024;
+/// Bytes read for the preview text (see `read_text_for_thumbnail`).
+const MAX_READ_BYTES: u64 = 4 * MAX_CHARS as u64 + 8;
 
 /// Loaded TrueType/OpenType font.
 pub struct ThumbnailFont {
@@ -50,7 +52,13 @@ pub fn read_text_for_thumbnail(path: &Path) -> Result<String> {
     if std::fs::metadata(path)?.len() > FILE_SIZE_LIMIT {
         return Ok("[File too large to preview]".into());
     }
-    let data = std::fs::read(path)?;
+    // Audit PR-429: read only what `MAX_CHARS` characters can need. A character takes at most
+    // 4 bytes (UTF-8; an invalid byte or a `\r\n` pair yields one character from fewer bytes), so
+    // `4 * MAX_CHARS` bytes always decode to at least `MAX_CHARS` characters; the few extra bytes
+    // keep a sequence cut at the end (one spurious U+FFFD) beyond the part that is kept.
+    use std::io::Read as _;
+    let mut data = Vec::new();
+    std::fs::File::open(path)?.take(MAX_READ_BYTES).read_to_end(&mut data)?;
     let s = String::from_utf8_lossy(&data);
     let s = s.replace("\r\n", "\n").replace('\r', "\n");
     Ok(s.chars().take(MAX_CHARS).collect())
@@ -164,5 +172,36 @@ mod tests {
         std::fs::write(&p, b"a\r\nb\rc\xffd").unwrap();
         assert_eq!(read_text_for_thumbnail(&p).unwrap(), "a\nb\nc\u{fffd}d");
         assert!(ThumbnailFont::load(&t.path().join("missing.ttf")).is_err());
+    }
+
+    /// The former implementation (whole file), kept as the reference for PR-429.
+    fn read_whole(data: &[u8]) -> String {
+        let s = String::from_utf8_lossy(data);
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        s.chars().take(MAX_CHARS).collect()
+    }
+
+    /// Audit PR-429: a bounded read gives the same text as reading the whole file, for every
+    /// character width, line ending and for invalid UTF-8.
+    #[test]
+    fn bounded_read_equals_full_read() {
+        let t = tempfile::tempdir().unwrap();
+        let units: [&[u8]; 7] = [b"a", "ä".as_bytes(), "€".as_bytes(), "😀".as_bytes(), b"\r\n", b"\xff", b"x\ry\n"];
+        for (i, unit) in units.iter().enumerate() {
+            // longer than the read limit in bytes and in characters
+            let n = (MAX_READ_BYTES as usize / unit.len()) + MAX_CHARS + 50;
+            let mut data = Vec::with_capacity(n * unit.len() + 1);
+            // odd offset so that multi-byte sequences straddle the cut
+            data.push(b'-');
+            for _ in 0..n {
+                data.extend_from_slice(unit);
+            }
+            assert!(data.len() as u64 > MAX_READ_BYTES);
+            let p = t.path().join(format!("{i}.txt"));
+            std::fs::write(&p, &data).unwrap();
+            let got = read_text_for_thumbnail(&p).unwrap();
+            assert_eq!(got.chars().count(), MAX_CHARS, "unit {i}");
+            assert!(got == read_whole(&data), "unit {i} differs from the full read");
+        }
     }
 }

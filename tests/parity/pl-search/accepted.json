@@ -8,7 +8,9 @@
       "case": "search.documents.more_like*",
       "kind": [
         "type"
-      ]
+      ],
+      "path": "\\$\\.(count|all|results)([.\\[].*)?",
+      "status": "same"
     }
   ]
 }

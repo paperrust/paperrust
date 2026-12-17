@@ -30,7 +30,9 @@ pub async fn apply_ordering<D: FilterDb>(q: &mut SelectStatement, ordering: Opti
 
 pub use pl_core::QueryParams;            // QueryDict-Semantik (get = letzter Wert)
 pub use pl_authz::User;
-pub struct FilterContext { tz: chrono_tz::Tz, now: DateTime<Utc>, date_parser_languages: Option<Vec<String>> }
+pub struct FilterContext { tz: chrono_tz::Tz, now: DateTime<Utc>, date_parser_languages: Option<Vec<String>>,
+                           viewer: Option<Viewer> }   // Viewer { user_id, subjects, visible_documents }
+impl FilterContext { fn new(tz) -> Self; fn for_user(tz, &User) -> Self }
 pub trait FilterDb { … }                 // implementiert für sqlx::PgPool; in Tests als Mock
 pub enum FilterError { Validation(Value) /*400*/, Internal(String) /*500*/, Db(sqlx::Error) }
 impl From<FilterError> for pl_core::ApiError   // `?` in Handlern
@@ -40,7 +42,10 @@ impl IntoResponse for FilterError
 Abweichung von der Skizze in `ARCHITECTURE.md`: beide Funktionen sind `async` und erhalten zusätzlich
 `ctx` (Zeitzone, Referenzzeit, `PAPERLESS_DATE_PARSER_LANGUAGES`) und `db`, weil upstream beim Filtern
 Custom-Field-Definitionen und Dokumentlink-Rückverweise aus der DB liest. `FilterContext::new(tz)` setzt
-`now = Utc::now()` und `date_parser_languages = None`.
+`now = Utc::now()`, `date_parser_languages` aus `PAPERLESS_DATE_PARSER_LANGUAGES` (`pl_core::config::var`,
+Audit PR-108) und `viewer = None` (keine Einschränkung für Dokumentlink- und Ordnerfilter: Superuser,
+Systemkontext wie Workflow-Trigger). Anfragen eines Nutzers verwenden `FilterContext::for_user(tz, &user)`
+(Known differences 11).
 
 ### Verwendung durch `pl-documents`
 
@@ -195,8 +200,10 @@ op    := [<datumsteil>"__"]<operator>
   (`week_day` = `DOW + 1`). Dokumentlink `contains [ids]`: Rückverweise der genannten Dokumente
   (`FilterDb::doc_link_instances`), Schnittmenge → `doc.id IN (…)`; fehlt ein Rückverweis → keine Treffer;
   `contains []` → Feld vorhanden und `value_document_ids IS NOT NULL`.
-* 500 wie upstream bei: Operator eines logischen Ausdrucks kein String, Feldschlüssel Liste/Dict,
-  `<teil>__exists`, nicht endlicher Geldbetrag (`-inf`), `select` ohne `extra_data`.
+* 500 wie upstream nur noch bei kaputten Felddaten (`select` ohne `extra_data`/`select_options`). Vom Client
+  bestimmbare Fälle sind 400 (Audit PR-109, Known differences 12): Operator eines logischen Ausdrucks kein
+  String, Feldschlüssel Liste/Dict, `<teil>__exists`, nicht endlicher Geldbetrag (`-inf`), zu große Ganzzahl
+  für ein Float-Feld.
   Jahr außerhalb 1..9999: **400** `{"custom_field_query": ["Ensure this value is between 1 and 9999."]}`
   (upstream 500, Known differences).
 
@@ -253,9 +260,11 @@ Seite + Zählung in einem Scan, `pl_core::pagination::fetch_page_windowed`).
 * Alle Filter schränken nur ein; die Sichtbarkeit setzt `pl-documents` danach (`PermittedObjectsFilter`).
 * `has_duplicates` zählt nur Duplikate, die der Nutzer mit `view_document` sieht (`pl_authz::objects::permitted_document_ids(user, include_deleted=true)`).
 * `owner__id`, `owner__id__none`, `shared_by__id` filtern nur sichtbare Dokumente weiter.
-* Hinweis (upstream-treu, nicht verändert): `custom_field_query` mit Dokumentlink `contains [x]` liest die
-  Verweise von Dokument `x` unabhängig davon, ob der Nutzer `x` sehen darf. Das Ergebnis enthält nur
-  sichtbare Dokumente, verrät aber, welche sichtbaren Dokumente `x` verlinkt. Für das Audit vermerkt.
+* `custom_field_query` mit Dokumentlink `contains [x]` (Audit PR-106, 2026-11-29, Abweichung von upstream):
+  mit einem Aufrufer im Kontext (`FilterContext::for_user`) werden nur Rückverweise von Dokumenten gelesen,
+  die der Aufrufer sehen darf (`FilterDb::doc_link_instances_visible`, gleiche eine Abfrage mit
+  `document_id IN (permitted_document_ids)`). Ein fremdes `x` verhält sich wie ein nicht vorhandenes (keine
+  Treffer). upstream liest die Verweise von `x` ohne Rechteprüfung.
 
 ## Known differences
 
@@ -302,7 +311,7 @@ Seite + Zählung in einem Scan, `pl_core::pagination::fetch_page_windowed`).
    * `custom_field_query` mit `year__*`/`iso_year__*` außerhalb 1..9999 → 400
      `{"custom_field_query": ["Ensure this value is between 1 and 9999."]}`.
    upstream: Django `ValueError`/`FieldError` → 500. Der Differenztest gegen Django zählt diese Fälle
-   jetzt als „verschieden“ (500 vs. 400). Andere 500-Fälle oben (Operator kein String usw.) bleiben.
+   jetzt als „verschieden“ (500 vs. 400). Die weiteren Fälle (Operator kein String usw.) siehe 12.
 10. **Ordner-Filter (nur PaperRust, 2026-11-22):** `folder__id`, `folder__id__in`, `folder__id__tree`,
     `folder__isnull` (Ordneransicht, docs/contract/pl-api-v2.md „Ordner“). Kennt paperless-ngx nicht – dort
     werden die Parameter ignoriert (ganze Liste), hier filtern sie. Sie stehen **nach** allen upstream-Filtern,
@@ -310,6 +319,35 @@ Seite + Zählung in einem Scan, `pl_core::pagination::fetch_page_windowed`).
     („Enter a number.“) bzw. `BaseInFilter`/`BooleanWidget`. AST `Pred::Folder(FolderCond::{In,Tree,Any})`,
     SQL `sql::folder_exists` (`EXISTS` auf `paperrust_document_folder`, `Tree` mit rekursivem CTE über
     `paperrust_folder`). Ohne PaperRust-Migrationen fehlt die Tabelle → 500, nur wenn der Parameter benutzt wird.
+11. **Folder filters only count visible folders** (audit PR-342, v1 part, 2026-11-29): with a caller in the
+    context (`FilterContext::for_user`, not for superusers) the folder predicates are wrapped in
+    `FolderCond::Scoped { cond, user_id, subjects }` (pl-domain). `sql::folder_exists` then requires that the
+    caller may see the folder (`sql::folder_visible_sql`: owner, folder without owner, or a share with the view
+    bit in `paperrust_folder_grant` for the user or one of the groups – the rule of
+    `pl_api_v2::folders::Access::cond`): `folder__id`/`folder__id__in` match nothing for a hidden folder;
+    `folder__isnull=true` ("Unsorted") also lists documents whose folder the caller cannot see (consistent with
+    the serializer field `folder: null`); `folder__id__tree` neither starts at nor walks through a hidden
+    folder. The scope travels inside the predicate, so `pl_store::docsql` needs no change. Values are bound
+    (user id, subjects as one CSV parameter). Cost: one primary key lookup on `paperrust_folder` per candidate
+    row of the folder filter, only for non-superusers and only when a folder filter is used.
+12. **400 instead of 500 for client mistakes in `custom_field_query` and `shared_by__id`** (audit PR-109,
+    2026-11-29; same spirit as 9):
+    * logical operator that is not a string (`[5, […]]`) → `{"custom_field_query": {"0": ["Invalid logical operator 5"]}}`;
+    * list/dict as field key → `{"custom_field_query": {"0": ["['a'] is not a valid custom field."]}}`;
+    * `<part>__exists` on a date field → `{"custom_field_query": {"1": ["date does not support query expr 'year__exists'."]}}`;
+    * non-finite amount (`-inf`, `Infinity`, `NaN`) and an integer too large for a float field →
+      `{"custom_field_query": {"2": ["A valid number is required."]}}`;
+    * `shared_by__id=abc` / empty → `{"shared_by__id": ["Enter a number."]}`.
+    upstream: unhandled `AttributeError`/`TypeError`/`FieldError`/`ValidationError`/`OverflowError`/`ValueError` → 500.
+    The differential tests against Django count these as "different" (500 vs. 400).
+13. **Bounded document link queries** (audit PR-107, 2026-11-29): a document link value (`contains`, `exact`)
+    takes at most `DOC_LINK_MAX_IDS` = 500 ids (`{"custom_field_query": {"2": ["Ensure this field has no more
+    than 500 elements."]}}`); the back references read for one `contains` atom are bounded by
+    `DOC_LINK_MAX_BACKREFS` = 100 000 linked ids (`{"custom_field_query": ["Too many linked documents for a
+    document link query (more than 100000)."]}`). Deduplication and intersection use hash sets (linear work).
+    upstream has no limit.
+14. **One calibration per database** (audit PR-110): concurrent first text searches share one run of the
+    `UPPER` calibration (`db::fold_once`); a failed run is not cached and the next request tries again.
 
 ## Tests
 

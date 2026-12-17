@@ -26,7 +26,10 @@ PG_DB_NAME="paperless" PG_DB_USER="paperless" setup_postgresql_db
 fetch_and_deploy_gh_release "paperrust" "paperrust/paperrust" "prebuild" "latest" "/opt/paperrust" "PaperRust-*-linux-x86_64.tar.gz"
 
 msg_info "Configuring PaperRust"
+useradd --system --user-group --home-dir /opt/paperrust_data --no-create-home --shell /usr/sbin/nologin paperrust
 mkdir -p /opt/paperrust_data/{consume,data,media,export}
+chown -R paperrust:paperrust /opt/paperrust_data
+chmod 750 /opt/paperrust_data
 cat <<EOF >/etc/paperrust.conf
 PAPERRUST_DBENGINE=postgresql
 PAPERRUST_DBHOST=localhost
@@ -46,15 +49,16 @@ PAPERRUST_ROUTES=/opt/paperrust/routes.toml
 PAPERRUST_PDFIUM_PATH=/opt/paperrust/pdfium/libpdfium.so
 PAPERRUST_TESSERACT_PATH=/usr/bin/tesseract
 EOF
-chmod 600 /etc/paperrust.conf
+chown root:paperrust /etc/paperrust.conf
+chmod 640 /etc/paperrust.conf
 msg_ok "Configured PaperRust"
 
 msg_info "Setting up PaperRust Database"
 ADMIN_PASS=$(random_password)
 cd /opt/paperrust
-$STD /opt/paperrust/paperrust manage migrate
-PAPERRUST_ADMIN_USER=admin PAPERRUST_ADMIN_PASSWORD="$ADMIN_PASS" $STD /opt/paperrust/paperrust manage manage_superuser
-$STD /opt/paperrust/paperrust manage document_index reindex
+$STD runuser -u paperrust -- /opt/paperrust/paperrust manage migrate
+PAPERRUST_ADMIN_USER=admin PAPERRUST_ADMIN_PASSWORD="$ADMIN_PASS" $STD runuser -u paperrust -- /opt/paperrust/paperrust manage manage_superuser
+$STD runuser -u paperrust -- /opt/paperrust/paperrust manage document_index reindex
 cat <<EOF >>~/paperrust.creds
 
 PaperRust WebUI User: admin
@@ -71,7 +75,9 @@ Wants=postgresql.service
 
 [Service]
 Type=simple
-User=root
+User=paperrust
+Group=paperrust
+NoNewPrivileges=true
 WorkingDirectory=/opt/paperrust
 EnvironmentFile=/etc/paperrust.conf
 Environment=PAPERRUST_RESTART_SUPERVISED=1

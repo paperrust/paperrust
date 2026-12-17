@@ -125,13 +125,19 @@ paperrust manage document_exporter ZIEL [-c] [-cj] [-d] [-f] [-na] [-nt] [-p] [-
 | `-na`, `-nt` | ohne Archivdateien bzw. ohne Vorschaubilder |
 | `-p`, `--use-folder-prefix` | Unterordner `originals/`, `archive/`, `thumbnails/`, `json/` |
 | `-sm`, `--split-manifest` | ein Manifest je Dokument |
-| `-z`, `--zip`, `-zn` | als ZIP (Standardname `export-<Datum>`) |
+| `-z`, `--zip` | als eine ZIP-Datei im Zielordner statt als Ordner (Standardname `export-<Datum>.zip`) |
+| `-zn NAME`, `--zip-name NAME` | Name der ZIP-Datei (ohne Endung). Wirkt **nur zusammen mit `-z`**; allein schaltet es den ZIP-Export nicht ein. |
 | `--data-only` | nur Datenbankinhalt, keine Dateien |
 | `--passphrase` | Mail-Passwörter und Tokens verschlüsseln (ohne: Klartext, mit Hinweis) |
 
 Der Export läuft in einer lesenden Transaktion (`REPEATABLE READ`) und ist mit paperless-ngx v3.4.2
 austauschbar. ZIP-Kompression wie bei paperless-ngx wählbar (`--zip-compression`, auch bzip2, lzma,
 zstd). Abweichung: `--zip-name` muss ein reiner Dateiname sein.
+
+```
+paperrust manage document_exporter ../export -z               # ../export/export-<Datum>.zip
+paperrust manage document_exporter ../export -z -zn sicherung # ../export/sicherung.zip
+```
 
 <a id="importer"></a>
 
@@ -142,8 +148,13 @@ paperrust manage document_importer QUELLE [--data-only] [--passphrase PASS] [--b
 ```
 
 `QUELLE` ist ein Exportordner oder ein ZIP. Ziel sollte eine frische Installation sein (leere DB
-nach `paperrust manage migrate`). Der Import läuft in **einer** Transaktion, danach werden die
-Dateien kopiert und der Suchindex neu aufgebaut. PaperRust prüft dabei streng:
+nach `paperrust manage migrate`). Der Import läuft in **einer** Transaktion: erst die Datenbank,
+dann – noch **vor** dem Abschluss der Transaktion – die Dateien, erst danach wird verbucht (Commit)
+und zuletzt der Suchindex neu aufgebaut. Schlägt das Kopieren oder das Verbuchen fehl, wird die
+Datenbank zurückgerollt und PaperRust entfernt die in diesem Lauf kopierten Dateien wieder; es
+bleiben also keine Dokumente ohne Dateien zurück (paperless-ngx verbucht zuerst und kopiert danach).
+Bricht erst der Indexaufbau ab, sind Daten und Dateien schon da – dann genügt
+`paperrust manage document_index reindex`. PaperRust prüft beim Import streng:
 Dateinamen im Manifest müssen relativ und innerhalb der Medienordner bleiben, verwiesene Dateien
 innerhalb des Importordners; ZIPs werden höchstens bis `PAPERRUST_IMPORT_MAX_UNZIPPED_BYTES`
 entpackt (Standard 1 GiB + 100 × Archivgröße). Siehe [Sicherheit](security.md).

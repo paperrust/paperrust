@@ -33,18 +33,37 @@ fn parse_limit(s: Option<&String>) -> V2Result<i64> {
 // ------------------------------------------------------------------------------ server, me
 
 pub async fn server(v2: V2, OptCaller(p): OptCaller) -> V2Result<Response> {
+    let mut has_feed = v2.feed.is_some();
+    let mut meta = None;
+    if p.is_some()
+        && let Some(f) = &v2.feed
+    {
+        match f.meta().await {
+            Ok(m) => meta = Some(m),
+            // PR-166: the feed exists but capture is switched off (or not installed): do not advertise
+            // it; the client then reconciles in full instead of running into a 503 on `/sync/changes`.
+            Err(DomainError::NotInstalled(_)) => has_feed = false,
+            Err(e) => return Err(V2Error(e)),
+        }
+    }
+    Ok(json(&server_body(p.is_some(), has_feed, meta.as_ref())))
+}
+
+/// Body of `GET /server`. `meta` is only read for a signed-in caller; without it (no feed attached,
+/// or capture disabled) the three feed fields are `null`.
+fn server_body(authenticated: bool, has_feed: bool, meta: Option<&pl_domain::repo::FeedMeta>) -> Value {
     let mut features = vec!["device_tokens", "files_range", "documents_query"];
-    if v2.feed.is_some() {
+    if has_feed {
         features.push("sync");
     }
     let mut body = json!({ "product": "paperrust", "api": 2, "features": features });
-    if p.is_some() {
+    if authenticated {
         body["version"] = json!(pl_core::brand::PAPERRUST_VERSION);
-        match &v2.feed {
-            Some(f) => {
-                let m = f.meta().await?;
+        match meta {
+            Some(m) => {
                 body["server_uuid"] = json!(m.server_uuid);
-                body["min_cursor"] = json!(pl_domain::repo::format_feed_cursor(m.min_cursor));
+                // PR-007: bound to this instance like the cursors of `/sync/changes`
+                body["min_cursor"] = json!(pl_domain::repo::format_feed_cursor_for(&m.server_uuid, m.min_cursor));
                 body["perm_epoch"] = json!(m.perm_epoch);
             }
             None => {
@@ -54,7 +73,7 @@ pub async fn server(v2: V2, OptCaller(p): OptCaller) -> V2Result<Response> {
             }
         }
     }
-    Ok(json(&body))
+    body
 }
 
 pub async fn me(v2: V2, Caller(p): Caller) -> V2Result<Response> {
@@ -221,4 +240,25 @@ pub async fn file(
 
 pub async fn not_found() -> Response {
     V2Error(DomainError::NotFound).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-166: a feed whose capture is disabled is not advertised; PR-007: `min_cursor` carries the instance.
+    #[test]
+    fn server_body_reflects_the_feed_state() {
+        let meta = pl_domain::repo::FeedMeta { server_uuid: "3f2b8c1e-9d4a-4c55-8a10-000000000001".into(), perm_epoch: 4, min_cursor: 7, last_seq: 9 };
+        let on = server_body(true, true, Some(&meta));
+        assert!(on["features"].as_array().unwrap().contains(&json!("sync")));
+        assert_eq!(on["min_cursor"], "c2.3f2b8c1e9d4a.7");
+        assert_eq!(on["perm_epoch"], 4);
+        let off = server_body(true, false, None);
+        assert!(!off["features"].as_array().unwrap().contains(&json!("sync")));
+        assert!(off["server_uuid"].is_null() && off["min_cursor"].is_null() && off["perm_epoch"].is_null());
+        // anonymous: no version, no feed data
+        let anon = server_body(false, true, None);
+        assert!(anon.get("version").is_none() && anon.get("server_uuid").is_none());
+    }
 }

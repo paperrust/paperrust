@@ -94,7 +94,7 @@ pub async fn validate_group_pks(
                 .from(a("auth_group"))
                 .and_where(Expr::col(a("id")).eq(pk))
                 .build_sqlx(PostgresQueryBuilder);
-            sqlx::query_with(&sql, values).fetch_optional(db).await?.is_some()
+            sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await?.is_some()
         } else {
             false
         };
@@ -160,7 +160,7 @@ pub async fn validate_permission_codenames(
             .and_where(Expr::col((a("django_content_type"), a("app_label"))).ne("admin"))
             .limit(2)
             .build_sqlx(PostgresQueryBuilder);
-        let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+        let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
         match rows.len() {
             0 => {
                 errs.add(field, format!("Object with codename={codename} does not exist."));

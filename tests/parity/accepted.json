@@ -21,7 +21,11 @@
         "missing",
         "extra",
         "value"
-      ]
+      ],
+      "path": "\\$status|\\$\\.\\w+(\\[\\d+\\])?",
+      "status": {
+        "b": 429
+      }
     },
     {
       "name": "statistics-asn-filtered",
@@ -44,7 +48,9 @@
         "length",
         "missing",
         "extra"
-      ]
+      ],
+      "path": "\\$\\.(count|all|results)([.\\[].*)?",
+      "status": "same"
     },
     {
       "name": "bulk-download-windows-unlink",
@@ -59,7 +65,11 @@
         "value",
         "type",
         "length"
-      ]
+      ],
+      "status": {
+        "a": 500,
+        "b": 200
+      }
     },
     {
       "name": "webhook-allowed-schemes-set-order",
@@ -106,14 +116,27 @@
       "target": "b"
     },
     {
-      "name": "tag-tree-audit-django-process-artifact",
-      "reason": "Django-Prozessartefakt nach DB-Reset zwischen den Faellen: im Audit fehlen tn_level/tn_order/tn_ancestors nach dem Baum-Update (bei frisch gestartetem Django identisch, Analyse W11). Rust-Werte sind die korrekten.",
-      "ref": "docs/contract/pl-objects.md",
+      "name": "tag-tree-audit-reference-gap-level",
+      "reason": "Audit-Eintrag nach dem Baum-Update: die Referenz (Django v3.4.2) traegt fuer tn_level einen anderen neuen Wert ein als PaperRust. Die fruehere Erklaerung 'Django-Prozessartefakt, bei frisch gestartetem Django identisch' ist widerlegt (docs/RELEASE-CHECK.md: Unterschied tritt auch direkt nach einem Neustart auf); die Ursache auf der Referenzseite ist offen. Akzeptiert wird deshalb nur der fachlich erwartete PaperRust-Wert: der Tag w2-tag liegt in diesem Fall auf Ebene 2. Jeder andere Wert von B gilt als verschieden.",
+      "ref": "docs/RELEASE-CHECK.md",
       "case": "w2.obj.create.state@*",
       "kind": [
         "value"
       ],
-      "path": "(step\\d+:)?\\$\\[0\\]\\.changes\\.tn_(level|order|ancestors_pks|ancestors_count)\\[1\\]",
+      "path": "(step\\d+:)?\\$\\[0\\]\\.changes\\.tn_level\\[1\\]",
+      "b": 2,
+      "target": "b"
+    },
+    {
+      "name": "tag-tree-audit-reference-gap-order",
+      "reason": "Wie tag-tree-audit-reference-gap-level, fuer tn_order: fachlich erwarteter PaperRust-Wert in diesem Fall ist 15 (docs/RELEASE-CHECK.md). Jeder andere Wert von B gilt als verschieden. Fuer tn_ancestors_pks/tn_ancestors_count gibt es keine belegte Erwartung; Unterschiede dort werden nicht mehr akzeptiert.",
+      "ref": "docs/RELEASE-CHECK.md",
+      "case": "w2.obj.create.state@*",
+      "kind": [
+        "value"
+      ],
+      "path": "(step\\d+:)?\\$\\[0\\]\\.changes\\.tn_order\\[1\\]",
+      "b": 15,
       "target": "b"
     },
     {

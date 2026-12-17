@@ -21,7 +21,27 @@ die() { echo "[static] FEHLER: $*" >&2; exit 1; }
 SRC="${UPSTREAM_DIR:-$REPO/upstream}/src/documents/static"
 [[ -f "$SRC/base.css" ]] || die "$SRC fehlt (git submodule update --init)"
 
-rm -rf "$OUT"; mkdir -p "$OUT/paperless/img"
+# The target is emptied before the build. Only a folder this script manages may be emptied: one that
+# carries the marker written below, an empty/missing one, or the documented default results/static of
+# an earlier run (recognised by base.css). Anything else is refused untouched.
+MARK=".paperrust-static"
+[[ -n "$OUT" ]] || die "leeres Ziel"
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd -P)"
+REPO_REAL="$(cd "$REPO" && pwd -P)"
+case "$REPO_REAL/" in "$OUT"/*) die "Ziel $OUT enthält das Repository – abgelehnt" ;; esac
+[[ "$OUT" == "/" || "$OUT" == "$HOME" ]] && die "Ziel $OUT abgelehnt"
+if [[ -n "$(ls -A "$OUT")" && ! -f "$OUT/$MARK" ]]; then
+  if [[ "$OUT" == "$REPO_REAL/results/static" && -f "$OUT/base.css" ]]; then
+    log "übernehme $OUT aus einem früheren Lauf (ohne Marker)"
+  else
+    die "$OUT ist nicht leer und wurde nicht von build-static.sh angelegt ($MARK fehlt) – anderes Ziel wählen oder den Ordner selbst leeren"
+  fi
+fi
+# Empty the managed folder (including dot files), keep the folder itself.
+find "$OUT" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+printf 'managed by scripts/build-static.sh - emptied on every run\n' >"$OUT/$MARK"
+mkdir -p "$OUT/paperless/img"
 cp "$SRC/"* "$OUT/"
 cp "$HERE/static-assets/favicon.ico" "$OUT/paperless/img/favicon.ico"
 # upstream green → PaperRust rust (docs/BRANDING.md)

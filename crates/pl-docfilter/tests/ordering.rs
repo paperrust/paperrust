@@ -44,7 +44,7 @@ fn plain_ordering_fields() {
 }
 
 fn db_with(data_type: &str, extra: Option<serde_json::Value>) -> MockDb {
-    MockDb { fields: vec![CustomFieldDef { id: 5, name: "cf".into(), data_type: data_type.into(), extra_data: extra }], links: vec![] }
+    MockDb { fields: vec![CustomFieldDef { id: 5, name: "cf".into(), data_type: data_type.into(), extra_data: extra }], links: vec![], hidden_docs: vec![] }
 }
 
 #[test]

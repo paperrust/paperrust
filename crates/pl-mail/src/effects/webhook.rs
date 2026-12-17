@@ -50,6 +50,23 @@ impl WebhookSettings {
     }
 }
 
+/// Largest document that is attached to a webhook. The file is held in memory and, base64
+/// encoded, in the queue entry; without a limit one large document could take the worker down.
+pub const MAX_WEBHOOK_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The target of a webhook for log lines and task results: scheme, host and port only. Path,
+/// query and user info often carry access keys (`…/hooks/<secret>`, `?token=…`) and stay out.
+pub fn log_target(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(h), Some(p)) => format!("{}://{h}:{p}", u.scheme()),
+            (Some(h), None) => format!("{}://{h}", u.scheme()),
+            (None, _) => "<url without host>".into(),
+        },
+        Err(_) => "<invalid url>".into(),
+    }
+}
+
 /// Webhook error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebhookError {
@@ -263,6 +280,11 @@ fn hex16() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Value of [`crate::loopguard::WEBHOOK_HOP_HEADER`]. Incoming requests do not carry their hop
+/// count into the workflows yet, so every webhook the server sends is hop 1 (contract, Known
+/// differences).
+pub const WEBHOOK_HOP_VALUE: &str = "1";
+
 /// `send_webhook(url, data, headers, files, as_json=…)` – one attempt.
 pub async fn send_webhook(req: &WebhookRequest, s: &WebhookSettings) -> Result<u16, WebhookError> {
     let target = match validate_outbound_url(&req.url, s) {
@@ -274,8 +296,8 @@ pub async fn send_webhook(req: &WebhookRequest, s: &WebhookSettings) -> Result<u
     };
     let r = send_pinned(req, &target, s).await;
     match &r {
-        Ok(_) => tracing::info!(target: "paperless.workflows.webhooks", "Webhook sent to {}", req.url),
-        Err(e) => tracing::error!(target: "paperless.workflows.webhooks", "Failed attempt sending webhook to {}: {e}", req.url),
+        Ok(_) => tracing::info!(target: "paperless.workflows.webhooks", "Webhook sent to {}", log_target(&req.url)),
+        Err(e) => tracing::error!(target: "paperless.workflows.webhooks", "Failed attempt sending webhook to {}: {e}", log_target(&req.url)),
     }
     r
 }
@@ -294,11 +316,13 @@ async fn send_pinned(req: &WebhookRequest, target: &Target, s: &WebhookSettings)
     let (ct, body) = encode_body(req);
     let mut rb = client.post(target.url.clone());
     for (k, v) in &req.headers {
-        if k.eq_ignore_ascii_case("host") {
+        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case(crate::loopguard::WEBHOOK_HOP_HEADER) {
             continue;
         }
         rb = rb.header(k.as_str(), v.as_str());
     }
+    // Loop protection (audit 2026-12 B): hop counter, always set by the server (first hop = 1).
+    rb = rb.header(crate::loopguard::WEBHOOK_HOP_HEADER, WEBHOOK_HOP_VALUE);
     if let Some(ct) = ct {
         rb = rb.header(reqwest::header::CONTENT_TYPE, ct);
     }
@@ -318,7 +342,8 @@ pub async fn send_webhook_task(s: Arc<WebhookSettings>, ctx: pl_queue::TaskConte
     match send_webhook(&req, &s).await {
         Ok(_) => Ok(Value::Null),
         Err(WebhookError::Status(code)) => {
-            Err(pl_queue::TaskError::autoretry("HTTPStatusError", format!("Server error '{code}' for url '{}'", req.url)))
+            // the task result is stored and shown in the UI: target without path/query (keys)
+            Err(pl_queue::TaskError::autoretry("HTTPStatusError", format!("Server error '{code}' for url '{}'", log_target(&req.url))))
         }
         Err(WebhookError::Blocked(m)) => Err(pl_queue::TaskError::fail("ValueError", m)),
         // tests/chaos C4: target unreachable (network gone, receiver restarting) → retry with the same
@@ -396,6 +421,19 @@ mod tests {
         assert!(validate_outbound_url("https://example.org/x", &s2).is_ok());
     }
 
+    /// PR-350: keys in path, query or user info never reach a log line.
+    #[test]
+    fn log_target_hides_secrets() {
+        assert_eq!(log_target("https://hooks.example.org/services/T0/B0/s3cr3t?token=abc#f"), "https://hooks.example.org");
+        assert_eq!(log_target("http://user:pass@example.org:8080/x"), "http://example.org:8080");
+        assert_eq!(log_target("http://[::1]:9/key"), "http://[::1]:9");
+        assert_eq!(log_target("not a url with s3cr3t"), "<invalid url>");
+        for u in ["https://hooks.example.org/services/s3cr3t?token=abc", "http://user:pass@example.org/x"] {
+            let t = log_target(u);
+            assert!(!t.contains("s3cr3t") && !t.contains("abc") && !t.contains("pass") && !t.contains("user"), "{t}");
+        }
+    }
+
     #[tokio::test]
     async fn internal_addresses_blocked() {
         let s = settings();
@@ -413,6 +451,35 @@ mod tests {
         }
         let t = validate_outbound_url("http://127.0.0.1:9/", &s).unwrap();
         assert!(pin(&t, true).await.is_ok());
+    }
+
+    /// Audit 2026-12 B: every webhook carries the hop header set by the server; a value the
+    /// workflow author put into the headers is replaced.
+    #[tokio::test]
+    async fn webhook_carries_hop_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+        });
+        let mut s = settings();
+        s.allow_internal = true;
+        let req = WebhookRequest {
+            url: format!("http://127.0.0.1:{port}/hook"),
+            data: json!({}),
+            headers: vec![("X-PaperRust-Webhook-Hop".into(), "0".into())],
+            file: None,
+            as_json: false,
+        };
+        assert_eq!(send_webhook(&req, &s).await, Ok(200));
+        let head = server.await.unwrap();
+        assert!(head.contains("x-paperrust-webhook-hop: 1\r\n"), "{head}");
+        assert!(!head.contains("x-paperrust-webhook-hop: 0"), "{head}");
     }
 
     #[test]

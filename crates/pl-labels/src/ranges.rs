@@ -252,12 +252,12 @@ pub async fn set_config(db: &mut PgConnection, c: &RangeConfig) -> Result<()> {
 }
 
 pub async fn list(db: &mut PgConnection) -> Result<Vec<RangeStatus>> {
-    let rows = sqlx::query(&format!("{SELECT} ORDER BY r.first_asn, r.id")).fetch_all(&mut *db).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(&*format!("{SELECT} ORDER BY r.first_asn, r.id"))).fetch_all(&mut *db).await?;
     rows.iter().map(status_of).collect()
 }
 
 pub async fn get(db: &mut PgConnection, id: i64) -> Result<Option<RangeStatus>> {
-    let row = sqlx::query(&format!("{SELECT} WHERE r.id = $1")).bind(id).fetch_optional(&mut *db).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(&*format!("{SELECT} WHERE r.id = $1"))).bind(id).fetch_optional(&mut *db).await?;
     row.as_ref().map(status_of).transpose()
 }
 
@@ -265,18 +265,48 @@ async fn all_plain(db: &mut PgConnection) -> Result<Vec<AsnRange>> {
     Ok(list(db).await?.into_iter().map(|s| s.range).collect())
 }
 
+/// What [`save_locked`] writes: a full input, or a partial change merged with the stored row.
+enum Change<'a> {
+    Full(&'a RangeInput),
+    Patch(RangePatch),
+}
+
 /// Creates (`id = None`) or replaces (`id = Some`) – check and write in one transaction under
 /// the advisory lock. `Ok(None)` = `id` does not exist.
 pub async fn save(db: &mut PgConnection, id: Option<i64>, input: &RangeInput) -> Result<Option<RangeStatus>> {
+    save_locked(db, id, Change::Full(input)).await
+}
+
+/// Partial change of range `id` (audit PR-040): the stored row is read and merged with `patch`
+/// **inside** the locked transaction, so two parallel patches of different properties both
+/// survive (a merge done by the caller before the lock would write back stale values).
+/// `Ok(None)` = `id` does not exist.
+pub async fn patch(db: &mut PgConnection, id: i64, patch: RangePatch) -> Result<Option<RangeStatus>> {
+    save_locked(db, Some(id), Change::Patch(patch)).await
+}
+
+async fn save_locked(db: &mut PgConnection, id: Option<i64>, change: Change<'_>) -> Result<Option<RangeStatus>> {
     let mut tx = sqlx::Connection::begin(&mut *db).await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(LOCK_KEY).execute(&mut *tx).await?;
     let others = all_plain(&mut tx).await?;
-    if let Some(id) = id
-        && !others.iter().any(|o| o.id == id)
-    {
+    let current = id.and_then(|id| others.iter().find(|o| o.id == id));
+    if id.is_some() && current.is_none() {
         tx.rollback().await?;
         return Ok(None);
     }
+    let merged;
+    let input: &RangeInput = match (change, current) {
+        (Change::Full(i), _) => i,
+        (Change::Patch(p), Some(cur)) => {
+            merged = p.merge(cur);
+            &merged
+        }
+        // a patch always has an id (checked above)
+        (Change::Patch(_), None) => {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+    };
     let v = validate(input, &others, id)?;
     let new_id: i64 = match id {
         None => {
@@ -363,22 +393,29 @@ pub fn should_write(existing: Option<&str>, t: &LocationTarget) -> bool {
     }
 }
 
+const LOCATION_FIELD_SELECT: &str = "SELECT id, data_type FROM documents_customfield WHERE name = $1 ORDER BY id LIMIT 1";
+
 /// Id of the user field `name` of type text; creates it if missing. `None` if the name exists
 /// with another type (then the hook sets nothing).
 pub async fn ensure_location_field(db: &mut PgConnection, name: &str) -> Result<Option<i64>> {
-    let row: Option<(i32, String)> = sqlx::query_as("SELECT id, data_type FROM documents_customfield WHERE name = $1 ORDER BY id LIMIT 1")
-        .bind(name)
-        .fetch_optional(&mut *db)
-        .await?;
+    let row: Option<(i32, String)> = sqlx::query_as(LOCATION_FIELD_SELECT).bind(name).fetch_optional(&mut *db).await?;
     if let Some((id, ty)) = row {
         return Ok((ty == "string").then_some(i64::from(id)));
     }
-    let id: i32 =
-        sqlx::query_scalar("INSERT INTO documents_customfield (created, name, data_type) VALUES (now(), $1, 'string') RETURNING id")
-            .bind(name)
-            .fetch_one(&mut *db)
-            .await?;
-    Ok(Some(i64::from(id)))
+    // Audit PR-039: two parallel imports can both miss the field above. `ON CONFLICT DO NOTHING`
+    // waits for the concurrent insert (unique name, `documents_customfield_unique_name`) instead of
+    // failing with a unique violation; the loser then reads the winner's committed row.
+    let id: Option<i32> = sqlx::query_scalar(
+        "INSERT INTO documents_customfield (created, name, data_type) VALUES (now(), $1, 'string') ON CONFLICT DO NOTHING RETURNING id",
+    )
+    .bind(name)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some(id) = id {
+        return Ok(Some(i64::from(id)));
+    }
+    let row: Option<(i32, String)> = sqlx::query_as(LOCATION_FIELD_SELECT).bind(name).fetch_optional(&mut *db).await?;
+    Ok(row.and_then(|(id, ty)| (ty == "string").then_some(i64::from(id))))
 }
 
 /// Current (non-deleted) value of the field on the document: `None` = no instance,
@@ -426,6 +463,19 @@ mod tests {
             Err(LabelError::Invalid(f, _)) => f,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Audit PR-040: `patch` merges with the row read under the lock. Two patches of different
+    /// properties, applied one after the other to the then-current row, both survive.
+    #[test]
+    fn patches_of_different_fields_both_survive() {
+        let cur = r(1, "A", 1, 100, "shelf 1");
+        let p1 = RangePatch { location: Some("shelf 2".into()), ..Default::default() };
+        let p2 = RangePatch { last_asn: Some(200), ..Default::default() };
+        let after1 = p1.merge(&cur);
+        let cur2 = AsnRange { location: after1.location.clone(), last_asn: after1.last_asn, ..cur.clone() };
+        let after2 = p2.merge(&cur2);
+        assert_eq!((after2.location.as_str(), after2.last_asn), ("shelf 2", 200));
     }
 
     #[test]

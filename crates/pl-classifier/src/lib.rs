@@ -23,7 +23,7 @@ pub mod vectorizer;
 
 pub use model::{
     DEFAULT_MATCH_THRESHOLD, DocumentClassifier, FORMAT_VERSION, ModelKind, Prediction, Predictor, TrainOptions, TrainingDoc,
-    load_classifier, training_hash,
+    load_classifier, remove_model, training_hash,
 };
 pub use text::{Language, preprocess_content, suggestion_content};
 
@@ -43,6 +43,9 @@ pub enum ClassifierError {
     LabelOutOfRange(i64),
     #[error("content provider returned a wrong number of documents")]
     ContentMismatch,
+    /// PR-002: a dense training target (documents x classes) would exceed `model::MAX_TARGET_CELLS`
+    #[error("training set too large for the classifier: {documents} document(s) x {classes} class(es)")]
+    TrainingSetTooLarge { documents: usize, classes: usize },
     /// upstream: IncompatibleClassifierVersionError
     #[error("Cannot load classifier, incompatible versions (file format {0}).")]
     IncompatibleVersion(u32),

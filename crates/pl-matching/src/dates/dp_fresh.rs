@@ -56,8 +56,10 @@ fn apply_delta(now: NaiveDateTime, kw: &[(String, f64)]) -> Option<NaiveDateTime
     let minutes = get("minutes").unwrap_or(0.0);
     let seconds = get("seconds").unwrap_or(0.0);
 
-    let total_months = now.month0() as i64 + months as i64;
-    let mut year = now.year() as i64 + years as i64 + total_months.div_euclid(12);
+    // `as i64` saturates for huge values ("99999999999999999999 months ago"): checked sums, so an
+    // absurd offset is "no date" instead of an integer overflow (a panic with overflow checks)
+    let total_months = (now.month0() as i64).checked_add(months as i64)?;
+    let mut year = (now.year() as i64).checked_add(years as i64)?.checked_add(total_months.div_euclid(12))?;
     let month = total_months.rem_euclid(12) as u32 + 1;
     if !(1..=9999).contains(&year) {
         return None;
@@ -178,5 +180,20 @@ mod tests {
         assert!(parse("1.5 year ago", "UTC", now).is_none());
         let (d, _) = parse("in 2 month", "UTC", now).unwrap();
         assert_eq!(d.month(), 1);
+    }
+
+    /// Regression: absurdly large month/year offsets saturate in the float-to-integer cast and
+    /// overflowed the following additions (panic in builds with overflow checks).
+    #[test]
+    fn huge_offsets_are_no_date() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 7, 12, 0, 0).unwrap();
+        assert!(parse("99999999999999999999 months ago", "UTC", now).is_none());
+        assert!(parse("in 99999999999999999999 months", "UTC", now).is_none());
+        assert!(parse("in 99999999999999999999 years", "UTC", now).is_none());
+        assert!(parse("99999999999999999999 decades ago", "UTC", now).is_none());
+        let kw = |k: &str, v: f64| vec![(k.to_string(), v)];
+        assert!(apply_delta(now.naive_utc(), &kw("months", 1e300)).is_none());
+        assert!(apply_delta(now.naive_utc(), &kw("years", -1e300)).is_none());
+        assert!(apply_delta(now.naive_utc(), &kw("months", 2.0)).is_some());
     }
 }

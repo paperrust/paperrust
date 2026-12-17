@@ -76,7 +76,7 @@ async fn represent_one(db: &PgPool, user: &MailUser, info: &ReqInfo, r: &Account
 
 async fn fetch(db: &PgPool, id: i32) -> ApiResult<Option<AccountRow>> {
     let sql = format!("SELECT {COLS} FROM paperless_mail_mailaccount a WHERE a.id = $1");
-    Ok(sqlx::query_as(&sql).bind(id).fetch_optional(db).await?)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(id).fetch_optional(db).await?)
 }
 
 /// `get_object()`: visibility (view) → 404, then object permission for `method`.
@@ -297,17 +297,17 @@ async fn list(State(st): State<AppState>, info: ReqInfo, user: MailUser) -> ApiR
     let ct = perms::content_type_id(db, MAIL_ACCOUNT).await?;
     let (cond, binds) = crate::util::visible_where(&user, "a", MAIL_ACCOUNT, 1);
     let count_sql = format!("SELECT COUNT(*) FROM paperless_mail_mailaccount a WHERE {cond}");
-    let count: (i64,) = crate::util::bind_vis(sqlx::query_as(&count_sql), &user, binds, MAIL_ACCOUNT, ct).fetch_one(db).await?;
+    let count: (i64,) = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*count_sql)), &user, binds, MAIL_ACCOUNT, ct).fetch_one(db).await?;
     let page = listing::paginate(&info, count.0)?;
     let sql = format!(
         "SELECT {COLS} FROM paperless_mail_mailaccount a WHERE {cond} ORDER BY a.id ASC LIMIT {} OFFSET {}",
         page.size,
         page.offset()
     );
-    let rows: Vec<AccountRow> = crate::util::bind_vis(sqlx::query_as(&sql), &user, binds, MAIL_ACCOUNT, ct).fetch_all(db).await?;
+    let rows: Vec<AccountRow> = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_ACCOUNT, ct).fetch_all(db).await?;
     let all_ids = if info.api_version < 10 {
         let sql = format!("SELECT a.id FROM paperless_mail_mailaccount a WHERE {cond} ORDER BY a.id ASC");
-        let ids: Vec<(i32,)> = crate::util::bind_vis(sqlx::query_as(&sql), &user, binds, MAIL_ACCOUNT, ct).fetch_all(db).await?;
+        let ids: Vec<(i32,)> = crate::util::bind_vis(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)), &user, binds, MAIL_ACCOUNT, ct).fetch_all(db).await?;
         Some(ids.into_iter().map(|r| r.0).collect())
     } else {
         None
@@ -448,6 +448,10 @@ async fn update_impl(
             return Err(unique_together_error());
         }
     }
+    // Columns the request did not set are not written back: a token refresh may have stored a
+    // new password/expiry/refresh token since `row` was read (it holds the row lock meanwhile).
+    let password_given = matches!(&password, Got::Set(_));
+    let expiration_given = matches!(&inp.expiration, Got::Set(_));
     if let Got::Set(v) = &inp.name {
         row.name = v.clone();
     }
@@ -481,11 +485,13 @@ async fn update_impl(
     if let Got::Set(v) = inp.expiration {
         row.expiration = v;
     }
-    // instance.save(): all columns
+    // instance.save() writes all columns; PaperRust leaves `refresh_token` (never part of the
+    // request) and an unsent `password`/`expiration` as they are in the database (Known differences).
     sqlx::query(
         "UPDATE paperless_mail_mailaccount SET name = $2, imap_server = $3, imap_port = $4, \
-         imap_security = $5, username = $6, password = $7, is_token = $8, character_set = $9, \
-         account_type = $10, refresh_token = $11, expiration = $12, owner_id = $13 WHERE id = $1",
+         imap_security = $5, username = $6, password = CASE WHEN $13 THEN $7 ELSE password END, \
+         is_token = $8, character_set = $9, account_type = $10, \
+         expiration = CASE WHEN $14 THEN $11 ELSE expiration END, owner_id = $12 WHERE id = $1",
     )
     .bind(row.id)
     .bind(&row.name)
@@ -497,9 +503,10 @@ async fn update_impl(
     .bind(row.is_token)
     .bind(&row.character_set)
     .bind(row.account_type)
-    .bind(&row.refresh_token)
     .bind(row.expiration)
     .bind(row.owner_id)
+    .bind(password_given)
+    .bind(expiration_given)
     .execute(db)
     .await?;
     Ok(json_response(StatusCode::OK, &represent_one(db, &user, &info, &row).await?))
@@ -555,7 +562,7 @@ pub(crate) const ACCOUNT_DELETE_SQL: &[&str] = &[
 /// Runs [`ACCOUNT_DELETE_SQL`] inside the caller's transaction.
 pub async fn delete_account_cascade(conn: &mut sqlx::PgConnection, account_id: i32) -> Result<(), sqlx::Error> {
     for sql in ACCOUNT_DELETE_SQL {
-        sqlx::query(sql).bind(account_id).execute(&mut *conn).await?;
+        sqlx::query(*sql).bind(account_id).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -729,7 +736,10 @@ async fn process(State(st): State<AppState>, _info: ReqInfo, user: MailUser, Pat
     let db = &st.inner.db;
     perms::require_model_perm(db, &user, &Method::POST, MAIL_ACCOUNT).await?;
     let row = get_object(db, &user, &Method::POST, &id).await?;
-    celery::send_process_mail_accounts(&st, &[row.id]).await?;
+    // AUD-D10b: repeated clicks do not stack tasks; a waiting run for this account is enough.
+    if celery::waiting_process_task(db, &[row.id]).await.is_none() {
+        celery::send_process_mail_accounts(&st, &[row.id]).await?;
+    }
     Ok(json_response(StatusCode::OK, &json!({"result": "OK"})))
 }
 

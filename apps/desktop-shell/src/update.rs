@@ -43,6 +43,9 @@ pub const ENV_UPDATE_CHANNEL: &str = "PAPERRUST_DESKTOP_UPDATE_CHANNEL";
 pub const DEFAULT_INTERVAL_HOURS: u32 = 24;
 const MAX_INTERVAL_HOURS: u32 = 24 * 30;
 const MAX_MANIFEST: usize = 256 * 1024;
+/// Budget for one installer download (the 0.1 installers are 55-60 MB). The plugin collects the
+/// package in memory before it checks the signature, so the size must be bounded while loading.
+const MAX_INSTALLER: u64 = 1024 * 1024 * 1024;
 const MAX_NOTES: usize = 20_000;
 const UA: &str = concat!("PaperRust-Desktop/", env!("CARGO_PKG_VERSION"), " (updater)");
 
@@ -187,6 +190,45 @@ pub fn url_allowed(u: &Url) -> bool {
     }
 }
 
+/// Address for logs and error texts: without query and fragment. A private mirror may carry a
+/// signed query or a token there (time-limited download permission) – that must not reach
+/// `desktop.log` or the status shown in the window.
+pub fn redact_url(u: &Url) -> String {
+    let mut shown = u.clone();
+    let had_secret_part = shown.query().is_some() || shown.fragment().is_some();
+    shown.set_query(None);
+    shown.set_fragment(None);
+    if had_secret_part { format!("{shown}?…") } else { shown.to_string() }
+}
+
+/// [`redact_url`] for free text (error messages of the HTTP libraries quote the address they
+/// failed on, redirect targets included): from the `?` or `#` of every http(s) address everything
+/// up to the next white space is replaced by `?…`.
+pub fn redact_urls(text: &str) -> String {
+    let scheme = |s: &str| match (s.find("http://"), s.find("https://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = scheme(rest) {
+        out.push_str(&rest[..start]);
+        let url = &rest[start..];
+        let end = url.find(char::is_whitespace).unwrap_or(url.len());
+        let token = &url[..end];
+        match token.find(['?', '#']) {
+            Some(q) => {
+                out.push_str(&token[..q]);
+                out.push_str("?…");
+            }
+            None => out.push_str(token),
+        }
+        rest = &url[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Address of the manifest for a channel.
 pub fn endpoint_url(template: &str, channel: Channel, current: &Version) -> Result<Url, String> {
     let (os, arch) = os_arch();
@@ -196,9 +238,9 @@ pub fn endpoint_url(template: &str, channel: Channel, current: &Version) -> Resu
         .replace("{{current_version}}", &current.to_string())
         .replace("{{target}}", os)
         .replace("{{arch}}", arch);
-    let u = Url::parse(&s).map_err(|e| format!("{s}: {e}"))?;
+    let u = Url::parse(&s).map_err(|e| format!("{}: {e}", redact_urls(&s)))?;
     if !url_allowed(&u) {
-        return Err(format!("{s}: nur https (http nur für 127.0.0.1/localhost)"));
+        return Err(format!("{}: nur https (http nur für 127.0.0.1/localhost)", redact_urls(&s)));
     }
     Ok(u)
 }
@@ -234,7 +276,7 @@ pub fn parse_manifest(bytes: &[u8], source: Channel, keys: &[String]) -> Result<
         let url = p.get("url").and_then(|u| u.as_str()).ok_or_else(|| format!("{k}: `url` fehlt"))?;
         let url = Url::parse(url).map_err(|e| format!("{k}: url {e}"))?;
         if !url_allowed(&url) {
-            return Err(format!("{k}: Download-Adresse {url} nicht erlaubt (nur https)"));
+            return Err(format!("{k}: Download-Adresse {} nicht erlaubt (nur https)", redact_url(&url)));
         }
         if p.get("signature").and_then(|s| s.as_str()).is_none_or(|s| s.trim().is_empty()) {
             return Err(format!("{k}: `signature` fehlt"));
@@ -478,17 +520,32 @@ fn client() -> Result<reqwest::Client, String> {
 /// Fetch the manifest of a channel. `Ok(None)` = channel has (yet) no release (404/204).
 async fn fetch(c: &reqwest::Client, template: &str, channel: Channel, current: &Version) -> Result<Option<Release>, String> {
     let url = endpoint_url(template, channel, current)?;
-    let r = c.get(url.clone()).header("Accept", "application/json").send().await.map_err(|e| format!("{url}: {e}"))?;
+    // Only the redacted address goes into messages; the HTTP library's own text quotes the full one.
+    let shown = redact_url(&url);
+    let r = c.get(url).header("Accept", "application/json").send().await.map_err(|e| format!("{shown}: {}", e.without_url()))?;
     match r.status().as_u16() {
         204 | 404 => return Ok(None),
-        s if !(200..300).contains(&s) => return Err(format!("{url}: HTTP {s}")),
+        s if !(200..300).contains(&s) => return Err(format!("{shown}: HTTP {s}")),
         _ => {}
     }
     if r.content_length().is_some_and(|l| l > MAX_MANIFEST as u64) {
-        return Err(format!("{url}: Manifest zu groß"));
+        return Err(format!("{shown}: Manifest zu groß"));
     }
-    let body = r.bytes().await.map_err(|e| format!("{url}: {e}"))?;
-    parse_manifest(&body, channel, &platform_keys()).map(Some).map_err(|e| format!("{url}: {e}"))
+    let body = read_limited(r, MAX_MANIFEST).await.map_err(|e| format!("{shown}: {e}"))?;
+    parse_manifest(&body, channel, &platform_keys()).map(Some).map_err(|e| format!("{shown}: {e}"))
+}
+
+/// Body of `r`, at most `max` bytes: read piece by piece and stopped as soon as the budget is
+/// exceeded – also for a response without `Content-Length` (chunked or closed by the server).
+async fn read_limited(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if chunk.len() > max.saturating_sub(body.len()) {
+            return Err("Manifest zu groß".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -557,15 +614,43 @@ pub async fn check<R: Runtime>(
         Err(e) => return Outcome::Failed(e),
     };
     if !url_allowed(&update.download_url) {
-        return Outcome::Failed(format!("Download-Adresse {} nicht erlaubt", update.download_url));
+        return Outcome::Failed(format!("Download-Adresse {} nicht erlaubt", redact_url(&update.download_url)));
     }
     // The plugin builds its download client without a crypto provider (only `check` sets one).
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    tracing::info!(version = %rel.version, url = %update.download_url, "Update wird geladen");
+    let shown = redact_url(&update.download_url);
+    tracing::info!(version = %rel.version, url = %shown, "Update wird geladen");
     // Downloads and checks the signature (incl. signed version); on error not a byte goes to disk.
-    let bytes = match update.download(|_, _| {}, || {}).await {
+    // The plugin keeps the whole package in memory and has no size limit of its own: the progress
+    // callback counts the bytes and, over budget, wakes the other `select!` branch, which drops
+    // (= cancels) the download. An announced `Content-Length` over budget stops it at the first piece.
+    let over = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = over.clone();
+    let mut received: u64 = 0;
+    let download = update.download(
+        move |n, total| {
+            received = received.saturating_add(n as u64);
+            if received > MAX_INSTALLER || total.is_some_and(|t| t > MAX_INSTALLER) {
+                signal.notify_one();
+            }
+        },
+        || {},
+    );
+    let downloaded = tokio::select! {
+        biased;
+        () = over.notified() => None,
+        r = download => Some(r),
+    };
+    let Some(downloaded) = downloaded else {
+        return Outcome::Failed(format!(
+            "Update {} verworfen: das Paket ist größer als {} MB ({shown})",
+            rel.version,
+            MAX_INSTALLER / (1024 * 1024)
+        ));
+    };
+    let bytes = match downloaded {
         Ok(b) => b,
         Err(e) => {
             return Outcome::Failed(match e {
@@ -576,7 +661,8 @@ pub async fn check<R: Runtime>(
                 | tauri_plugin_updater::Error::SignatureUtf8(_) => {
                     format!("Signatur ungültig – Update {} verworfen ({e})", rel.version)
                 }
-                e => format!("Download {}: {e}", update.download_url),
+                // the library text may quote the address (or a redirect target) with its query
+                e => format!("Download {shown}: {}", redact_urls(&e.to_string())),
             });
         }
     };
@@ -888,6 +974,78 @@ mod tests {
         let r = parse_manifest(long.to_string().as_bytes(), Channel::Beta, &keys()).unwrap();
         assert_eq!(r.notes.chars().count(), MAX_NOTES);
         assert_eq!(r.source, Channel::Beta);
+    }
+
+    /// PR-082: signed query parameters of a private mirror never reach logs or error texts.
+    #[test]
+    fn urls_are_redacted_for_logs_and_errors() {
+        let secret = "X-Amz-Signature=abc123&token=s3cr3t";
+        let u = Url::parse(&format!("https://mirror.example/dl/p.exe?{secret}#frag")).unwrap();
+        let shown = redact_url(&u);
+        assert_eq!(shown, "https://mirror.example/dl/p.exe?…");
+        assert_eq!(redact_url(&Url::parse("https://a.example/stable.json").unwrap()), "https://a.example/stable.json");
+        // free text as the HTTP libraries write it, redirect target included
+        let msg = format!(
+            "error sending request for url (https://mirror.example/dl/p.exe?{secret}): then http://127.0.0.1:9/x;y=1?{secret} failed"
+        );
+        let red = redact_urls(&msg);
+        assert!(!red.contains("s3cr3t") && !red.contains("abc123"), "{red}");
+        assert!(red.contains("https://mirror.example/dl/p.exe?…"), "{red}");
+        assert!(red.contains("http://127.0.0.1:9/x;y=1?…") && red.ends_with(" failed"), "{red}");
+        assert_eq!(redact_urls("kein Netz"), "kein Netz");
+        assert_eq!(redact_urls("https://a.example/b: HTTP 500"), "https://a.example/b: HTTP 500");
+        // error paths: endpoint template with a token, download address in a manifest
+        let v1 = Version::parse("0.1.0").unwrap();
+        let e = endpoint_url(&format!("http://mirror.example/{{{{channel}}}}.json?{secret}"), Channel::Stable, &v1).unwrap_err();
+        assert!(!e.contains("s3cr3t") && e.contains("nur https"), "{e}");
+        let bad_url = format!("http://example.com/a.exe?{secret}");
+        let e = parse_manifest(manifest("1.0.0", &bad_url, "s").to_string().as_bytes(), Channel::Stable, &keys()).unwrap_err();
+        assert!(!e.contains("s3cr3t") && e.contains("nicht erlaubt"), "{e}");
+        // success path: an allowed https address with a signed query is accepted unchanged
+        let ok = endpoint_url(&format!("https://mirror.example/{{{{channel}}}}.json?{secret}"), Channel::Beta, &v1).unwrap();
+        assert_eq!(ok.query(), Some(secret));
+        let good_url = format!("https://mirror.example/a.exe?{secret}");
+        let r = parse_manifest(manifest("1.0.0", &good_url, "s").to_string().as_bytes(), Channel::Stable, &keys());
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// PR-080: a manifest without `Content-Length` is cut off at the budget instead of being
+    /// collected completely; a small one is still read.
+    #[test]
+    fn manifest_body_is_bounded_without_content_length() {
+        fn serve_once(total: usize) -> String {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf);
+                    // no Content-Length: the body ends when the server closes the connection
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    let piece = [b' '; 8192];
+                    let mut sent = 0;
+                    while sent < total {
+                        let n = piece.len().min(total - sent);
+                        if s.write_all(&piece[..n]).is_err() {
+                            break;
+                        }
+                        sent += n;
+                    }
+                }
+            });
+            base
+        }
+        async fn get(c: reqwest::Client, base: String) -> Result<Vec<u8>, String> {
+            let r = c.get(base).send().await.map_err(|e| e.to_string())?;
+            assert!(r.content_length().is_none());
+            read_limited(r, MAX_MANIFEST).await
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let c = client().unwrap();
+        let small = rt.block_on(get(c.clone(), serve_once(1000))).unwrap();
+        assert_eq!(small.len(), 1000);
+        let big = rt.block_on(get(c, serve_once(MAX_MANIFEST * 8))).unwrap_err();
+        assert!(big.contains("groß"), "{big}");
     }
 
     #[test]

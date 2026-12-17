@@ -112,7 +112,7 @@ pub async fn log(
          VALUES ({}, $1, $2, $3, NULL, $4, '', $5, $6, $7, $8::inet, $9, clock_timestamp(), NULL, $10)",
         ctype_sql(kind)
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(&*sql))
         .bind(row.id.to_string())
         .bind(row.id)
         .bind(&row.name)

@@ -99,11 +99,11 @@ async fn insert_on(c: &mut PgConnection, table: &str, set: &[(&str, &str)]) -> i
         vals.push(v);
     }
     let sql = format!("INSERT INTO {table} ({}) VALUES ({}) RETURNING id::bigint", cols.join(", "), vals.join(", "));
-    sqlx::query_scalar(&sql).fetch_one(&mut *c).await.unwrap()
+    sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).fetch_one(&mut *c).await.unwrap()
 }
 
 async fn exec(pool: &PgPool, sql: &str) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
 }
 
 async fn rev(pool: &PgPool, kind: Kind, id: i64) -> Option<i64> {
@@ -454,7 +454,7 @@ async fn sequencer_does_not_wait_for_writers() {
     // writer holds the paperrust_sync_object row locked
     let mut cw = conn().await;
     let mut tw = cw.begin().await.unwrap();
-    sqlx::query(&format!("UPDATE documents_document SET title = 'two' WHERE id = {d}")).execute(&mut *tw).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(&*format!("UPDATE documents_document SET title = 'two' WHERE id = {d}"))).execute(&mut *tw).await.unwrap();
     let r = tokio::time::timeout(Duration::from_secs(10), pl_sync::sequence_once(&pool, 50_000)).await;
     assert!(r.is_ok(), "sequencer blocked by an open writer");
     tw.commit().await.unwrap();
@@ -485,6 +485,73 @@ async fn retention_removes_old_tombstones_and_expires_cursors() {
     }
     assert!(pl_sync::changes(&pool, Some(meta.min_cursor), 10, None).await.is_ok());
     assert!(pl_sync::changes(&pool, None, 10, None).await.is_ok(), "full sync always allowed");
+    // PR-165: the cursor handed out by a bootstrap or at the end of the feed is never below
+    // min_cursor, even when the highest numbered entry was the removed tombstone
+    exec(&pool, &format!("DELETE FROM paperrust_sync_log WHERE seq > {}", meta.min_cursor)).await;
+    let page = pl_sync::changes(&pool, None, 1000, None).await.unwrap();
+    let mut cur = page.next_cursor;
+    let mut more = page.has_more;
+    while more {
+        let p = pl_sync::changes(&pool, Some(cur), 1000, None).await.unwrap();
+        cur = p.next_cursor;
+        more = p.has_more;
+    }
+    assert!(cur >= meta.min_cursor, "end of feed {cur} below min_cursor {}", meta.min_cursor);
+    assert!(pl_sync::changes(&pool, Some(cur), 10, None).await.is_ok(), "fresh client continues without a full resync");
+    assert!(pl_sync::last_seq(&pool).await.unwrap() >= meta.min_cursor);
+}
+
+/// Lean finding Sync S-2: a bootstrap that needs several pages below `min_cursor` completes when
+/// the client hands back the floor (`min_cursor` of the issuing page) with every cursor below it.
+#[tokio::test]
+#[ignore = "needs PAPERRUST_SYNC_TEST_DATABASE_URL"]
+async fn bootstrap_below_min_cursor_completes_with_floor() {
+    let _g = LOCK.lock().await;
+    let pool = pool().await;
+    let t1 = insert(&pool, "documents_tag", &[]).await;
+    let t2 = insert(&pool, "documents_tag", &[]).await;
+    sequence_until(&pool, || async { log(&pool, Kind::Tag, t2).await.is_some() }).await;
+    let d = doc(&pool).await;
+    exec(&pool, &format!("DELETE FROM documents_document WHERE id = {d}")).await;
+    sequence_until(&pool, || async { log(&pool, Kind::Document, d).await.is_some_and(|l| l.1 == "d") }).await;
+    exec(&pool, &format!("UPDATE paperrust_sync_log SET at = now() - interval '181 days' WHERE kind = 1 AND local_id = {d}")).await;
+    assert!(pl_sync::retention(&pool, 180).await.unwrap() >= 1);
+    let min = pl_sync::read_meta(&pool).await.unwrap().min_cursor;
+    assert!(log(&pool, Kind::Tag, t1).await.unwrap().0 < min, "tags lie below min_cursor");
+    let mut seen = Vec::new();
+    let mut page = pl_sync::changes(&pool, None, 1, Some(&[Kind::Tag])).await.unwrap();
+    let mut below = 0;
+    loop {
+        seen.extend(page.changes.iter().map(|c| c.local_id));
+        if !page.has_more {
+            break;
+        }
+        // the API layer issues `c3.<tag>.<seq>.<floor>` exactly in this case
+        let floor = (page.next_cursor < page.min_cursor).then_some(page.min_cursor);
+        if floor.is_some() {
+            below += 1;
+            assert!(matches!(pl_sync::changes(&pool, Some(page.next_cursor), 1, Some(&[Kind::Tag])).await, Err(SyncError::CursorExpired { .. })));
+        }
+        page = pl_sync::changes_with_floor(&pool, Some(page.next_cursor), floor, 1, Some(&[Kind::Tag])).await.unwrap();
+    }
+    assert!(below >= 1, "at least one continuation below min_cursor");
+    assert!(page.next_cursor >= page.min_cursor, "the bootstrap ends on a plain cursor");
+    assert!(seen.contains(&t1) && seen.contains(&t2));
+}
+
+/// PR-430: a cursor beyond every sequence this database assigned (database restored to an earlier
+/// state) is answered with `CursorExpired`; cursors up to the sequence value stay valid.
+#[tokio::test]
+#[ignore = "needs PAPERRUST_SYNC_TEST_DATABASE_URL"]
+async fn impossible_cursor_forces_resync() {
+    let _g = LOCK.lock().await;
+    let pool = pool().await;
+    let d = doc(&pool).await;
+    sequence_until(&pool, || async { log(&pool, Kind::Document, d).await.is_some() }).await;
+    let upper: i64 =
+        sqlx::query_scalar("SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM paperrust_sync_seq").fetch_one(&pool).await.unwrap();
+    assert!(pl_sync::changes(&pool, Some(upper), 10, None).await.is_ok());
+    assert!(matches!(pl_sync::changes(&pool, Some(upper + 1), 10, None).await, Err(SyncError::CursorExpired { .. })));
 }
 
 #[tokio::test]
@@ -538,6 +605,10 @@ async fn disable_enable_rebuild_and_purge() {
     assert_eq!(removed, 55);
     let st = pl_sync::status(&pool).await.unwrap();
     assert!(!st.enabled && st.triggers == 0 && st.pending == 0);
+    // PR-166: a switched-off capture does not serve its frozen log as a live feed
+    assert!(!pl_sync::enabled(&pool).await.unwrap());
+    assert!(matches!(pl_sync::changes(&pool, None, 10, None).await, Err(SyncError::NotInstalled)));
+    assert!(matches!(pl_sync::wait_for_changes(&pool, 0, Duration::from_millis(10)).await, Err(SyncError::NotInstalled)));
     // schema stays usable for Django/paperless-ngx, nothing is captured
     let d = doc(&pool).await;
     exec(&pool, &format!("UPDATE documents_document SET title = 'while disabled' WHERE id = {d}")).await;

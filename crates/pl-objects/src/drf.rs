@@ -8,7 +8,7 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use pl_authz::authn::AuthMethod;
 use pl_authz::{AuthError, AuthUser};
-use pl_core::client::{RequestUserSource, audit_actor};
+use pl_core::client::{RequestUserSource, audit_actor_attributed};
 use pl_core::{ApiError, Drf, RequestContext};
 use serde_json::{Map, Value, json};
 
@@ -90,19 +90,22 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientAddr {
 }
 
 /// Request data django-auditlog's middleware records (`remote_addr`/`remote_port` already
-/// validated by `pl_core::client`: only a valid IP / port 0..=65535, else NULL).
+/// validated by `pl_core::client`: only a valid IP / port 0..=65535, else NULL; forwarded
+/// headers count only behind a trusted proxy, audit PR-305).
 #[derive(Clone, Debug, Default)]
 pub struct AuditMeta {
     pub remote_addr: Option<String>,
     pub remote_port: Option<i32>,
     pub correlation_id: Option<String>,
-    /// `actor_id`/`actor_email`: only a user Django's middlewares already know (session,
-    /// auto-login, remote-user middleware); token/basic auth → `NULL` (`pl_core::client::audit_actor`).
+    /// `actor_id`/`actor_email`: the authenticated user, whatever the authentication method
+    /// (audit PR-374, `pl_core::client::audit_actor_attributed`). Upstream leaves token/basic
+    /// requests without an actor; see "Known differences" in the contract.
     pub actor_id: Option<i64>,
     pub actor_email: Option<String>,
 }
 
-/// Which authenticator set the user, seen from `AuditlogMiddleware` (runs before DRF).
+/// Which authenticator set the user, seen from `AuditlogMiddleware` (runs before DRF). No longer
+/// decides the audit actor (PR-374); kept as the description of upstream's behaviour.
 pub fn request_user_source(method: Option<AuthMethod>) -> RequestUserSource {
     if method.is_some_and(AuthMethod::is_django_request_user) {
         RequestUserSource::DjangoMiddleware
@@ -111,19 +114,30 @@ pub fn request_user_source(method: Option<AuthMethod>) -> RequestUserSource {
     }
 }
 
+/// Address and port for the audit log (audit PR-305): the TCP peer is the client;
+/// `X-Forwarded-For` / `X-Forwarded-Port` count only when that peer is one of `trusted_proxies`
+/// (`PAPERLESS_TRUSTED_PROXIES`). Upstream takes the headers from anyone.
+fn audit_remote(headers: &axum::http::HeaderMap, client: &ClientAddr, trusted_proxies: &[String]) -> (Option<String>, Option<i32>) {
+    let peer = client.0.as_deref().and_then(|a| a.parse::<std::net::IpAddr>().ok());
+    (
+        pl_core::client::audit_remote_addr_trusted(headers, peer, trusted_proxies).map(|a| a.to_string()),
+        pl_core::client::audit_remote_port_trusted(headers, peer, trusted_proxies),
+    )
+}
+
 impl AuditMeta {
-    pub fn new(ctx: &RequestContext, client: &ClientAddr, auth: &AuthUser) -> Self {
+    /// `trusted_proxies` = `pl_core::Config::trusted_proxies`.
+    pub fn new(ctx: &RequestContext, client: &ClientAddr, auth: &AuthUser, trusted_proxies: &[String]) -> Self {
         let h = |n: &str| ctx.headers.get(n).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
         let u = auth.user();
-        let (actor_id, actor_email) = audit_actor(u.id, &u.email, request_user_source(auth.context().method));
-        let peer = client.0.as_deref().and_then(|a| a.parse::<std::net::IpAddr>().ok());
-        AuditMeta {
-            remote_addr: pl_core::client::audit_remote_addr(&ctx.headers, peer).map(|a| a.to_string()),
-            remote_port: pl_core::client::audit_remote_port(&ctx.headers),
-            correlation_id: h("x-correlation-id"),
-            actor_id,
-            actor_email,
-        }
+        let (actor_id, actor_email) = audit_actor_attributed(u.id, &u.email);
+        let (remote_addr, remote_port) = audit_remote(&ctx.headers, client, trusted_proxies);
+        AuditMeta { remote_addr, remote_port, correlation_id: h("x-correlation-id"), actor_id, actor_email }
+    }
+
+    /// [`AuditMeta::new`] with the proxy list of the running configuration.
+    pub fn for_state(state: &pl_core::AppState, ctx: &RequestContext, client: &ClientAddr, auth: &AuthUser) -> Self {
+        Self::new(ctx, client, auth, &state.config().trusted_proxies)
     }
 }
 
@@ -208,6 +222,28 @@ pub fn parse_body(ctx: &RequestContext, body: &[u8], kind: crate::model::Kind, p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR-305: forwarded headers reach the audit log only through a trusted proxy.
+    #[test]
+    fn audit_remote_needs_trusted_proxy() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-for", axum::http::HeaderValue::from_static("203.0.113.9"));
+        h.insert("x-forwarded-port", axum::http::HeaderValue::from_static("4711"));
+        let peer = ClientAddr(Some("198.51.100.7".to_string()));
+        // Untrusted peer: its own address, no port, headers ignored.
+        assert_eq!(audit_remote(&h, &peer, &[]), (Some("198.51.100.7".to_string()), None));
+        assert_eq!(audit_remote(&h, &peer, &["192.0.2.0/24".to_string()]), (Some("198.51.100.7".to_string()), None));
+        // Trusted proxy: the forwarded client and port count.
+        assert_eq!(audit_remote(&h, &peer, &["198.51.100.7".to_string()]), (Some("203.0.113.9".to_string()), Some(4711)));
+        // No peer known (server without ConnectInfo): NULL, never the header.
+        assert_eq!(audit_remote(&h, &ClientAddr(None), &["198.51.100.7".to_string()]), (None, None));
+    }
+
+    /// PR-374: the audit actor is the authenticated user for every authentication method.
+    #[test]
+    fn audit_actor_is_always_attributed() {
+        assert_eq!(audit_actor_attributed(7, "a@example.com"), (Some(7), Some("a@example.com".to_string())));
+    }
 
     /// `AuditlogMiddleware` sees only users set by Django middlewares (auditlog/middleware.py).
     #[test]

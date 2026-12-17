@@ -202,7 +202,7 @@ pub async fn retag(c: &Ctx, o: &RetagOptions) -> CliResult<(Stats, Vec<Suggestio
         sql.push_str(&format!(" AND d.id BETWEEN {lo} AND {hi}"));
     }
     sql.push_str(" ORDER BY d.created DESC");
-    let ids: Vec<(i32, chrono::NaiveDate)> = sqlx::query_as(&sql).fetch_all(&c.pool).await?;
+    let ids: Vec<(i32, chrono::NaiveDate)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).fetch_all(&c.pool).await?;
     let mut conn = c.pool.acquire().await?;
     let mut stats = Stats::default();
     let mut suggestions = Vec::new();

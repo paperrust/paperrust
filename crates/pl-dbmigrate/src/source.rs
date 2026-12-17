@@ -22,14 +22,55 @@ pub enum Source {
     Pg(PgConnection),
 }
 
-/// Source URL without password (for report/log).
+/// Query parameters whose value is a secret (`password`, `sslpassword`, …).
+fn secret_param(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("pass") || k.contains("secret") || k.contains("token") || k == "pwd"
+}
+
+/// Database URL without secrets (for report/log): the password in the user part and every
+/// password-carrying query parameter are masked (audit PR-022). A URL that cannot be parsed is not
+/// passed on at all, because a password in it could not be found reliably.
 pub fn redact(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(mut u) if u.password().is_some() => {
-            let _ = u.set_password(Some("***"));
-            u.to_string()
+    let Ok(mut u) = url::Url::parse(url) else {
+        // SQLite URLs carry a path only, no credentials
+        if url.starts_with("sqlite:") {
+            return url.to_string();
         }
-        _ => url.to_string(),
+        let scheme = url.split_once(':').map(|(s, _)| s).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()));
+        return format!("{}:<Adresse nicht lesbar, ausgeblendet>", scheme.unwrap_or("?"));
+    };
+    if u.password().is_some() {
+        let _ = u.set_password(Some("***"));
+    }
+    if u.query_pairs().any(|(k, _)| secret_param(&k)) {
+        let pairs: Vec<(String, String)> = u
+            .query_pairs()
+            .map(|(k, v)| {
+                let v = if secret_param(&k) { "***".to_string() } else { v.into_owned() };
+                (k.into_owned(), v)
+            })
+            .collect();
+        u.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    u.to_string()
+}
+
+/// A non-empty `-wal` file next to a SQLite database means the old instance still runs or was not
+/// shut down cleanly: the newest data sits in that file. The source is refused then (PR-212) – the
+/// SQLite driver in use cannot be trusted to read such a database correctly, and the tool
+/// never checkpoints (that would write to the source).
+pub fn check_sqlite_wal(path: &str) -> Result<()> {
+    let wal = format!("{path}-wal");
+    match std::fs::metadata(&wal) {
+        Ok(m) if m.len() > 0 => bail!(
+            "Neben der SQLite-Datei liegt eine nicht leere WAL-Datei ({wal}, {} Bytes): paperless-ngx läuft noch oder wurde \
+             nicht sauber beendet, die neuesten Daten stehen nur dort. Bitte paperless-ngx vollständig anhalten und die Datei \
+             einarbeiten lassen (z. B. `sqlite3 \"{path}\" \"PRAGMA wal_checkpoint(TRUNCATE);\"`), dann erneut starten. \
+             Nichts verändert.",
+            m.len()
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -47,6 +88,7 @@ impl Source {
             if !std::path::Path::new(&path).is_file() {
                 bail!("SQLite-Datei nicht gefunden: {path}");
             }
+            check_sqlite_wal(&path)?;
             let opts = SqliteConnectOptions::new().filename(&path).read_only(true).create_if_missing(false).pragma("query_only", "1");
             let mut c = SqliteConnection::connect_with(&opts)
                 .await
@@ -151,7 +193,7 @@ impl Source {
         Ok(match self {
             Source::Sqlite(c) => {
                 let sql = format!("PRAGMA table_xinfo(\"{}\")", table.replace('"', "\"\""));
-                let rows = sqlx::query(&sql).fetch_all(c).await?;
+                let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).fetch_all(c).await?;
                 rows.iter()
                     .map(|r| {
                         let name: String = r.try_get("name").unwrap_or_default();
@@ -217,9 +259,9 @@ impl Source {
     pub async fn count(&mut self, table: &str) -> Result<i64> {
         let sql = format!("SELECT count(*) FROM {}", self.q(table));
         Ok(match self {
-            Source::Sqlite(c) => sqlx::query_scalar::<_, i64>(&sql).fetch_one(c).await?,
-            Source::MySql(c) => sqlx::query_scalar::<_, i64>(&sql).fetch_one(c).await?,
-            Source::Pg(c) => sqlx::query_scalar::<_, i64>(&sql).fetch_one(c).await?,
+            Source::Sqlite(c) => sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql)).fetch_one(c).await?,
+            Source::MySql(c) => sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql)).fetch_one(c).await?,
+            Source::Pg(c) => sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql)).fetch_one(c).await?,
         })
     }
 
@@ -292,11 +334,11 @@ impl Source {
 
     pub fn stream<'a>(&'a mut self, sql: &'a str, cols: &'a [&'a Column]) -> BoxStream<'a, Result<Vec<Raw>>> {
         match self {
-            Source::Sqlite(c) => sqlx::query(sql).fetch(c).map(|r| r.map_err(anyhow::Error::from).and_then(sqlite_row)).boxed(),
+            Source::Sqlite(c) => sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c).map(|r| r.map_err(anyhow::Error::from).and_then(sqlite_row)).boxed(),
             Source::MySql(c) => {
-                sqlx::query(sql).fetch(c).map(move |r| r.map_err(anyhow::Error::from).and_then(|r| mysql_row(&r, cols))).boxed()
+                sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c).map(move |r| r.map_err(anyhow::Error::from).and_then(|r| mysql_row(&r, cols))).boxed()
             }
-            Source::Pg(c) => sqlx::query(sql).fetch(c).map(|r| r.map_err(anyhow::Error::from).and_then(|r| pg_row(&r))).boxed(),
+            Source::Pg(c) => sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c).map(|r| r.map_err(anyhow::Error::from).and_then(|r| pg_row(&r))).boxed(),
         }
     }
 
@@ -314,9 +356,9 @@ impl Source {
     pub async fn count_where(&mut self, table: &str, cond: Option<&str>) -> Result<i64> {
         let sql = format!("SELECT count(*) FROM {}{}", self.q(table), cond.map(|c| format!(" WHERE {c}")).unwrap_or_default());
         Ok(match self {
-            Source::Sqlite(c) => sqlx::query_scalar::<_, i64>(&sql).fetch_one(c).await?,
-            Source::MySql(c) => sqlx::query_scalar::<_, i64>(&sql).fetch_one(c).await?,
-            Source::Pg(c) => sqlx::query_scalar::<_, i64>(&sql).fetch_one(c).await?,
+            Source::Sqlite(c) => sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql)).fetch_one(c).await?,
+            Source::MySql(c) => sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql)).fetch_one(c).await?,
+            Source::Pg(c) => sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*sql)).fetch_one(c).await?,
         })
     }
 
@@ -328,21 +370,21 @@ impl Source {
         }
         match self {
             Source::Sqlite(c) => {
-                let mut s = sqlx::query(sql).fetch(c);
+                let mut s = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c);
                 while let Some(r) = s.next().await {
                     let r = r?;
                     f((0..r.len()).map(|i| r.try_get_unchecked::<Option<Vec<u8>>, _>(i).map(text)).collect::<Result<_, _>>()?);
                 }
             }
             Source::MySql(c) => {
-                let mut s = sqlx::query(sql).fetch(c);
+                let mut s = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c);
                 while let Some(r) = s.next().await {
                     let r = r?;
                     f((0..r.len()).map(|i| r.try_get_unchecked::<Option<Vec<u8>>, _>(i).map(text)).collect::<Result<_, _>>()?);
                 }
             }
             Source::Pg(c) => {
-                let mut s = sqlx::query(sql).fetch(c);
+                let mut s = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(c);
                 while let Some(r) = s.next().await {
                     let r = r?;
                     f((0..r.len()).map(|i| r.try_get::<Option<String>, _>(i)).collect::<Result<_, _>>()?);
@@ -420,5 +462,43 @@ mod tests {
     fn redacts_password() {
         assert_eq!(redact("postgres://u:geheim@h:5432/db"), "postgres://u:***@h:5432/db");
         assert_eq!(redact("sqlite:///x"), "sqlite:///x");
+    }
+
+    /// Audit PR-022: passwords in query parameters and unreadable URLs do not reach the report.
+    #[test]
+    fn redacts_password_in_query_and_unparsable_urls() {
+        let r = redact("postgres://u@h:5432/db?sslmode=require&password=geheim&sslpassword=auchgeheim");
+        assert!(!r.contains("geheim"), "{r}");
+        assert!(r.contains("sslmode=require") && r.contains("password=***") && r.starts_with("postgres://u@h:5432/db?"), "{r}");
+        let r = redact("mysql://u:pw1@h/db?ssl-mode=REQUIRED&Password=pw2");
+        assert!(!r.contains("pw1") && !r.contains("pw2"), "{r}");
+        let r = redact("postgres://u:geheim@[kaputt/db");
+        assert!(!r.contains("geheim") && r.starts_with("postgres:"), "{r}");
+        assert_eq!(redact("postgres://u@h/db?sslmode=disable"), "postgres://u@h/db?sslmode=disable", "unchanged without secrets");
+    }
+
+    /// PR-212: a SQLite source with a non-empty WAL file is refused, the files stay untouched.
+    #[tokio::test]
+    async fn refuses_sqlite_source_with_pending_wal() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("db.sqlite3");
+        std::fs::write(&db, b"SQLite format 3\0").unwrap();
+        let path = db.to_string_lossy().replace('\\', "/");
+        assert!(check_sqlite_wal(&path).is_ok(), "no WAL file");
+        let wal = d.path().join("db.sqlite3-wal");
+        std::fs::write(&wal, b"").unwrap();
+        assert!(check_sqlite_wal(&path).is_ok(), "empty WAL file");
+        std::fs::write(&wal, b"pending frames").unwrap();
+        let e = check_sqlite_wal(&path).unwrap_err().to_string();
+        assert!(e.contains("WAL") && e.contains("anhalten"), "{e}");
+        let url = if path.starts_with('/') { format!("sqlite://{path}") } else { format!("sqlite:///{path}") };
+        let e = match Source::connect(&url).await {
+            Ok(_) => panic!("source with pending WAL accepted"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(e.contains("WAL"), "{e}");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"pending frames");
+        assert_eq!(std::fs::read(&db).unwrap(), b"SQLite format 3\0");
+        assert!(!d.path().join("db.sqlite3-shm").exists());
     }
 }

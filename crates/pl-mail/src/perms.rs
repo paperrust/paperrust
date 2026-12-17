@@ -36,6 +36,12 @@ pub const PROCESSED_MAIL: Model = Model { name: "processedmail", object_name: "P
 
 /// `django_content_type.id` for a model of this app.
 pub async fn content_type_id(db: &PgPool, model: Model) -> ApiResult<i32> {
+    let mut conn = db.acquire().await?;
+    content_type_id_on(&mut conn, model).await
+}
+
+/// [`content_type_id`] on a connection (PR-009: for callers that hold a transaction).
+pub async fn content_type_id_on(db: &mut sqlx::PgConnection, model: Model) -> ApiResult<i32> {
     let row: Option<(i32,)> = sqlx::query_as("SELECT id FROM django_content_type WHERE app_label = $1 AND model = $2")
         .bind(APP_LABEL)
         .bind(model.name)
@@ -96,6 +102,18 @@ pub async fn guardian_has_perm(db: &PgPool, user: &MailUser, codename: &str, ct:
     if user.is_superuser {
         return Ok(true);
     }
+    let mut conn = db.acquire().await?;
+    guardian_has_perm_on(&mut conn, user, codename, ct, pk).await
+}
+
+/// [`guardian_has_perm`] on a connection (PR-009).
+pub async fn guardian_has_perm_on(db: &mut sqlx::PgConnection, user: &MailUser, codename: &str, ct: i32, pk: i32) -> ApiResult<bool> {
+    if !user.is_active {
+        return Ok(false);
+    }
+    if user.is_superuser {
+        return Ok(true);
+    }
     if pl_authz::grants::use_grants() {
         // L5: share index (row content type = model like guardian's checker).
         let row: Option<(i32,)> = sqlx::query_as(
@@ -105,7 +123,7 @@ pub async fn guardian_has_perm(db: &PgPool, user: &MailUser, codename: &str, ct:
         .bind(codename)
         .bind(user.id)
         .bind(i64::from(pk))
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?;
         return Ok(row.is_some());
     }
@@ -122,7 +140,7 @@ pub async fn guardian_has_perm(db: &PgPool, user: &MailUser, codename: &str, ct:
     .bind(codename)
     .bind(user.id)
     .bind(pk.to_string())
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     Ok(row.is_some())
 }
@@ -133,6 +151,22 @@ pub async fn has_perms_owner_aware(db: &PgPool, user: &MailUser, codename: &str,
         None => Ok(true),
         Some(o) if o == user.id => Ok(true),
         Some(_) => guardian_has_perm(db, user, codename, ct, pk).await,
+    }
+}
+
+/// [`has_perms_owner_aware`] on a connection (PR-009).
+pub async fn has_perms_owner_aware_on(
+    db: &mut sqlx::PgConnection,
+    user: &MailUser,
+    codename: &str,
+    ct: i32,
+    pk: i32,
+    owner: Option<i32>,
+) -> ApiResult<bool> {
+    match owner {
+        None => Ok(true),
+        Some(o) if o == user.id => Ok(true),
+        Some(_) => guardian_has_perm_on(db, user, codename, ct, pk).await,
     }
 }
 
@@ -201,14 +235,30 @@ pub async fn permitted_among(db: &PgPool, user: &MailUser, model: Model, codenam
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let ct = content_type_id(db, model).await?;
+    let mut conn = db.acquire().await?;
+    permitted_among_on(&mut conn, user, model, codename, ids).await
+}
+
+/// [`permitted_among`] on a connection (PR-009: a caller that holds a transaction passes it, so
+/// no second pool connection is needed).
+pub async fn permitted_among_on(
+    conn: &mut sqlx::PgConnection,
+    user: &MailUser,
+    model: Model,
+    codename: &str,
+    ids: &[i32],
+) -> ApiResult<HashSet<i32>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ct = content_type_id_on(&mut *conn, model).await?;
     let base = format!("SELECT t.id FROM {} t WHERE t.id = ANY($1)", model.table);
     let rows: Vec<(i32,)> = match visible_sql(user, "t", 2) {
-        None => sqlx::query_as(&base).bind(ids).fetch_all(db).await?,
+        None => sqlx::query_as(sqlx::AssertSqlSafe(&*base)).bind(ids).fetch_all(&mut *conn).await?,
         Some(cond) => {
             let cond = cond.replace("{table}", model.table);
             let sql = format!("{base} AND {cond}");
-            sqlx::query_as(&sql).bind(ids).bind(user.id).bind(codename).bind(ct).fetch_all(db).await?
+            sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ids).bind(user.id).bind(codename).bind(ct).fetch_all(&mut *conn).await?
         }
     };
     Ok(rows.into_iter().map(|r| r.0).collect())
@@ -245,9 +295,9 @@ pub async fn grantees(db: &PgPool, model: Model, ct: i32, pks: &[i32]) -> ApiRes
                 let sql = format!(
                     "SELECT x.object_id::text, p.codename, abs(x.subject)::int4 FROM paperrust_grant x                      JOIN auth_permission p ON p.id = x.perm_id                      WHERE x.ct = $1 AND p.content_type_id = $1 AND x.subject {sign}                        AND p.codename = ANY($2) AND x.object_id = ANY($3) ORDER BY abs(x.subject)"
                 );
-                sqlx::query_as(&sql).bind(ct).bind(vec![view.clone(), change.clone()]).bind(&pk_ids).fetch_all(db).await?
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ct).bind(vec![view.clone(), change.clone()]).bind(&pk_ids).fetch_all(db).await?
             } else {
-                sqlx::query_as(&sql).bind(ct).bind(vec![view.clone(), change.clone()]).bind(&pk_strs).fetch_all(db).await?
+                sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(ct).bind(vec![view.clone(), change.clone()]).bind(&pk_strs).fetch_all(db).await?
             };
             for (opk, codename, ident) in rows {
                 let Ok(pk) = opk.parse::<i32>() else { continue };
@@ -497,10 +547,10 @@ pub struct ValidSetPermissions {
     pub change: Option<ValidPermSet>,
 }
 
-async fn validate_ids(db: &PgPool, table: &str, ids: &[i128], msg: &str) -> Result<Vec<i32>, FieldError> {
+async fn validate_ids(db: &mut sqlx::PgConnection, table: &str, ids: &[i128], msg: &str) -> Result<Vec<i32>, FieldError> {
     let in_range: Vec<i32> = ids.iter().filter_map(|i| i32::try_from(*i).ok()).collect();
     let sql = format!("SELECT id FROM {table} WHERE id = ANY($1) ORDER BY id");
-    let rows: Vec<(i32,)> = sqlx::query_as(&sql).bind(&in_range).fetch_all(db).await.map_err(|e| {
+    let rows: Vec<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(&in_range).fetch_all(db).await.map_err(|e| {
         tracing::error!(target: "pl_mail", "set_permissions lookup failed: {e}");
         drf::err(msg)
     })?;
@@ -512,6 +562,15 @@ async fn validate_ids(db: &PgPool, table: &str, ids: &[i128], msg: &str) -> Resu
 
 /// `SetPermissionsMixin.validate_set_permissions`.
 pub async fn validate_set_permissions(db: &PgPool, sp: &SetPermissions) -> Result<ValidSetPermissions, FieldError> {
+    let mut conn = db.acquire().await.map_err(|e| {
+        tracing::error!(target: "pl_mail", "set_permissions lookup failed: {e}");
+        drf::err("Some users in don't exist or were specified twice.")
+    })?;
+    validate_set_permissions_on(&mut conn, sp).await
+}
+
+/// [`validate_set_permissions`] on a connection (PR-009).
+pub async fn validate_set_permissions_on(conn: &mut sqlx::PgConnection, sp: &SetPermissions) -> Result<ValidSetPermissions, FieldError> {
     const U: &str = "Some users in don't exist or were specified twice.";
     const G: &str = "Some groups in don't exist or were specified twice.";
     let mut out = ValidSetPermissions::default();
@@ -519,10 +578,10 @@ pub async fn validate_set_permissions(db: &PgPool, sp: &SetPermissions) -> Resul
         if let Some(ps) = src {
             let mut v = ValidPermSet::default();
             if let Some(u) = &ps.users {
-                v.users = Some(validate_ids(db, "auth_user", u, U).await?);
+                v.users = Some(validate_ids(&mut *conn, "auth_user", u, U).await?);
             }
             if let Some(g) = &ps.groups {
-                v.groups = Some(validate_ids(db, "auth_group", g, G).await?);
+                v.groups = Some(validate_ids(&mut *conn, "auth_group", g, G).await?);
             }
             *dst = Some(v);
         }
@@ -566,7 +625,7 @@ pub async fn apply_set_permissions(tx: &mut Transaction<'_, Postgres>, model: Mo
                  AND permission_id IN (SELECT id FROM auth_permission WHERE codename = $3) \
                  AND NOT ({col} = ANY($4))"
             );
-            sqlx::query(&del).bind(ct).bind(&object_pk).bind(&codename).bind(ids).execute(&mut **tx).await?;
+            sqlx::query(sqlx::AssertSqlSafe(&*del)).bind(ct).bind(&object_pk).bind(&codename).bind(ids).execute(&mut **tx).await?;
             if ids.is_empty() {
                 continue;
             }
@@ -576,7 +635,7 @@ pub async fn apply_set_permissions(tx: &mut Transaction<'_, Postgres>, model: Mo
                  ON CONFLICT DO NOTHING"
             );
             let pids: Vec<i32> = perm_ids.iter().map(|r| r.0).collect();
-            sqlx::query(&ins).bind(ct).bind(&object_pk).bind(&pids).bind(ids).execute(&mut **tx).await?;
+            sqlx::query(sqlx::AssertSqlSafe(&*ins)).bind(ct).bind(&object_pk).bind(&pids).bind(ids).execute(&mut **tx).await?;
         }
     }
     Ok(())
@@ -587,13 +646,24 @@ pub async fn resolve_user_pk(db: &PgPool, v: &Value) -> Result<i32, FieldError> 
     resolve_pk(db, "auth_user", v).await
 }
 
+/// [`resolve_user_pk`] on a connection (PR-009).
+pub async fn resolve_user_pk_on(db: &mut sqlx::PgConnection, v: &Value) -> Result<i32, FieldError> {
+    resolve_pk_on(db, "auth_user", v).await
+}
+
 /// Generic PK lookup against a table without restriction.
 pub async fn resolve_pk(db: &PgPool, table: &str, v: &Value) -> Result<i32, FieldError> {
+    let mut conn = db.acquire().await.map_err(|_| drf::pk_does_not_exist(v))?;
+    resolve_pk_on(&mut conn, table, v).await
+}
+
+/// [`resolve_pk`] on a connection (PR-009).
+pub async fn resolve_pk_on(db: &mut sqlx::PgConnection, table: &str, v: &Value) -> Result<i32, FieldError> {
     match drf::pk_lookup(v)? {
         drf::PkLookup::OutOfRange => Err(drf::pk_does_not_exist(v)),
         drf::PkLookup::Id(id) => {
             let sql = format!("SELECT id FROM {table} WHERE id = $1");
-            let row: Option<(i32,)> = sqlx::query_as(&sql).bind(id).fetch_optional(db).await.map_err(|_| drf::pk_does_not_exist(v))?;
+            let row: Option<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(id).fetch_optional(db).await.map_err(|_| drf::pk_does_not_exist(v))?;
             row.map(|r| r.0).ok_or_else(|| drf::pk_does_not_exist(v))
         }
     }
@@ -603,6 +673,13 @@ pub async fn resolve_pk(db: &PgPool, table: &str, v: &Value) -> Result<i32, Fiel
 /// the same order as the single queries (first faulty entry wins), but only one
 /// query (review 2 N29).
 pub async fn resolve_pks(db: &PgPool, table: &str, items: &[Value]) -> Result<Vec<i32>, FieldError> {
+    let Some(first) = items.first() else { return resolve_in_order(items, Vec::new(), &Default::default()) };
+    let mut conn = db.acquire().await.map_err(|_| drf::pk_does_not_exist(first))?;
+    resolve_pks_on(&mut conn, table, items).await
+}
+
+/// [`resolve_pks`] on a connection (PR-009).
+pub async fn resolve_pks_on(db: &mut sqlx::PgConnection, table: &str, items: &[Value]) -> Result<Vec<i32>, FieldError> {
     let lookups: Vec<Result<drf::PkLookup, FieldError>> =
         items.iter().map(|it| if it.is_null() { Err(drf::pk_does_not_exist(it)) } else { drf::pk_lookup(it) }).collect();
     let candidates: Vec<i32> = lookups
@@ -618,7 +695,7 @@ pub async fn resolve_pks(db: &PgPool, table: &str, items: &[Value]) -> Result<Ve
     } else {
         let sql = format!("SELECT id FROM {table} WHERE id = ANY($1)");
         let rows: Vec<(i32,)> =
-            sqlx::query_as(&sql).bind(&candidates).fetch_all(db).await.map_err(|_| drf::pk_does_not_exist(&items[0]))?;
+            sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(&candidates).fetch_all(db).await.map_err(|_| drf::pk_does_not_exist(&items[0]))?;
         rows.into_iter().map(|r| r.0).collect()
     };
     resolve_in_order(items, lookups, &existing)

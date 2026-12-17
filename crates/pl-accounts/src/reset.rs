@@ -93,15 +93,40 @@ pub async fn check_token(ctx: &Ctx, u: &User, token: &str) -> R<bool> {
     Ok(num_seconds_now(ctx) - ts <= PASSWORD_RESET_TIMEOUT)
 }
 
+/// Does a stored `account_emailaddress` row still entitle its user to account recovery (PR-365)?
+///
+/// allauth keeps `auth_user.email` equal to the primary address. The profile and user API only
+/// write `auth_user.email`; when that differs from the primary row (or is empty), the address was
+/// replaced or removed there afterwards and the rows are leftovers. So: the profile address
+/// itself always counts; any other row only while the primary row still equals the profile
+/// address (the allauth-consistent state, e.g. several addresses from an identity provider).
+fn recovery_address_valid(address: &str, user_email: &str, primary: Option<&str>) -> bool {
+    let eq = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    if user_email.is_empty() {
+        return false;
+    }
+    eq(address, user_email) || primary.is_some_and(|p| eq(p, user_email))
+}
+
 /// `filter_users_by_email(email, is_active=True, prefer_verified=True, for_login=True)`.
+/// Deviations: stored addresses compare case-insensitively in SQL (PR-375) and withdrawn
+/// addresses are skipped ([`recovery_address_valid`]).
 async fn users_by_email(ctx: &Ctx, email: &str) -> R<Vec<User>> {
     let email = email.to_lowercase();
-    let rows: Vec<(i64, String, bool)> =
-        sqlx::query_as("SELECT user_id::int8, email, verified FROM account_emailaddress WHERE email = $1 ORDER BY id")
-            .bind(&email)
-            .fetch_all(ctx.st.db())
-            .await?;
-    let mut mails: Vec<(i64, bool)> = rows.into_iter().filter(|(_, e, _)| e.to_lowercase() == email).map(|(u, _, v)| (u, v)).collect();
+    let rows: Vec<(i64, String, bool, String, Option<String>)> = sqlx::query_as(
+        "SELECT e.user_id::int8, e.email, e.verified, u.email, \
+                (SELECT p.email FROM account_emailaddress p WHERE p.user_id = e.user_id AND p.\"primary\" ORDER BY p.id LIMIT 1) \
+         FROM account_emailaddress e JOIN auth_user u ON u.id = e.user_id \
+         WHERE lower(e.email) = $1 ORDER BY e.id",
+    )
+    .bind(&email)
+    .fetch_all(ctx.st.db())
+    .await?;
+    let mut mails: Vec<(i64, bool)> = rows
+        .into_iter()
+        .filter(|(_, e, _, user_email, primary)| e.to_lowercase() == email && recovery_address_valid(e, user_email, primary.as_deref()))
+        .map(|(u, _, v, _, _)| (u, v))
+        .collect();
     let verified: Vec<(i64, bool)> = mails.iter().copied().filter(|(_, v)| *v).collect();
     let is_verified = !verified.is_empty();
     if is_verified {
@@ -110,7 +135,7 @@ async fn users_by_email(ctx: &Ctx, email: &str) -> R<Vec<User>> {
     let mut ids: Vec<i64> = mails.into_iter().map(|(u, _)| u).collect();
     if !is_verified {
         let rows: Vec<(i64, String)> =
-            sqlx::query_as("SELECT id::int8, email FROM auth_user WHERE email = $1").bind(&email).fetch_all(ctx.st.db()).await?;
+            sqlx::query_as("SELECT id::int8, email FROM auth_user WHERE lower(email) = $1").bind(&email).fetch_all(ctx.st.db()).await?;
         ids.extend(rows.into_iter().filter(|(_, e)| e.to_lowercase() == email).map(|(i, _)| i));
     }
     ids.sort_unstable();
@@ -134,7 +159,7 @@ fn mail_wrap(ctx: &Ctx, content: &str) -> String {
 }
 
 fn subject(ctx: &Ctx, s: &str) -> String {
-    format!("[{}] {s}", ctx.s.site_name)
+    crate::mail::prefixed_subject(&ctx.s.site_name, s)
 }
 
 /// `get_reset_password_from_key_url` (paperless: `PAPERLESS_URL` + path, otherwise absolute URI with
@@ -147,13 +172,62 @@ fn from_key_url(ctx: &Ctx, key: &str) -> String {
     }
 }
 
+/// Rate-limit key of an address for `reset_password` (PaperRust, security audit 2026-12
+/// finding C): trimmed, lowercased, local part cut at the first `+`, so `victim+1@host`,
+/// `victim+2@host`, … share one counter. Only the key is normalised; the mail still goes to the
+/// address as entered. allauth uses the address as entered (lowercased).
+pub fn reset_rate_key(email: &str) -> String {
+    let email = email.trim().to_lowercase();
+    match email.rsplit_once('@') {
+        Some((local, domain)) => {
+            let local = local.split('+').next().unwrap_or(local);
+            format!("{local}@{domain}")
+        }
+        None => email,
+    }
+}
+
+/// Instance-wide limit of outgoing password-reset mails (PaperRust, audit 2026-12 finding C):
+/// at most 100 per hour for the whole instance, through the allauth rate-limit mechanism with a
+/// fixed key.
+pub const RESET_MAIL_GLOBAL_RATE: &str = "100/h/key";
+/// Action name and fixed key of [`RESET_MAIL_GLOBAL_RATE`].
+const RESET_MAIL_GLOBAL_ACTION: &str = "reset_password_mail_global";
+const RESET_MAIL_GLOBAL_KEY: &str = "paperrust-instance";
+
+/// Take one unit of the instance-wide mail budget; `false` = cap reached: send nothing and log
+/// a warning (the page still answers as on success, so the cap reveals nothing).
+async fn global_mail_budget(ctx: &Ctx) -> R<bool> {
+    let subj = Subject { ip: None, key: Some(RESET_MAIL_GLOBAL_KEY), user_id: None };
+    let ok = ratelimit::consume(&ctx.cache, RESET_MAIL_GLOBAL_ACTION, RESET_MAIL_GLOBAL_RATE, &subj, false)
+        .await
+        .map_err(|e| Internal(e.0))?
+        .is_some();
+    if !ok {
+        tracing::warn!(
+            target: "paperless.auth",
+            limit = RESET_MAIL_GLOBAL_RATE,
+            "password reset mail not sent: instance-wide limit of reset mails per hour reached"
+        );
+    }
+    Ok(ok)
+}
+
 async fn send_reset_mails(ctx: &Ctx, email: &str, users: &[User]) -> R<()> {
     let l = ctx.lang;
     if users.is_empty() {
         if !ctx.s.account_email_unknown_accounts {
             return Ok(());
         }
-        let signup = format!("{}://{}{}", ctx.s.account_default_http_protocol, ctx.host(), page::url(ctx, "account_signup"));
+        if !global_mail_budget(ctx).await? {
+            return Ok(());
+        }
+        // PR-037: bound to `PAPERLESS_URL` when set, like the reset link below
+        let signup_path = page::url(ctx, "account_signup");
+        let signup = match &ctx.s.paperless_url {
+            Some(_) => crate::emailaddr::mail_link(ctx, &signup_path),
+            None => format!("{}://{}{signup_path}", ctx.s.account_default_http_protocol, ctx.host()),
+        };
         let body = format!(
             "{}\n\n{}\n\n{}\n\n{signup}",
             crate::i18n::tf(l, "auth.mail.unknown_text", &[("EMAIL", email)]),
@@ -170,6 +244,9 @@ async fn send_reset_mails(ctx: &Ctx, email: &str, users: &[User]) -> R<()> {
         return Ok(());
     }
     for u in users {
+        if !global_mail_budget(ctx).await? {
+            return Ok(());
+        }
         let token = make_token(ctx, u).await?;
         let key = format!("{}-{token}", int_to_base36(u.id));
         let url = from_key_url(ctx, &key);
@@ -217,13 +294,15 @@ async fn reset_view(ctx: &mut Ctx) -> R<Response> {
         let raw = ctx.post("email").unwrap_or("").trim().to_string();
         if raw.is_empty() {
             errors.push(vec![tr!(ctx.lang, "auth.error.required").to_string()]);
-        } else if !pl_auth_api::http::is_valid_email(&raw) {
+        } else if !crate::emailaddr::is_valid_email(&raw) {
             errors.push(vec![tr!(ctx.lang, "auth.error.email_invalid").to_string()]);
         } else {
             let email = raw.to_lowercase();
             let users = users_by_email(ctx, &email).await?;
             let ip = ctx.client_ip()?;
-            let subj = Subject { ip: ip.as_deref(), key: Some(&email), user_id: None };
+            // Audit 2026-12 finding C: `a+1@x`, `a+2@x`, … share one per-address counter
+            let rate_key = reset_rate_key(&email);
+            let subj = Subject { ip: ip.as_deref(), key: Some(&rate_key), user_id: None };
             if ratelimit::consume(&ctx.cache, "reset_password", Settings::rate_limits("reset_password"), &subj, false)
                 .await
                 .map_err(|e| Internal(e.0))?
@@ -325,12 +404,31 @@ async fn set_password_form(ctx: &mut Ctx, u: User) -> R<Response> {
             e2.push(tr!(ctx.lang, "auth.error.password_mismatch").to_string());
         }
         if e1.is_empty() && e2.is_empty() {
-            let pw = p1.clone();
-            let enc = tokio::task::spawn_blocking(move || pl_authz::hashers::make_password(&pw)).await?;
-            pl_authz::user::update_password(ctx.st.db(), u.id, &enc).await?;
-            // PaperRust: revoke device tokens (`prt_…`); DRF token stays as upstream
-            // (security review 2026-11-19 F13).
-            pl_authz::device::revoke_all_for_user(ctx.st.db(), u.id).await?;
+            // DoS audit 2026-12: bounded hashing slots (503 when overloaded)
+            let enc = pl_authz::hashers::make_password_gated(&p1).await?;
+            // PaperRust: new password + revocation of the device tokens (`prt_…`) in one
+            // transaction; DRF token stays as upstream (security review 2026-11-19 F13).
+            // PR-034: the write is bound to the password state the reset key was checked against
+            // (the key's hash contains it). Of several overlapping forms with the same key only
+            // the first changes the row; the others, and a key overtaken by any other password
+            // change, find a different hash and get the "bad token" page.
+            let mut tx = ctx.st.db().begin().await?;
+            let changed = sqlx::query("UPDATE auth_user SET password = $1 WHERE id = $2 AND password = $3")
+                .bind(&enc)
+                .bind(u.id)
+                .bind(&u.password)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            if changed == 0 {
+                tx.rollback().await?;
+                ctx.session.pop(INTERNAL_RESET_SESSION_KEY);
+                let mut m = page::base(ctx, &[]).await?;
+                m.insert("token_fail".into(), Value::Bool(true));
+                return page::render("password_reset_from_key.html", m, StatusCode::OK);
+            }
+            pl_authz::device::revoke_all_for_user_tx(&mut tx, u.id).await?;
+            tx.commit().await?;
             // finalize_password_reset: delete login_failed counter per email address
             let rows: Vec<(String,)> =
                 sqlx::query_as("SELECT email FROM account_emailaddress WHERE user_id = $1").bind(u.id).fetch_all(ctx.st.db()).await?;
@@ -372,6 +470,59 @@ mod tests {
         let s = super::Settings::from_core(&cfg);
         let m = super::Mail { from: "a@localhost".into(), to: "niemand@example.invalid".into(), subject: "x".into(), body: "y".into() };
         assert!(!super::deliver(&s, &m).await);
+    }
+
+    /// PR-365: an address that was replaced or removed in the profile no longer entitles to a
+    /// reset link; the allauth-consistent state (primary row = profile address) keeps all rows.
+    #[test]
+    fn withdrawn_addresses_do_not_recover() {
+        use super::recovery_address_valid as valid;
+        // profile address itself, any spelling, with or without rows
+        assert!(valid("new@example.invalid", "New@Example.invalid", None));
+        assert!(valid("a@example.invalid", "a@example.invalid", Some("a@example.invalid")));
+        // secondary address of a consistent account (e.g. from the identity provider)
+        assert!(valid("second@example.invalid", "a@example.invalid", Some("A@example.invalid")));
+        // profile address replaced: the old primary row and other leftovers are withdrawn
+        assert!(!valid("old@example.invalid", "new@example.invalid", Some("old@example.invalid")));
+        assert!(!valid("other@example.invalid", "new@example.invalid", Some("old@example.invalid")));
+        // profile address removed: nothing recovers
+        assert!(!valid("old@example.invalid", "", Some("old@example.invalid")));
+        assert!(!valid("old@example.invalid", "", None));
+        // leftover row without any primary row
+        assert!(!valid("old@example.invalid", "new@example.invalid", None));
+    }
+
+    /// Audit 2026-12 finding C: plus-addressing and spelling variants share one rate key.
+    #[test]
+    fn reset_rate_key_is_normalised() {
+        use super::reset_rate_key as k;
+        assert_eq!(k("victim@example.invalid"), "victim@example.invalid");
+        assert_eq!(k(" Victim+1@Example.INVALID "), "victim@example.invalid");
+        assert_eq!(k("victim+a+b@example.invalid"), "victim@example.invalid");
+        assert_eq!(k("+x@example.invalid"), "@example.invalid");
+        assert_ne!(k("victim@example.invalid"), k("other@example.invalid"));
+        // the domain part is kept as is (a `+` there is not a sub-address)
+        assert_eq!(k("a@b+c.invalid"), "a@b+c.invalid");
+        // 100 variants: still one key
+        let keys: std::collections::BTreeSet<String> = (0..100).map(|i| k(&format!("victim+{i}@example.invalid"))).collect();
+        assert_eq!(keys.len(), 1);
+    }
+
+    /// Audit 2026-12 finding C: the instance-wide cap allows 100 reset mails per hour, then
+    /// refuses (fixed key, independent of address and client).
+    #[tokio::test]
+    async fn global_reset_mail_cap() {
+        use crate::ratelimit::{Subject, consume};
+        let env = pl_core::config::Env::from_pairs([("PAPERLESS_DBHOST", "127.0.0.1"), ("PAPERLESS_SECRET_KEY", "test-only")]);
+        let state = pl_core::AppState::new(pl_core::Config::from_env_map(env).unwrap()).unwrap();
+        let cache = crate::cache::Cache::backend_only(&state);
+        let subj = Subject { ip: None, key: Some(super::RESET_MAIL_GLOBAL_KEY), user_id: None };
+        for i in 0..100 {
+            assert!(consume(&cache, super::RESET_MAIL_GLOBAL_ACTION, super::RESET_MAIL_GLOBAL_RATE, &subj, false).await.unwrap().is_some(), "{i}");
+        }
+        assert!(consume(&cache, super::RESET_MAIL_GLOBAL_ACTION, super::RESET_MAIL_GLOBAL_RATE, &subj, false).await.unwrap().is_none());
+        let rates = crate::ratelimit::parse_rates(super::RESET_MAIL_GLOBAL_RATE);
+        assert_eq!((rates[0].amount, rates[0].duration), (100, 3600.0));
     }
 
     #[test]

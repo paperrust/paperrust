@@ -403,6 +403,9 @@ PaperlessObjectPermissions)` → globales Modellrecht nach Methode (POST `add_do
   `{"Version Deleted": ["None", id]}` + `{"reason": "Version deleted", "version_id": id}` (Akteur
   explizit), `document_updated` (Workflows + Hook). Antwort `{"result": "OK", "current_version_id":
   <neueste lebende Version nach version_index DESC NULLS LAST, id DESC, sonst Wurzel>}`.
+  PaperRust: Sperren (Wurzel, dann Version), Soft-Delete, Wurzel `modified` und LogEntry in **einer**
+  Transaktion (`versions::delete_version_tx`) – scheitert der LogEntry, ist auch nichts gelöscht
+  (upstream: kein `ATOMIC_REQUESTS`, Löschung bleibt trotz 500; Review 2026-11-27).
 * **PATCH `versions/{version_id}/`**: zuerst `DocumentVersionLabelSerializer` (`version_label` Pflicht,
   blank/null erlaubt, max 64, strip → leer = None), dann Wurzel/Rechte (`change_document`)/Version wie
   oben; `version.save(update_fields=["version_label"])` (auditlog-Diff der Version + Dateinamen-
@@ -410,6 +413,11 @@ PaperlessObjectPermissions)` → globales Modellrecht nach Methode (POST `add_do
   `{"reason": "Version label updated", "version_id": id}`, `document_updated`. Antwort `{"id", "added"
   (DRF-JSONEncoder: ISO in UTC mit `Z`, Mikrosekunden nur wenn ≠ 0), "version_label", "checksum",
   "is_root"}`.
+  PaperRust (`versions::rename_version_tx`, Review 2026-11-27): Sperren (Wurzel, dann Version), Version
+  **unter der Zeilensperre** neu lesen (alter Name daher korrekt auch bei gleichzeitigen Umbenennungen;
+  upstream liest ihn vorher), speichern, Wurzel `modified`, LogEntry – alles in einer Transaktion
+  (scheitert der LogEntry, bleibt der alte Name). Version inzwischen im Papierkorb → 404 (upstream
+  würde die gelöschte Zeile umbenennen).
 * **POST `update_version/`** (`parser_classes=[MultiPartParser]`; anderer Content-Type mit Körper → 415,
   leerer Körper → leere Daten): `DocumentVersionSerializer` (`document` FileField + `validate_document`
   wie `post_document`: leer → `The submitted file is empty.`, MIME nicht unterstützt → `File type <mime>
@@ -528,9 +536,16 @@ ungültiges Token × v9/v10 × 8 Pfade mit Paginierung/`full_perms`): 112 vergli
 2. **Celery `task-sent`-Ereignis** wird nicht gesendet (kein Celery; Aufgaben in der PaperRust-Warteschlange).
 3. ~~JSON-Parse-Fehlertext~~ behoben: `ApiError::json_body_parse_error(body, e)` (Python-`json`-Text aus pl-core).
 4. **auditlog `cid`** nur aus `X-Correlation-ID`.
-   auditlog-Akteur (`actor_id`/`actor_email` der Middleware): gesetzt bei Session, AutoLogin, RemoteUser
-   (`pl_core::client::audit_actor` + `user::request_user_source`, wie pl-objects), NULL bei Token, Basic,
-   DebugAngular (DRF-Authentifizierung nach der Middleware).
+   auditlog-Akteur (`actor_id`/`actor_email`): seit 2026-11-29 (Audit PR-374) bei **jeder**
+   angemeldeten Anfrage der angemeldete Benutzer (`pl_core::client::audit_actor_attributed`,
+   `user::records_audit_actor`), auch bei Token, Basic, DebugAngular. upstream: nur Session, AutoLogin,
+   RemoteUser, sonst NULL (`user::middleware_sets_actor` bildet diese Regel weiter ab, wird aber von den
+   Schreibpfaden nicht mehr benutzt). Zugangsdaten selbst stehen nie im Audit.
+   auditlog-Herkunft (`remote_addr`/`remote_port`): seit 2026-11-29 (Audit PR-305) die TCP-Gegenstelle;
+   `X-Forwarded-For`/`X-Forwarded-Port` zählen nur, wenn die Gegenstelle in `PAPERLESS_TRUSTED_PROXIES`
+   steht (`audit::RequestMeta::for_state` → `pl_core::client::audit_remote_trusted`, Kette von rechts).
+   upstream übernimmt die Header von jedem. Folge für Installationen hinter einem Reverse-Proxy **ohne**
+   `PAPERLESS_TRUSTED_PROXIES`: im Audit steht die Adresse des Proxys, der Port ist NULL.
 5. `add_tag`: `document_ids` aufsteigend (upstream Python-`set`).
 6. Typfehler in `parameters` → 500 wie upstream.
 7. **Windows-Referenz:** upstream speichert unter Windows `str(Path)` mit `\` in `filename`; für einen
@@ -691,6 +706,18 @@ ungültiges Token × v9/v10 × 8 Pfade mit Paginierung/`full_perms`): 112 vergli
     - Parity tests against the v3.4.2 reference (`tests/write_parity.rs`, `w23_parity.rs`) differ in
       the `format` field and the validation cases above – accepted difference.
 
+21. **DoS audit 2026-12: `bulk_edit` `reprocess` does not stack tasks.** Before enqueueing, one query
+    (`bulk_edit::WAITING_REPROCESS_SQL`, whole id list at once) finds documents that already have a
+    waiting `update_document_content_maybe_archive_file` task with the same options (`remote_ocr`,
+    `ai_ocr`): PaperRust queue, `state = 'queued'`, never delivered (`attempts = 0`), not revoked, not
+    expired. Those documents get no second task; the others are enqueued as before (same kwargs). A
+    waiting task runs on the current document state anyway, so a repeated call only repeated the OCR
+    work. Different options (e.g. a new `remote_ocr: true`) still enqueue. Not atomic: two calls at
+    the same moment can both enqueue (bounded by the number of concurrent requests). Without the
+    PaperRust queue table nothing is skipped. upstream enqueues one task per document on every call.
+    Test `bulk_edit::tests::reprocess_sources_deduplicated_in_order` (options shape); the query itself
+    needs a database (not run).
+
 ## Umsetzung (Rust)
 
 | Modul | Inhalt |
@@ -698,7 +725,7 @@ ungültiges Token × v9/v10 × 8 Pfade mit Paginierung/`full_perms`): 112 vergli
 | `update.rs` | PUT/PATCH (View + `DocumentSerializer.update`), DELETE, `log_ctx` |
 | `serializer.rs` | Eingabevalidierung DocumentSerializer / CustomFieldInstanceSerializer, `uri_validator`, Datum |
 | `docs.rs` | Dokument-Instanzen: `save(update_fields)` mit auditlog + Dateiname, Tags add/remove/clear/set |
-| `cfi.rs` | CustomFieldInstance: update_or_create, create, save, soft/hard delete, restore, doclinks |
+| `cfi.rs` | CustomFieldInstance: update_or_create, create, save, soft/hard delete, restore, doclinks; `update_or_create_deferred`/`soft_delete_deferred` = same DB/auditlog part without the `post_save` file move (`files::after_custom_field_saved`), for callers that run `update_filename_and_move_files` after their commit (pl-server `ConsumerDocWriter`, 2026-11-28) |
 | `softdelete.rs` | Soft-Delete-Kaskade, Restore, `empty_trash` |
 | `files.rs` | `update_filename_and_move_files`, `cleanup_document_deletion`, `MediaLock` |
 | `workflows.rs` | Trigger „Dokument geändert“ |
@@ -825,3 +852,127 @@ Bricht die Datenbank während `bulk_edit` weg, antwortete die Route mit 400 „E
 check logs for more detail.“ (Transaktion zurückgerollt, nichts geändert). Jetzt 503 „The database is
 temporarily not reachable…“ (pl-core `ApiError::db_unavailable`). `ApiError::Database` wird über
 `From<sqlx::Error> for pl_core::ApiError` gerendert (503 bei nicht erreichbarer DB, sonst 500 wie bisher).
+
+## Review 2026-11-27: Umbenennen bei fehlgeschlagenem Commit (`files.rs`)
+
+- `move_under_lock` verschiebt Original/Archiv auf der Platte, bevor die Transaktion (bzw. der
+  Sicherungspunkt) von `update_one` committet. Bisher wurde ein Commit-Fehler nur geloggt; die Dateien
+  blieben am neuen Pfad, die Zeile zeigte auf den alten, leeren. Jetzt liefert `move_under_lock` die
+  durchgeführten Verschiebungen mit (`FileMove`), `commit_or_undo` schiebt sie bei Commit-Fehler in
+  umgekehrter Reihenfolge zurück (alten Ordner neu anlegen, neuen leeren Ordner entfernen), überschreibt
+  nie eine Datei am alten Pfad und loggt `error`, wenn das Zurückschieben scheitert; danach keine
+  Versions-Rekursion (wie upstream nur geloggt, kein Fehler an den Aufrufer). Tests ohne DB über die
+  Commit-Naht: `files::tests::failed_commit_moves_files_back`, `failed_commit_never_overwrites_old_path`.
+- **Offen:** läuft `update_one` in einem Sicherungspunkt einer Aufrufer-Transaktion und scheitert erst
+  deren Commit, bleiben die Dateien verschoben (der Sicherungspunkt war schon freigegeben). Das braucht
+  eine Änderung bei den Aufrufern (`update.rs`, Stapel-Aktionen).
+
+## Audit 2026-11-29 (Befunde PR-205 … PR-403, Paket `pl-documents-write`)
+
+Der bisher offene Punkt aus „Review 2026-11-27“ (Sicherungspunkt freigegeben, äußere Transaktion
+scheitert) ist erledigt: `txscope.rs`.
+
+### Neue Bausteine
+
+- **`txscope.rs`** (PR-215, PR-402): Rahmen um genau eine Transaktion (`begin … commit`) eines
+  Schreibpfads. Darin vermerkt `files::update_one` jede Umbenennung, deren Sicherungspunkt freigegeben
+  wurde; endet der Rahmen mit Fehler (späterer Schritt oder Commit), werden die Dateien unter
+  `MEDIA_LOCK` zurückgeschoben (`files::undo_moves`, überschreibt nie). Wirkungen, die nur für einen
+  gebuchten Lauf gelten (Workflow-Aktion „Passwort entfernen“), laufen erst nach erfolgreichem Ende.
+  Verwendet in `update.rs` (PATCH/PUT, Workflow-Lauf, Versionsinhalt, ASN-Ablageort), `views.rs`
+  (`bulk_edit`), `tasks.rs` (`bulk_edit.delete`), `versions.rs` (Version löschen), `notes.rs`.
+  Aufrufer anderer Crates mit eigener Transaktion haben keinen Rahmen: Verhalten wie bisher.
+- **`file_cleanup.rs`** + Migration `pl_documents_write.0002_paperrust_file_cleanup` (PR-216, PR-217):
+  Tabelle `paperrust_file_cleanup` (Dokument-ID, Dateiname, Archivname, MIME-Typ). Beim Leeren des
+  Papierkorbs werden die Zeilen in derselben Transaktion wie das Löschen geschrieben; die Dateien
+  werden erst nach dem Commit entfernt, danach die Zeile. Stirbt der Prozess dazwischen, räumt der
+  nächste `empty_trash`-Lauf nach (`replay_pending`, nur Zeilen älter als 10 Minuten, nur wenn weder
+  das Dokument noch ein anderes Dokument mit gleichem Dateinamen existiert). Ohne die Tabelle
+  (Migration noch nicht gelaufen) entfällt nur das Nachräumen nach Neustart.
+
+### Known differences (zusätzlich)
+
+- **PATCH/PUT `/api/documents/{id}/` (PR-213):** Nach dem Zeilenlock wird neu entschieden: Dokument,
+  Benutzer (aktiv, Gruppen, Modellrechte) und Objektrecht `change_document` werden in der Transaktion
+  neu gelesen; die Eigentümerprüfung für `owner`/`set_permissions` gilt gegen den jetzt gespeicherten
+  Eigentümer. Upstream entscheidet mit der Kopie aus `get_object()`. Folge: nach Besitzerwechsel oder
+  Entzug während des Wartens 403 (bzw. 404, wenn das Dokument inzwischen im Papierkorb liegt).
+- **`bulk_edit`, `reprocess`, Hintergrundpfad, `merge_as_versions` (PR-214, PR-255):** Die Prüfung
+  `_has_document_permissions` wird in der Schreibtransaktion nach dem Sperren wiederholt (Benutzer neu
+  geladen); bei Verlust 403 „Insufficient permissions“ bzw. Aufgabe `PermissionDenied`.
+  `merge_as_versions` prüft unter den Sperren zusätzlich die Versionsbeziehungen neu (gleiche Texte wie
+  die Validierung: „Only top-level documents can be merged as versions.“, „Documents with existing
+  versions cannot be merged into another document.“) – gegenläufige Zusammenführungen können keinen
+  Zyklus mehr bilden.
+- **Folgeaufträge von `bulk_edit` (PR-218):** Mit der PaperRust-Warteschlange werden sie in der
+  Transaktion der Änderung eingereiht (`PgQueue::enqueue_in`), nicht mehr nach dem Commit.
+- **`POST /api/trash/` `empty` (PR-217):** eine Transaktion; bei Fehler wird nichts gelöscht und die
+  Antwort ist 500 „Error emptying trash, nothing was deleted. Check logs for more detail.“ (DB nicht
+  erreichbar: 503). Upstream schluckt den Fehler und antwortet `{"result": "OK"}`.
+- **Leeren des Papierkorbs (PR-216):** Dateien werden nach dem Commit entfernt (upstream: im
+  `post_delete`-Signal vor dem Commit).
+- **Endgültiges Löschen (PR-381):** entfernt zusätzlich die Zeilen des Dokuments in
+  `paperrust_doc_date`, `paperrust_doc_date_state`, `paperrust_timeline_state` (falls vorhanden).
+- **Version löschen (PR-219):** der Suchindex-Eintrag der Version wird erst nach dem gebuchten Löschen
+  entfernt (upstream: davor).
+- **Notizen (PR-220):** Anlegen und Löschen sind je eine Transaktion (Notiz, Auditeinträge,
+  `modified`); upstream schreibt jede Anweisung einzeln.
+- **`update_version` (PR-221):** Zieldokument und Objektrecht werden vor dem Lesen des Bodys geprüft
+  (ungültiger Upload ohne Recht: 404/403 statt 400). Grenzen: `PAPERRUST_UPLOAD_MAX_BYTES` (Standard
+  2 GiB, `0` = keine; Überschreitung 413, Spool wird freigegeben), `PAPERRUST_UPLOAD_PARALLEL`
+  (Standard 4 gleichzeitig spoolende Anfragen, weitere warten).
+- **`update_version`, Formularfelder (PR-240):** höchstens 1000 Nicht-Datei-Teile je Anfrage (Djangos
+  `DATA_UPLOAD_MAX_NUMBER_FIELDS`, auch leere zählen; darüber 400 wie `TooManyFieldsSent`), und die
+  Feldnamen zählen gegen die 2,5-MiB-Grenze, bevor ihr Inhalt gelesen wird (`versions::read_form`, wie
+  `pl-server/src/upload.rs::read_multipart`). Test `too_many_or_too_long_fields_are_refused`.
+- **`bulk_edit` `run_workflow` (PR-267):** die eingereihte Aufgabe `run_workflows_for_documents` trägt
+  `actor_id` = anfragender Benutzer in den kwargs (`bulk_edit::name_actor`, aufgerufen in `views.rs`
+  nach `execute`). Der Worker prüft damit beim Ausführen erneut, ob der Benutzer noch aktiv ist und die
+  Dokumente noch ändern darf. Test `manual_run_names_its_user`.
+- **`bulk_edit` `split` (PR-223):** höchstens 5000 Gruppen und 50000 Seiten über alle Gruppen
+  (sonst „invalid pages specified“); bei den PDF-Methoden wird das Änderungsrecht auf `documents` vor
+  der methodenspezifischen Validierung geprüft (403 vor 400).
+- **`bulk_edit` `rotate`/`split` (PR-225):** ein Verarbeitungs- oder Einreihfehler ergibt 400 „Error
+  performing bulk edit, check logs for more detail.“; bei `rotate` werden die übrigen Dokumente
+  trotzdem bearbeitet, das Log nennt die fehlgeschlagenen. Upstream antwortet „OK“.
+- **`convert_pdf` (PR-224):** mehrseitige Bilder mit Transparenz werden mit 400 abgelehnt statt
+  einseitig umgewandelt.
+- **Dokumentlink-Felder (PR-398, PR-399, PR-400):** Zielzeilen werden vor dem Lesen der
+  Rückverweisliste gesperrt (id-Reihenfolge); die Massenänderung spiegelt die Rückverweise vor dem
+  Speichern der neuen Liste (wie PATCH; upstream danach, lässt entfernte Gegenverweise stehen);
+  akzeptierte Kennungen (`"7"`, `7.0`, `true`) werden als Ganzzahlen gespeichert (upstream speichert
+  die Eingabe unverändert).
+- **Workflow „Passwort entfernen“ (PR-402, PR-403):** bei „Dokument aktualisiert“ startet die Aktion
+  erst nach dem Commit des Workflow-Laufs; beim Eingangs-Trigger gilt eine Vormerkung nur für die
+  Datei, für die sie angelegt wurde (Größe + Änderungszeit), nicht älter als 24 h, jede Aktion einmal.
+- **`redact` (PR-388, PR-389, PR-390; Route in `docs/contract/pl-pdftools.md` §4):** neue optionale
+  Felder `source_version` (weicht sie von der neuesten Version ab: 409) und `verify_terms` (nach dem
+  Schwärzen wird das Ergebnis durchsucht; steht ein bestätigter Begriff noch unter einem Bereich: 422,
+  keine Version). Antwort zusätzlich `content_redacted`; die Merkliste `paperrust_redaction` wird nur
+  bei `report.marks > 0` geschrieben; Standardname ohne Bereiche/Begriffe „Metadata removed“.
+- **Indexaufträge (PR-205):** „wartet schon einer?“ und Einreihen sind ein Schritt der Warteschlange
+  (`TaskQueue::enqueue_unless_waiting`: Advisory-Lock je Aufgabe und Argumente, eine Transaktion) und
+  damit auch über mehrere Serverprozesse atomar. Ein Queue-Backend ohne diesen Schritt reiht wie
+  upstream immer ein. (Bis zur Folgerunde: nur pro Prozess.)
+- **`redact`, Merkliste (PR-276):** lässt sich die Prüfsumme der geschwärzten Datei nicht bilden oder
+  der Eintrag in `paperrust_redaction` nicht speichern, wird **keine** Version eingereiht: 503
+  `pdftools::MSG_REDACTION_NOT_RECORDED`, die Ergebnisdatei wird entfernt. (Vorher: Warnung im Log,
+  Version ohne Kennzeichen.)
+- **Schwärzungskennzeichen je Dokumentreihe (PR-277):** `versions[].redacted` und die Antwort von
+  `update_version_label` gelten nur für die Reihe (Wurzeldokument), deren Schwärzung den Eintrag
+  erzeugt hat (`redaction_marks::is_redacted_for(root, checksum)`; `is_redacted(checksum)` bleibt als
+  Funktion bestehen, wird aber nicht mehr für die Anzeige benutzt).
+- **Papierkorb leeren, Zeilensperre (Nachtrag zu PR-003/PR-216):** `softdelete::empty_trash_rows`
+  sperrt die ausgewählten Zeilen (`FOR UPDATE`, id-Reihenfolge; Versionen nach ihrer Wurzel) und
+  wählt danach erneut aus. Ein Dokument, das zwischen Auswahl und Löschen wiederhergestellt wurde,
+  bleibt erhalten; eine spätere Wiederherstellung wartet und findet dann keine Zeile mehr.
+- **Medienleser (PR-123):** `MediaCfg::checked_source_path`/`checked_archive_path` (PDF-Werkzeuge,
+  PDF-Massenmethoden, Workflows) prüfen den aufgelösten Pfad bereits gegen den Medienordner
+  (`pl_templating::validate_path_in_root`, Links aufgelöst) – unverändert.
+
+- **Empty trash, ids outside `integer` (2026-12-11, verification/lean DocumentsWrite DW-1):**
+  `softdelete::empty_trash_rows` drops ids that do not fit the `integer` key column (`ids_as_int4`)
+  instead of narrowing them with a wrapping cast. Before, the task
+  `documents.tasks.empty_trash(doc_ids=[4294967301])` permanently deleted document 5 if it was in the
+  trash. `POST /api/trash/` was not affected (it validates the list first). upstream (Python integers)
+  finds no document for such an id. Test `softdelete::tests::out_of_range_ids_never_alias_a_document`.

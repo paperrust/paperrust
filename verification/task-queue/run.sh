@@ -47,11 +47,12 @@ trap 'rm -rf "$meta"' EXIT
 checks=(
   "QueueLease     Lease_code_hang                    pass"
   "QueueLease     Lease_code_fast_fail               pass"
-  "QueueLease     Lease_code_fast_fail_no_skew       pass"
+  "QueueLease     Lease_code_fast_fail_no_jump       pass"
   "QueueLease     Broken_fence_only_after_heartbeat  ExclusiveExecution"
   "QueueLease     Broken_no_self_fence               ExclusiveExecution"
   "QueueLease     Broken_claim_no_row_lock           ExclusiveExecution"
-  "QueueLease     Broken_skew_beyond_margin          ExclusiveExecution"
+  "QueueLease     Broken_db_clock_jump_beyond_margin ExclusiveExecution"
+  "QueueLease     Broken_host_clock_lease            ExclusiveExecution"
   "QueueLifecycle Life_code                          pass"
   "QueueLifecycle Life_code_same_process             pass"
   "QueueLifecycle Coalesce_code                      pass"
@@ -65,7 +66,10 @@ checks=(
   "QueueLifecycle Broken_hb_no_fence                 StatusConsistent"
   "QueueLifecycle Broken_reaper_no_fail              Liveness"
   "BeatReserve    Beat_code                          pass"
+  "BeatReserve    Beat_code_fallback                 pass"
+  "BeatReserve    Beat_fallback_crash_repeats        NoSlotTwice"
   "BeatReserve    Beat_broken_no_for_update          NoSlotTwice"
+  "BeatReserve    Beat_broken_record_before_enqueue  NoLostSlot"
 )
 deep=(
   "QueueLease     Deep_lease_code_hang             pass"
@@ -84,8 +88,15 @@ if [[ "${1:-}" == "--trace" ]]; then
     [[ "$c" == "$cfg" ]] && spec="$s"
   done
   [[ -n "$spec" ]] || { echo "unknown config $cfg" >&2; exit 2; }
-  tlc "$spec" "$cfg" || true
-  exit 0
+  # Exit code: 0 = TLC reached a result (no error, or the counterexample asked for is printed),
+  # 2 = unknown config, 3 = technical error (Java missing, parse error, crash) - no usable trace.
+  rc=0; out="$(tlc "$spec" "$cfg")" || rc=$?
+  printf '%s\n' "$out"
+  if grep -qE "Model checking completed\. No error has been found\.|Invariant [A-Za-z0-9_]+ is violated|Temporal properties were violated|Deadlock reached" <<<"$out"; then
+    exit 0
+  fi
+  echo "TLC produced no result for $cfg (exit $rc): technical error, the output above is not a trace." >&2
+  exit 3
 fi
 if [[ "${1:-}" == "--deep" ]]; then
   checks+=("${deep[@]}")

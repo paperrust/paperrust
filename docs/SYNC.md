@@ -209,9 +209,11 @@ Sichtbarkeit.
 `GET /rs/api/v2/server` →
 ```json
 {"server_uuid":"…","product":"paperrust","version":"0.9.0","api":2,
- "features":["sync","device_tokens","files_range"],"min_cursor":"c1.0","perm_epoch":17}
+ "features":["sync","device_tokens","files_range"],"min_cursor":"c2.3f2b8c1e9d4a.0","perm_epoch":17}
 ```
-Ohne Anmeldung nur `product`, `api`, `features` (für die Erkennung im Client).
+Ohne Anmeldung nur `product`, `api`, `features` (für die Erkennung im Client). Ist die Erfassung
+abgeschaltet (`manage sync disable`), fehlt angemeldeten Aufrufern `sync` in `features` und
+`server_uuid`, `min_cursor`, `perm_epoch` sind `null` (Audit PR-166); der Client gleicht dann vollständig ab.
 
 ### 3.2 Änderungs-Feed
 
@@ -223,13 +225,21 @@ Ohne Anmeldung nur `product`, `api`, `features` (für die Erkennung im Client).
     {"seq":1042,"kind":"document","uuid":"…","op":"upsert","rev":7,"object":{…v2-Dokument…}},
     {"seq":1043,"kind":"tag","uuid":"…","op":"delete"}
   ],
-  "next_cursor": "c1.1043",
+  "next_cursor": "c2.3f2b8c1e9d4a.1043",
   "has_more": false,
   "perm_epoch": 17
 }
 ```
 
-- Cursor opak (`c<format>.<seq>`), Start ohne `cursor` = vollständiger Stand ab `min_cursor`.
+- Cursor opak, Start ohne `cursor` = vollständiger Stand ab `min_cursor`. Aufbau (nur für den Server von
+  Belang, Audit PR-007): `c2.<instanz>.<seq>`; `<instanz>` sind die ersten 12 Buchstaben/Ziffern der
+  `server_uuid` in Kleinschreibung. Ein Cursor, den eine **andere** Instanz ausgestellt hat (zurückgespielte
+  Sicherung, getauschte Datenbank, falscher Server), wird wie ein abgelaufener beantwortet (`410`). Das alte
+  Format `c1.<seq>` (ohne Instanz, vor 2026-11-29 ausgestellt) wird weiter angenommen und nicht gegen die
+  Instanz geprüft; die Antwort enthält dann schon einen `c2`-Cursor.
+  Seit 2026-12-11 gibt es zusätzlich `c3.<instanz>.<seq>.<boden>` für Zwischenseiten eines Erstabgleichs,
+  die unter `min_cursor` liegen: `<boden>` ist der `min_cursor` beim Ausstellen; der Cursor gilt, solange
+  `min_cursor` seither nicht gestiegen ist (sonst `410`, Neustart ohne Cursor).
 - `limit` 1–1000 (Standard 500). Der Server liest bis zu `limit` Log-Zeilen `seq > cursor ORDER BY seq`
   und filtert nach Sichtbarkeit: sichtbar → `upsert` (mit `object` bei `embed=true`); unsichtbar und
   `perm_seq > cursor` (Rechte-Wechsel nach dem Cursor, `pl_sync::Change::perm_changed_after`) →
@@ -237,10 +247,13 @@ Ohne Anmeldung nur `product`, `api`, `features` (für die Erkennung im Client).
   ausgelassen. `op=d` wird **an alle** gemeldet (Zeile weg → Rechte nicht mehr
   prüfbar; verrät nur eine zufällige UUID). `next_cursor` = letzte **gelesene** `seq`, auch wenn alles
   gefiltert wurde.
-- `410 {"error":{"code":"cursor_expired"}}` bei Cursor < `min_cursor` oder fremder `server_uuid` → Client
-  macht Vollabgleich.
+- `410 {"error":{"code":"cursor_expired"}}` bei Cursor < `min_cursor` oder fremder `server_uuid` (im Cursor
+  vermerkte Instanz ≠ diese) → Client macht Vollabgleich.
 - Langes Warten: `&wait=25` (Sekunden) hält die Anfrage offen, bis `NOTIFY paperrust_sync` kommt
-  (Long-Poll; kein WebSocket nötig, geht durch jeden Proxy).
+  (Long-Poll; kein WebSocket nötig, geht durch jeden Proxy). Je Zugang (Token bzw. Geräte-Token; ohne
+  `Authorization`-Kopf je Benutzer) höchstens **4** gleichzeitig wartende Aufrufe; der fünfte erhält sofort
+  `429 {"error":{"code":"throttled"}}` mit `Retry-After: 5` (Audit PR-270). Aufrufe ohne `wait` sind nicht
+  begrenzt. Nach dem Warten wird die Anmeldung neu geprüft (entzogen → 401/403).
 
 ### 3.3 Objekte abrufen
 
@@ -249,7 +262,11 @@ Ohne Anmeldung nur `product`, `api`, `features` (für die Erkennung im Client).
 - Listen je Art (für die Light-UI, nicht für den Sync): `GET /rs/api/v2/tags?cursor=…&limit=…`.
 - ID-Abgleich: `GET /rs/api/v2/sync/ids?kind=document` → `{"items":[["<uuid>",7],…],"as_of_seq":1043}`
   (alle sichtbaren UUIDs mit `rev`, gestreamt; ~45 Byte/Dokument → 100 000 Dokumente ≈ 4,5 MB, gzip
-  ≈ 2 MB).
+  ≈ 2 MB). Der Server liest die Liste seitenweise in `uuid`-Reihenfolge (20 000 Zeilen je Abfrage) und
+  schreibt jede Seite, bevor er die nächste liest (Audit PR-013): der Speicherbedarf hängt nicht von der
+  Größe des Bestands ab. Die Reihenfolge der Einträge ist die der `uuid`; `as_of_seq` wird vor der ersten
+  Seite gelesen, spätere Änderungen holt der Feed nach. Bricht eine spätere Seite ab, endet die Antwort
+  ohne schließende Klammer (der Client verwirft sie).
 
 v2-Dokument (Auszug; Referenzen als UUID):
 ```json
@@ -282,7 +299,10 @@ der DB).
 ```json
 {"documents":["<uuid>"],"tags":["<uuid>"],"saved_views":["<uuid>"],"tag_mode":"any"}
 ```
-→ `{"documents":[{"uuid":"…","rev":7,"size":{"original":…,"archive":…}}],"as_of_seq":1043}`.
+→ `{"documents":[{"uuid":"…","rev":7,"size":{"original":…,"archive":…}}],"as_of_seq":1043,"skipped_saved_views":[]}`.
+`skipped_saved_views`: angefragte Ansichten, deren Regeln der Server nicht auswerten kann (Volltextregeln,
+unbekannte Regelarten), als UUIDs in Anfragereihenfolge; der Rest der Auswahl wird trotzdem aufgelöst.
+Besteht die Anfrage nur aus solchen Ansichten → `501`.
 Gespeicherte Ansichten werden mit **ihren v1-Filterregeln** über `pl-docfilter` ausgewertet (übergangsweise,
 ARCHITECTURE-V2 §1); Tags inkl. Unter-Tags wie upstream (`tags__id__all`/`__in` mit Nachfahren).
 

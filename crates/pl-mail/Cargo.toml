@@ -9,6 +9,10 @@ publish.workspace = true
 pl-core.workspace = true
 pl-authz.workspace = true
 pl-files.workspace = true
+# Per-user throttle of e-mailing documents (audit 2026-12 A): the shared DRF-style throttle.
+pl-auth-api.workspace = true
+# Instance marker of outgoing mails (audit 2026-12 B).
+sha2.workspace = true
 sea-query.workspace = true
 sea-query-binder.workspace = true
 axum.workspace = true
@@ -40,4 +44,3 @@ url.workspace = true
 [dev-dependencies]
 futures.workspace = true
 tower = { workspace = true, features = ["util"] }
-sha2.workspace = true

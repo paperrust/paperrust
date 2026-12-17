@@ -231,7 +231,7 @@ pub async fn write(conn: &mut PgConnection, changes: &[(&'static SettingDef, Val
             continue;
         };
         let before: Option<Value> =
-            sqlx::query_scalar(&format!("SELECT to_jsonb({field}) FROM paperless_applicationconfiguration WHERE id = $1"))
+            sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT to_jsonb({field}) FROM paperless_applicationconfiguration WHERE id = $1")))
                 .bind(id)
                 .fetch_optional(&mut *conn)
                 .await?
@@ -252,7 +252,7 @@ pub async fn write(conn: &mut PgConnection, changes: &[(&'static SettingDef, Val
             format!("UPDATE paperless_applicationconfiguration SET {field} = ($1::jsonb #>> '{{}}')::{cast} WHERE id = $2")
         };
         let bind: Option<Value> = if v.is_null() { None } else { Some(v.clone()) };
-        sqlx::query(&sql).bind(bind).bind(id).execute(&mut *conn).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(bind).bind(id).execute(&mut *conn).await?;
     }
     Ok(old)
 }

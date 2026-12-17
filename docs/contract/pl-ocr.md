@@ -95,6 +95,14 @@ Nach `ocr()`: `archive_path` nur wenn produce_archive; Text = `extract_text(side
 `extract_text(sidecar, pdf)`: Sidecar nur wenn vorhanden, Modus ≠ redo (Sidecar enthält dann nur neuen
 Text) und **ohne** `[OCR skipped on page`; sonst pdftotext des Archivs (fehlt die Datei → `None`).
 
+PaperRust (2026-11-28): `parse` ruft `OcrBackend::extract_text_report` (gleiche Logik, plus die Kürzung
+des PDF-Textlaufs, `pl_parsers::pdf::PdfText`) und gibt in `ParseOutcome::truncated` die Kürzung genau des
+Textes zurück, der in `ParseOutcome::text` landet (Original-Text → dessen Kürzung, Sidecar → keine,
+Archiv-Text → dessen Kürzung). `NativeOcrmypdf` liest PDF-Text mit `NativeOcrmypdf::limits`
+(Standard `pl_parsers::Limits::default()`, der Consumer setzt seine konfigurierten Limits per
+`with_limits`); vorher fest `ParseContext::default()` ohne Meldung. Hat ein Limit vor dem ersten Text
+gegriffen, wird nicht ungebremst über lopdf nachgelesen (sonst widersprächen Text und Meldung).
+
 Parität: 82 Abläufe (alle Modi × Archiv × Textlagen, alle Ausnahmeklassen erste/zweite Stufe, Bilder,
 img2pdf-/Ghostscript-Fehler) – Text, Archivpfad, Fehlertext, **jede** `ocr()`-Argumentliste und jeder
 `extract_text`-Aufruf: **0 Abweichungen**.
@@ -435,13 +443,20 @@ ITU-R 601.
    Keine Linearisierung (`fast_web_view`; OCRmyPDF linearisiert Dateien > 1 MB standardmäßig).
 4. **Tesseract-Ausgabe**: TSV-Wortboxen statt hOCR; Zeilengrundlinie = Unterkante der Wortboxen
    (OCRmyPDF nutzt die hOCR-Baseline) → Markierung der Textauswahl kann leicht versetzt sein; Inhalt gleich.
-5. **HEIC**: keine HEVC-Dekodierung in reinem Rust → `ParseError` (upstream: pillow_heif). Kopfdaten (Größe,
-   Alpha) werden korrekt gelesen.
+5. **HEIC**: pl-ocr selbst dekodiert kein HEVC (`native::decode_frames` → Fehler), liest aber die Kopfdaten
+   (Größe, Alpha). Beim Einlesen wandelt pl-consumer (`native.rs::heic_png`, ebenso
+   pl-documents-write `convert.rs`) HEIC vorher im Kindprozess `paperrust-pdftool` (craft-heif, `Op::Heic`)
+   in PNG um und gibt das PNG an pl-ocr; upstream nutzt pillow_heif im Prozess. Der `ParseError` bleibt nur,
+   wenn das Werkzeug fehlt oder die Umwandlung scheitert.
 6. **Lazy Tesseract**: Werkzeug und Sprachdaten werden erst geprüft, wenn eine Seite wirklich OCR braucht
    (OCRmyPDF prüft immer vorab) – born-digital-PDFs mit skip_text laufen ohne Tesseract.
 7. **Raster-DPI ≤ 600** (RAM-Schutz); OCRmyPDF hat keine Obergrenze.
-8. **Redo**: Text wird über Operatoren im Seiteninhalt erkannt/entfernt, nicht in Form-XObjects;
-   OCRmyPDF analysiert mit pdfminer. Seiten mit „korruptem“ Text werden nicht gesondert gewarnt.
+8. **Redo**: Text wird über Operatoren erkannt/entfernt (OCRmyPDF analysiert mit pdfminer), im Seiteninhalt
+   **und** in den von der Seite gezeichneten Form-XObjects (Audit PR-316, `pdfwrite::strip_page_text`,
+   bis Tiefe 8, höchstens 512 Formulare je Seite). Ein geändertes Formular wird als Kopie abgelegt und nur
+   in den eigenen Ressourcen dieser Seite eingetragen – teilen sich mehrere Seiten ein Formular, bleiben die
+   anderen unverändert. Wird ein Formular auf einer Seite mehrfach mit verschiedenem Text-Render-Modus
+   gezeichnet, entscheidet der erste Aufruf. Seiten mit „korruptem“ Text werden nicht gesondert gewarnt.
 9. **remove_alpha**: Ausgabe als PNG (ein Bild) bzw. mehrseitiges TIFF statt im Originalformat, ohne
    ICC/DPI-Kopie (wird nur intern weiterverwendet; `image_dpi` stammt aus dem Original).
 10. **Thumbnail**: WebP verlustfrei statt Pillow-Qualität 80 (größere Datei); kein qpdf-Reparaturversuch.
@@ -532,6 +547,61 @@ ITU-R 601.
    Erlaubnis). Tesseract selbst bleibt je Instanz einfädig (`OMP_THREAD_LIMIT=1` bzw.
    `omp_set_max_active_levels(0)` je Worker-Thread in `tesslib`). Zeitmessung:
    `examples/page_pool_bench.rs`.
+
+24. **Begrenzte Ausgabe des Tesseract-Programms** (Review 2026-11-27): stdout und stderr eines
+   Programmlaufs (`engine::run_with_timeout`, auch `--version`) werden je höchstens 4 MiB
+   (`MAX_CAPTURE_BYTES`) gespeichert; der Rest wird gelesen und verworfen, am Ende steht
+   `[... N bytes of output dropped]`. OCRmyPDF sammelt die Ausgabe unbegrenzt. Echte Ausgaben sind
+   weit kleiner (Text/TSV kommen aus Dateien, nicht über stdout).
+
+25. **Speichergrenzen für mehrseitige TIFF** (Audit PR-075; Pillow/OCRmyPDF prüfen nur das Einzelbild):
+    `native::decode_frames_limited` prüft vor dem Dekodieren **jeder** Seite deren Bildpunkte (harte
+    Grenze wie beim ersten Bild, 2 × `max_image_mpixels` bzw. `MAX_IMAGE_PIXELS`), die Summe der
+    unkomprimierten Bytes aller Seiten (`PAPERRUST_OCR_MAX_TIFF_DECODE_MB`, Standard 2048, 0 = aus) und
+    die Seitenzahl (10 000). Überschreitung → `DecompressionBombError` mit Seitennummer, bevor die Seite
+    Speicher belegt. Kostet keinen zusätzlichen Dekodierdurchlauf (nur die Kopfdaten der Seite).
+26. **PDF-Textgrenzen gelten auch im Rückfall und für den Sidecar** (Audit PR-293/PR-295): kann pl-parsers
+    das PDF nicht laden oder findet keinen Text, liest der Rückfall (`native::fallback_pdf_text`, lopdf-Lader
+    der OCR) nur innerhalb derselben Datei-, Seiten-, Text- und Zeitgrenze (die Zeit des ersten Durchlaufs
+    zählt mit); eine wegen der Dateigröße abgewiesene Datei wird nicht ein zweites Mal gelesen. Der
+    OCR-Sidecar wird seitenweise geschrieben und höchstens bis `max_text_chars` (Bytes) gelesen; ein
+    gekürzter Sidecar wird als `Truncation::Text` an den Consumer gemeldet (upstream: unbegrenzt).
+27. **PP-OCR hält `tesseract_timeout` ein** (Audit PR-319): die Frist der Seite gilt für das Warten auf eine
+    freie Modell-Sitzung, Detektion, Erkennung und Handschrift-Durchlauf; nach Ablauf endet der Lauf
+    (ONNX Runtime bekommt das Abbruchsignal) mit `SubprocessOutputError("PP-OCR timed out")` wie bei den
+    anderen Engines, die Sitzung wird freigegeben. Mit Frist startet je Modellaufruf ein Wächter-Thread
+    (Mikrosekunden, gegenüber Hunderten Millisekunden je Aufruf).
+28. **Remote-OCR nur über HTTPS** (Audit PR-446; upstream erlaubt `http`): ein `http://`-Endpunkt wird nur
+    für den eigenen Rechner angenommen (Loopback-Adresse, `localhost`), sonst
+    `ParseError("Invalid remote OCR endpoint: Remote OCR needs an https:// endpoint …")` vor dem Lesen des
+    Dokuments. Dokumente über 500 MiB werden vor dem Einlesen abgelehnt (`remote::MAX_UPLOAD_BYTES`, Audit
+    PR-076; der Anfragerumpf entsteht in einem Puffer statt in drei Kopien). Eine Antwort ohne
+    `analyzeResult.content` oder ein Archiv, das nicht mit `%PDF-` beginnt (z. B. HTML-Fehlerseite mit
+    Status 200), ist ein `ParseError` statt eines leeren Textes bzw. kaputten Archivs (Audit PR-077).
+29. **Begradigte Seiten tragen ihren Winkel** (Audit PR-103): ersetzt die OCR eine Seite durch das begradigte
+    Bild (deskew ≥ 0,1°), steht der Winkel in Grad als privater Schlüssel `/PaperRustDeskew` im
+    Seiten-Dictionary (`pdfwrite::DESKEW_KEY`). pl-pdftools dreht damit Fundstellen aus dem Archiv auf
+    das ungedrehte Original zurück (Schwärzen nach Suchbegriff). Archive, die vor dieser Änderung oder mit
+    OCRmyPDF entstanden sind, haben den Schlüssel nicht.
+30. **Begrenzte Stream-Dekompression** (Audit AUD-1a): Seiteninhalt (`get_page_content_with_limit`),
+    Form-/Pattern-Inhaltsströme, XMP-Metadaten, ICC-Profile und eingebettete Schriften werden nur noch
+    begrenzt entpackt (`pdfwrite::MAX_PAGE_CONTENT` = 256 MiB je Seite bzw. Inhaltsstrom,
+    `pdfwrite::MAX_STREAM_DECODED` = 64 MiB für Metadaten/Profile/Schriften). Analyse und Bereinigen
+    (`analyze_page`, `strip_page_text`, `strip_page_vectors`) brechen beim Überschreiten mit
+    `OcrError::DecompressionBomb` ab (Dokument scheitert, nie mit abgeschnittenen Daten weiter); die
+    PDF/A-Prüfung meldet einen `parse`-Verstoß; die Farbumwandlung lässt die Seite unverändert (Warnung).
+    Andere Dekodierfehler verhalten sich wie vorher (Rohdaten).
+31. **Pixelbudget für große Seiten** (Audit AUD-1b): Seiten über 64 Mpx (`render::LARGE_RENDER_PIXELS`;
+    A4 mit 600 dpi hat 34,8 Mpx) reservieren vor dem Rastern prozessweit ihre Pixel in
+    `render::RenderBudget` (400 Mpx = `MAX_RENDER_PIXELS`) und geben sie nach der Erkennung zurück. Eine
+    einzelne Seite passt immer (A0 mit 300 dpi ≈ 140 Mpx: zwei gleichzeitig, die dritte wartet). Normale
+    Seiten: ein Vergleich, keine Sperre. Lean: `Ocr.render_budget_invariant`, `Ocr.render_budget_admits`.
+32. **Bildfilter-Grenze 256 MiB** (Audit AUD-1c): `pdfimage::MAX_DECODED` von 512 auf 256 MiB je
+    Filterstufe gesenkt. 128 MiB wurden geprüft und verworfen: A3 mit 600 dpi in Farbe hat 209 MB.
+    Größere Bilder bleiben unverändert (wie bisher beim Überschreiten).
+33. **Seitenbereich am oberen Rand** (Lean-Befund O-1): `parse_pages` addiert die Gruppenobergrenze
+    sättigend; vorher lief `a + 1_000_000` bei einer Startseite nahe `usize::MAX` über (Debug: Panic,
+    Release: leere Auswahl).
 
 ## 12. Was läuft ohne externe Programme / was braucht Werkzeuge
 
@@ -651,3 +721,23 @@ Messung und Empfehlung: `results/bench/ocr-quality/RESULTS.md` (Skripte `tests/b
   Known difference: die image-Crate liest kein HEIC (Pillow mit pillow-heif schon); dort entsteht
   weiter das Standardbild (Rückfall im Aufrufer), und WebP ist verlustfrei kodiert (wie schon bei
   `make_thumbnail_from_pdf`, siehe 11.).
+
+## 14. KI-Abschrift: Seitenbilder und unsichere Zeilen (PaperRust, kein upstream)
+
+* `vision_pages::page_images_sized(renderer, path, mime, max_pages, dpi, max_bytes, max_side)`: wie
+  `page_images`, längste Seite auf `max_side` px verkleinert (Standard der KI-Optionen 1540, `0` = unverändert;
+  nie vergrößert). `page_rasters(…, pages, dpi)` liefert dekodierte Raster ausgewählter Seiten (1-basiert),
+  `downscale`, `encode` sind öffentlich.
+* `uncertain` (docs/OCR-NEXT.md 2.8): `LinesFile` = Zeilendaten der klassischen OCR je Seite (Text, Box in
+  OCR-Pixeln, zeichengewichtete Konfidenz 0–100, Seitentext, `has_confidence`) als `ocr-lines.json` neben dem
+  Sidecar (`write_for_sidecar`, `read_for_dir`). 0–1-Werte (PP-OCR) werden auf 0–100 normiert. `select(mode,
+  sensitivity, lines, doc_chars, page_count, max_pages)` wählt ganze Seiten und Zeilenausschnitte;
+  `thresholds(engine, sensitivity)` ist die Schwellentabelle je Engine (TODO kalibrieren aus
+  `results/ocr-eval/2026-11-24`). `build_request` rendert Seiten/Ausschnitte (Ausschnitte bevorzugt aus dem
+  Archiv-PDF; abweichendes Seitenverhältnis → kein Ausschnitt), `merge_content`/`replace_lines` setzen
+  angenommene KI-Texte seiten- bzw. zeilenweise in den Inhalt. Die PDF-Textebene wird nie verändert.
+* **Offener Haken (Known difference):** `native.rs` schreibt `ocr-lines.json` noch nicht. Benötigt: in
+  `NativeOcrmypdf::run` neben `std::fs::write(sc, merge_sidecars(&sidecar))` die `PageOcr` je Seite sammeln
+  (`run_pdf`/`run_image` geben heute nur `Option<String>` je Seite zurück) und
+  `crate::uncertain::write_for_sidecar(sc, <engine-name>, &pages)` aufrufen (Fehler nur loggen). Engine-Name:
+  `tesseract` bzw. `ppocr` (Schwellentabelle). Bis dahin gilt für die „unsicher“-Modi die alte Dokumentregel.

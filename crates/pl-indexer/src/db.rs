@@ -89,7 +89,7 @@ pub async fn root_document_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>> {
              WHERE d.deleted_at IS NULL AND d.id IN ({})",
             placeholders(chunk.len())
         );
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
         for id in chunk {
             q = q.bind(*id);
         }
@@ -164,7 +164,7 @@ async fn load_chunk(pool: &PgPool, root_ids: &[i64], mode: LoadMode) -> Result<V
          LEFT JOIN documents_storagepath s ON s.id = d.storage_path_id \
          WHERE {deleted_filter}d.root_document_id IS NULL AND d.id IN ({ph})"
     );
-    let mut q = sqlx::query(&sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
     for id in &ids {
         q = q.bind(*id);
     }
@@ -200,7 +200,7 @@ async fn load_chunk(pool: &PgPool, root_ids: &[i64], mode: LoadMode) -> Result<V
         "SELECT v.id, v.root_document_id, v.version_index, v.content FROM documents_document v \
          WHERE v.deleted_at IS NULL AND v.root_document_id IN ({ph})"
     );
-    let mut q = sqlx::query(&sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
     for id in &ids {
         q = q.bind(*id);
     }
@@ -220,7 +220,7 @@ async fn load_chunk(pool: &PgPool, root_ids: &[i64], mode: LoadMode) -> Result<V
          JOIN documents_tag t ON t.id = dt.tag_id \
          WHERE dt.document_id IN ({ph}) ORDER BY t.name ASC"
     );
-    let mut q = sqlx::query(&sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
     for id in &ids {
         q = q.bind(*id);
     }
@@ -235,7 +235,7 @@ async fn load_chunk(pool: &PgPool, root_ids: &[i64], mode: LoadMode) -> Result<V
          LEFT JOIN auth_user u ON u.id = n.user_id \
          WHERE n.deleted_at IS NULL AND n.document_id IN ({ph}) ORDER BY n.created ASC"
     );
-    let mut q = sqlx::query(&sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
     for id in &ids {
         q = q.bind(*id);
     }
@@ -253,7 +253,7 @@ async fn load_chunk(pool: &PgPool, root_ids: &[i64], mode: LoadMode) -> Result<V
          JOIN documents_customfield f ON f.id = ci.field_id \
          WHERE ci.deleted_at IS NULL AND ci.document_id IN ({ph}) ORDER BY ci.created ASC"
     );
-    let mut q = sqlx::query(&sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
     for id in &ids {
         q = q.bind(*id);
     }
@@ -292,7 +292,7 @@ async fn load_chunk(pool: &PgPool, root_ids: &[i64], mode: LoadMode) -> Result<V
          WHERE b.document_id IN ({}) ORDER BY b.page ASC, b.id ASC",
         placeholders(owner_ids.len())
     );
-    let mut q = sqlx::query(&sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
     for id in &owner_ids {
         q = q.bind(*id);
     }
@@ -365,7 +365,7 @@ pub async fn view_grantees(pool: &PgPool, pks: &[String]) -> Result<(Grants, Gra
              ORDER BY g.{col} ASC",
             placeholders(pks.len())
         );
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
         for pk in pks {
             q = q.bind(pk.as_str());
         }

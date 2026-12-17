@@ -15,13 +15,24 @@ design); if you want the familiar paperless-ngx look, choose the classic interfa
 - **Already using paperless-ngx?** → [Switching from paperless-ngx](umstieg.md). One command, or one
   click in the desktop app; if you want, into a copy, so paperless-ngx stays untouched.
 - **Starting fresh on a server** → [Installation without Django](installation.md#standalone).
-- **Just one computer, no server** → [Desktop app](installation.md#desktop) (Windows installer, not signed yet).
+- **Just one computer, no server** → [Desktop app](installation.md#desktop) (Windows installer, not
+  signed yet; Linux package). Choose **Start fresh** on first start.
+- **There already is a PaperRust or paperless-ngx server on the network** → desktop app, choose
+  **Connect to a server** on first start and enter the server's address. Or simply use the browser.
 
 <a id="first-login"></a>
 
 ## 2. Log in and set up
 
-1. Create an administrator (`paperrust manage createsuperuser`) and log in at `PAPERRUST_URL`.
+1. Log in – depending on how you run it:
+   - **Your own server:** create an administrator with `paperrust manage createsuperuser` (Docker: set
+     `PAPERRUST_ADMIN_USER`/`PAPERRUST_ADMIN_PASSWORD` before the first start), then log in at
+     `PAPERRUST_URL`.
+   - **Desktop app, started fresh:** nothing to do. The app has created your account and signs you in
+     automatically; you do not need `createsuperuser`.
+   - **Switched from paperless-ngx:** log in with your existing users and passwords.
+   - **Desktop app connected to a server:** log in with your account on that server; accounts are
+     managed by the server.
 2. The **tour** (user menu → *Start tour*) shows the most important places. Under *Settings* you
    choose language, date format and display.
 3. Create the main ordering objects ([terms](usage.md#terms-and-definitions)):

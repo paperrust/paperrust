@@ -54,6 +54,23 @@ struct Pending {
     original_file: PathBuf,
     action_id: i64,
     at: Instant,
+    /// Which file was at `original_file` when the action registered (audit PR-403).
+    file: Option<FileStamp>,
+}
+
+/// Identity of an input file beyond its path: size and modification time. An input name that is
+/// used again later (after an aborted ingestion) is another file with another stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(FileStamp { len: m.len(), modified: m.modified().ok() })
+    }
 }
 
 /// Discard registrations whose ingestion never finished (error, abort) after this time.
@@ -71,23 +88,56 @@ struct PendingActions(Mutex<Vec<Pending>>);
 
 impl PendingActions {
     fn register(&self, original_file: &Path, action_id: i64) {
-        let now = Instant::now();
+        self.register_stamped(original_file, action_id, FileStamp::of(original_file), Instant::now());
+    }
+
+    fn register_stamped(&self, original_file: &Path, action_id: i64, file: Option<FileStamp>, now: Instant) {
         let mut p = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         p.retain(|e| now.duration_since(e.at) < PENDING_MAX_AGE);
-        p.push(Pending { original_file: original_file.to_path_buf(), action_id, at: now });
+        p.push(Pending { original_file: original_file.to_path_buf(), action_id, at: now, file });
     }
 
     /// Take out the registered actions for this input file (in registration order).
     fn take(&self, original_file: &Path) -> Vec<i64> {
+        self.take_stamped(original_file, FileStamp::of(original_file), Instant::now())
+    }
+
+    /// Audit PR-403: all registrations for the path are removed, but only those run that belong
+    /// to THIS ingestion:
+    /// * registered for the same file (size and modification time as the file that just
+    ///   finished) – a registration left behind by an aborted ingestion of another file with
+    ///   the same name is dropped instead of being applied to the new document;
+    /// * not older than [`PENDING_MAX_AGE`] (the age limit used to apply only when the next
+    ///   action registered);
+    /// * each action once (a leftover of an aborted attempt for the same file plus the
+    ///   registration of the retry would otherwise run the action twice).
+    ///
+    /// A registration without a stamp (file not readable at that moment) matches like before.
+    fn take_stamped(&self, original_file: &Path, finished: Option<FileStamp>, now: Instant) -> Vec<i64> {
         let mut p = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::new();
         p.retain(|e| {
-            if e.original_file == original_file {
-                out.push(e.action_id);
-                false
-            } else {
-                true
+            if e.original_file != original_file {
+                return true;
             }
+            let fresh = now.duration_since(e.at) < PENDING_MAX_AGE;
+            let same_file = match (e.file, finished) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            if fresh && same_file {
+                if !out.contains(&e.action_id) {
+                    out.push(e.action_id);
+                }
+            } else {
+                tracing::warn!(
+                    target: LOG,
+                    "Workflow action {} was registered for an earlier ingestion of {} that never finished; not applied to the new document",
+                    e.action_id,
+                    original_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                );
+            }
+            false
         });
         out
     }
@@ -237,5 +287,46 @@ mod tests {
         assert_eq!(p.take(Path::new("a.pdf")), vec![1, 3]);
         assert!(p.take(Path::new("a.pdf")).is_empty());
         assert_eq!(p.take(Path::new("b.pdf")), vec![2]);
+    }
+
+    fn stamp(len: u64, secs: u64) -> Option<FileStamp> {
+        Some(FileStamp { len, modified: Some(std::time::UNIX_EPOCH + Duration::from_secs(secs)) })
+    }
+
+    /// Audit PR-403: an ingestion of `scan.pdf` aborted after its password action registered.
+    /// Later another file arrives under the same name: only the action registered for THAT file
+    /// runs with the new document.
+    #[test]
+    fn leftover_of_an_aborted_ingestion_is_not_applied_to_a_reused_name() {
+        let p = PendingActions::default();
+        let (path, now) = (Path::new("consume/scan.pdf"), Instant::now());
+        p.register_stamped(path, 1, stamp(1000, 10), now); // aborted ingestion, action 1
+        p.register_stamped(path, 2, stamp(2000, 99), now); // new file, action 2
+        assert_eq!(p.take_stamped(path, stamp(2000, 99), now), vec![2]);
+        // the leftover is gone as well, it can never hit a later document
+        assert!(p.take_stamped(path, stamp(1000, 10), now).is_empty());
+    }
+
+    /// Same file retried after an abort: the action runs once, not once per attempt.
+    #[test]
+    fn retry_of_the_same_file_runs_the_action_once() {
+        let p = PendingActions::default();
+        let (path, now) = (Path::new("consume/scan.pdf"), Instant::now());
+        p.register_stamped(path, 7, stamp(1000, 10), now);
+        p.register_stamped(path, 7, stamp(1000, 10), now);
+        p.register_stamped(path, 8, stamp(1000, 10), now);
+        assert_eq!(p.take_stamped(path, stamp(1000, 10), now), vec![7, 8]);
+    }
+
+    /// The age limit also holds when taking; registrations without a stamp match as before.
+    #[test]
+    fn expired_registrations_are_dropped_on_take() {
+        let p = PendingActions::default();
+        let (path, start) = (Path::new("consume/scan.pdf"), Instant::now());
+        p.register_stamped(path, 1, None, start);
+        assert_eq!(p.take_stamped(path, stamp(5, 5), start), vec![1]);
+        p.register_stamped(path, 1, None, start);
+        let later = start + PENDING_MAX_AGE + Duration::from_secs(1);
+        assert!(p.take_stamped(path, None, later).is_empty());
     }
 }

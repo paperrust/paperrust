@@ -94,7 +94,12 @@ impl ObjectGrantees {
 /// (`get_permission_grantees`); `None` returns every grant row (`get_shared_object_pks` needs
 /// the pks with any grant), each with `model_perm` = the permission belongs to `model`'s
 /// content type. Rows: users first, then groups, each ordered by user/group id.
-async fn grant_rows(db: &PgPool, model: &ObjectModel, pks: &[i64], codenames: Option<(&str, &str)>) -> Result<Vec<GrantRow>, AuthError> {
+async fn grant_rows<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    model: &ObjectModel,
+    pks: &[i64],
+    codenames: Option<(&str, &str)>,
+) -> Result<Vec<GrantRow>, AuthError> {
     const CT: &str = "(SELECT id FROM django_content_type WHERE app_label = $1 AND model = $2)";
     let filter = if codenames.is_some() { format!(" AND p.content_type_id IN {CT} AND p.codename IN ($4, $5)") } else { String::new() };
     if crate::grants::use_grants() {
@@ -103,7 +108,7 @@ async fn grant_rows(db: &PgPool, model: &ObjectModel, pks: &[i64], codenames: Op
         let sql = format!(
             "SELECT CASE WHEN g.subject > 0 THEN 0 ELSE 1 END::int4 AS kind, g.object_id::text AS object_pk,              p.codename::text AS codename, abs(g.subject)::int8 AS ident, (p.content_type_id = g.ct) AS model_perm              FROM paperrust_grant g JOIN auth_permission p ON p.id = g.perm_id              WHERE g.ct IN {CT} AND g.object_id = ANY($3){filter} ORDER BY kind, ident"
         );
-        let mut q = sqlx::query_as::<_, GrantRow>(&sql).bind(model.app_label).bind(model.model_name).bind(pks);
+        let mut q = sqlx::query_as::<_, GrantRow>(sqlx::AssertSqlSafe(&*sql)).bind(model.app_label).bind(model.model_name).bind(pks);
         if let Some((view, change)) = codenames {
             q = q.bind(view).bind(change);
         }
@@ -123,7 +128,7 @@ async fn grant_rows(db: &PgPool, model: &ObjectModel, pks: &[i64], codenames: Op
         part("guardian_groupobjectpermission", "group_id", 1)
     );
     let keys: Vec<String> = pks.iter().map(|p| p.to_string()).collect();
-    let mut q = sqlx::query_as::<_, GrantRow>(&sql).bind(model.app_label).bind(model.model_name).bind(keys);
+    let mut q = sqlx::query_as::<_, GrantRow>(sqlx::AssertSqlSafe(&*sql)).bind(model.app_label).bind(model.model_name).bind(keys);
     if let Some((view, change)) = codenames {
         q = q.bind(view).bind(change);
     }
@@ -156,6 +161,16 @@ fn add_grantees(out: &mut HashMap<i64, ObjectGrantees>, rows: &[GrantRow], view:
 /// `get_permission_grantees(model, pks)`: one query for any number of objects.
 /// Every requested pk gets an entry.
 pub async fn get_permission_grantees(db: &PgPool, model: &ObjectModel, pks: &[i64]) -> Result<HashMap<i64, ObjectGrantees>, AuthError> {
+    get_permission_grantees_on(db, model, pks).await
+}
+
+/// [`get_permission_grantees`] on any executor (PR-190): with a connection or transaction the
+/// grants are read inside the caller's transaction (e.g. the "old" side of an audit entry).
+pub async fn get_permission_grantees_on<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    model: &ObjectModel,
+    pks: &[i64],
+) -> Result<HashMap<i64, ObjectGrantees>, AuthError> {
     let mut out: HashMap<i64, ObjectGrantees> = pks.iter().map(|pk| (*pk, ObjectGrantees::default())).collect();
     if pks.is_empty() {
         return Ok(out);
@@ -532,7 +547,7 @@ async fn validate_ids(
         Vec::new()
     } else {
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_as_with(&sql, values).fetch_all(db).await?
+        sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?
     };
     if found.len() != ids.len() {
         return Ok(Err(FieldError(json!([message]))));
@@ -583,7 +598,7 @@ pub async fn set_permissions_for_objects(
     let object_pks: Vec<String> = pks.iter().map(|p| p.to_string()).collect();
     let ct_q = content_type_id_subquery(model);
     let (ct_sql, ct_vals) = ct_q.build_sqlx(PostgresQueryBuilder);
-    let ct: Option<(i32,)> = sqlx::query_as_with(&ct_sql, ct_vals).fetch_optional(&mut *conn).await?;
+    let ct: Option<(i32,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*ct_sql), ct_vals).fetch_optional(&mut *conn).await?;
     let Some((ct,)) = ct else {
         return Err(AuthError::internal(format!("ContentType matching query does not exist: {}.{}", model.app_label, model.model_name)));
     };
@@ -607,7 +622,7 @@ pub async fn set_permissions_for_objects(
             .and_where(Expr::col(a("codename")).is_in(codenames.clone()))
             .to_owned();
         let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-        let rows: Vec<(i32, String)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+        let rows: Vec<(i32, String)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
         let mut missing: Vec<&String> = codenames.iter().filter(|c| !rows.iter().any(|(_, rc)| rc == *c)).collect();
         if !missing.is_empty() {
             missing.sort();
@@ -634,7 +649,7 @@ pub async fn set_permissions_for_objects(
                     .and_where(Expr::col(a("id")).is_in(ids.clone()))
                     .to_owned();
                 let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-                let rows: Vec<(i64,)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+                let rows: Vec<(i64,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
                 rows.into_iter().map(|(i,)| i).collect()
             };
             let codename_ids = Query::select()
@@ -652,7 +667,7 @@ pub async fn set_permissions_for_objects(
                     .and_where(Expr::col(a("permission_id")).in_subquery(codename_ids.clone()))
                     .to_owned();
                 let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-                let existing: Vec<(i64,)> = sqlx::query_as_with(&sql, values).fetch_all(&mut *conn).await?;
+                let existing: Vec<(i64,)> = sqlx::query_as_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(&mut *conn).await?;
                 let remove: Vec<i64> = existing.into_iter().map(|(i,)| i).filter(|i| !add_ids.contains(i)).collect();
                 if !remove.is_empty() {
                     let d = Query::delete()
@@ -663,7 +678,7 @@ pub async fn set_permissions_for_objects(
                         .and_where(Expr::col(a(ident)).is_in(remove))
                         .to_owned();
                     let (sql, values) = d.build_sqlx(PostgresQueryBuilder);
-                    sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+                    sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
                 }
             }
             if add_ids.is_empty() {
@@ -686,7 +701,7 @@ pub async fn set_permissions_for_objects(
                 }
                 ins.on_conflict(OnConflict::new().do_nothing().to_owned());
                 let (sql, values) = ins.build_sqlx(PostgresQueryBuilder);
-                sqlx::query_with(&sql, values).execute(&mut *conn).await?;
+                sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *conn).await?;
             }
         }
     }

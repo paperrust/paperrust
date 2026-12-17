@@ -2,6 +2,7 @@
      in App.svelte. API: /rs/api/v2/asn/… (crates/pl-api-v2/src/asn.rs). Preview = SVG from the server (same draw list
      as the PDF), above it a grid to click already used labels. -->
 <script lang="ts">
+  import { withPrefix } from '../../../lib/script-prefix'
   import { onMount } from 'svelte'
   import { t, locale } from '../../../lib/i18n'
   import { icon } from '../../common/bootstrap-icon/icon'
@@ -17,7 +18,7 @@
     type AsnConfig, type AsnRange, type CodeType, type Collisions, type Form, type Preview, type PrintedRange, type RangeInput, type Sheet,
   } from './asn'
 
-  const DOCS = '/rs/docs/asn-labels.md'
+  const DOCS = withPrefix('/rs/docs/asn-labels.md')
 
   let presets = $state<Sheet[]>([])
   let config = $state<AsnConfig | null>(null)
@@ -670,11 +671,12 @@
           {#each preview.warnings as w (w.code)}
             <div class="alert alert-warning small py-2">{warningText(w.code, w.message)}</div>
           {/each}
-          {#if preview.collisions.documents_total > 0 || preview.collisions.printed.length > 0}
+          {#if preview.collisions.documents_total > 0 || preview.collisions.printed.length > 0 || preview.collisions.documents_hidden}
             <div class="alert alert-warning small py-2">
               {#if preview.collisions.documents_total > 0}
                 <div>{t('tools.number_s_in_range', { PH: preview.collisions.documents_total, PH_1: preview.collisions.documents.slice(0, 12).join(', ') + (preview.collisions.documents_total > 12 ? ', …' : '') })}</div>
               {/if}
+              {#if preview.collisions.documents_hidden}<div data-testid="asn-hidden-collision">{t('tools.numbers_in_range_hidden')}</div>{/if}
               {#each preview.collisions.printed as r (r.id)}
                 <div>{t('tools.overlaps_labels_printed', { PH: fmtDate(r.created), PH_1: r.first_asn, PH_2: r.last_asn })}</div>
               {/each}
@@ -687,6 +689,7 @@
         {#if conflict}
           <div class="alert alert-danger small">
             <p class="mb-2">{t('tools.some_numbers_already_used', { PH: conflict.collisions.documents_total, PH_1: conflict.collisions.printed.length })}</p>
+            {#if conflict.collisions.documents_hidden}<p class="mb-2">{t('tools.numbers_in_range_hidden')}</p>{/if}
             <button type="button" class="btn btn-sm btn-danger me-2" disabled={busy} onclick={() => conflict && download(!conflict.record, true)}>{t('tools.print_anyway')}</button>
             <button type="button" class="btn btn-sm btn-outline-secondary" onclick={() => (conflict = null)}>{t('common.cancel')}</button>
           </div>

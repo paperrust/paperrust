@@ -185,6 +185,19 @@ impl PaperRustRemote {
         self.get_json("me", &[], TIMEOUT).await
     }
 
+    /// `GET /me` with an explicit token that is **not** yet adopted by this object (login: the
+    /// account identity is checked before local data is unlocked).
+    pub async fn me_as(&self, token: &str) -> Result<Value> {
+        let mut v = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Protocol("device token".into()))?;
+        v.set_sensitive(true);
+        let rb = self.client.get(self.api_url("me")?).timeout(TIMEOUT).header("Accept", "application/json").header(reqwest::header::AUTHORIZATION, v);
+        let r = rb.send().await.map_err(map_reqwest)?;
+        if !r.status().is_success() {
+            return Err(api_error(r).await);
+        }
+        r.json().await.map_err(map_reqwest)
+    }
+
     /// `GET /ui_settings`.
     pub async fn ui_settings(&self) -> Result<Value> {
         self.get_json("ui_settings", &[], TIMEOUT).await

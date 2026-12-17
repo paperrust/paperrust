@@ -39,17 +39,20 @@ fn oauth_client() -> &'static reqwest::Client {
     })
 }
 
-/// `refresh_account_oauth_token(account)`: `Ok(Some(new password))` on success,
-/// `Ok(None)` on failure (→ MailError), `Err` for exceptions that upstream does not
-/// catch (KeyError on missing response fields → 500).
-pub async fn refresh_account_oauth_token(db: &PgPool, account: &StoredAccount, cfg: &ctx::MailConfig) -> ApiResult<Option<String>> {
-    let Some(refresh_token) = account.refresh_token.as_deref() else {
-        tracing::error!(target: "pl_mail", "Account {} has no refresh token to use", account.id);
-        return Ok(None);
-    };
-    let (url, client_id, client_secret) = match account.account_type {
-        ACCOUNT_TYPE_GMAIL => (&cfg.gmail_token_url, &cfg.gmail_client_id, &cfg.gmail_client_secret),
-        ACCOUNT_TYPE_OUTLOOK => (&cfg.outlook_token_url, &cfg.outlook_client_id, &cfg.outlook_client_secret),
+/// Answer of the token endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TokenGrant {
+    access_token: String,
+    expires_in: i64,
+    refresh_token: Option<String>,
+}
+
+/// The request to the token endpoint (no database). `Ok(None)` = `RefreshTokenError` (logged),
+/// `Err` = missing response fields (upstream KeyError → 500).
+async fn request_refresh(account: &StoredAccount, refresh_token: &str, cfg: &ctx::MailConfig) -> ApiResult<Option<TokenGrant>> {
+    let (url, (client_id, client_secret)) = match account.account_type {
+        ACCOUNT_TYPE_GMAIL => (&cfg.gmail_token_url, cfg.gmail_credentials()),
+        ACCOUNT_TYPE_OUTLOOK => (&cfg.outlook_token_url, cfg.outlook_credentials()),
         _ => {
             tracing::error!(target: "pl_mail", "Account {} does not use OAuth", account.id);
             return Ok(None);
@@ -59,8 +62,8 @@ pub async fn refresh_account_oauth_token(db: &PgPool, account: &StoredAccount, c
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
-        ("client_id", client_id.as_deref().unwrap_or("")),
-        ("client_secret", client_secret.as_deref().unwrap_or("")),
+        ("client_id", client_id.as_str()),
+        ("client_secret", client_secret.as_str()),
     ];
     let resp = oauth_client().post(url).header("Accept", "application/json").form(&form).send().await;
     let resp = match resp {
@@ -90,21 +93,110 @@ pub async fn refresh_account_oauth_token(db: &PgPool, account: &StoredAccount, c
         .get("expires_in")
         .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
         .ok_or_else(|| ApiError::internal("oauth refresh: expires_in missing"))?;
-    let new_refresh = data.get("refresh_token").and_then(Value::as_str).map(str::to_string);
-    let expiration = Utc::now() + Duration::seconds(expires_in);
+    let refresh_token = data.get("refresh_token").and_then(Value::as_str).map(str::to_string);
+    Ok(Some(TokenGrant { access_token, expires_in, refresh_token }))
+}
+
+/// Expiry of a token granted at `now` for `expires_in` seconds. `expires_in` comes from the
+/// provider's answer: `None` if it does not give a representable time (`Duration::seconds` and
+/// `DateTime + Duration` panic there).
+pub(crate) fn expiration_after(now: chrono::DateTime<Utc>, expires_in: i64) -> Option<chrono::DateTime<Utc>> {
+    now.checked_add_signed(Duration::try_seconds(expires_in)?)
+}
+
+/// What to do once the account row is locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    /// The row is the one the caller read and its token is expired: ask the provider.
+    Refresh,
+    /// The stored token is valid (another refresh finished first): use it, no request.
+    UseStored,
+    /// Credentials or provider were changed since the caller read the account: leave them.
+    Changed,
+}
+
+fn decide(
+    caller: &StoredAccount,
+    stored_refresh: Option<&str>,
+    stored_type: i16,
+    is_token: bool,
+    expiration: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+) -> Decision {
+    let valid = is_token && expiration.is_some_and(|e| e > now);
+    if valid {
+        return Decision::UseStored;
+    }
+    if !is_token || stored_type != caller.account_type || stored_refresh != caller.refresh_token.as_deref() {
+        return Decision::Changed;
+    }
+    Decision::Refresh
+}
+
+/// `refresh_account_oauth_token(account)`: `Ok(Some(password to log in with))` on success,
+/// `Ok(None)` on failure (→ MailError), `Err` for exceptions that upstream does not
+/// catch (KeyError on missing response fields → 500).
+///
+/// PaperRust (Known differences): upstream saves the new tokens by account id alone. Here the
+/// account row is locked (`FOR UPDATE`) for the refresh, so refreshes of one account run one
+/// after the other and an account edit waits for the result; the row is read again under the
+/// lock and the tokens are stored only if it still is the version `account` was read from. A
+/// token another refresh stored meanwhile is used as it is; credentials changed on purpose are
+/// never overwritten.
+pub async fn refresh_account_oauth_token(db: &PgPool, account: &StoredAccount, cfg: &ctx::MailConfig) -> ApiResult<Option<String>> {
+    let Some(refresh_token) = account.refresh_token.as_deref() else {
+        tracing::error!(target: "pl_mail", "Account {} has no refresh token to use", account.id);
+        return Ok(None);
+    };
+    if !matches!(account.account_type, ACCOUNT_TYPE_GMAIL | ACCOUNT_TYPE_OUTLOOK) {
+        tracing::error!(target: "pl_mail", "Account {} does not use OAuth", account.id);
+        return Ok(None);
+    }
+    let mut tx = db.begin().await?;
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, Option<String>, Option<chrono::DateTime<Utc>>, i16, bool)> = sqlx::query_as(
+        "SELECT password, refresh_token, expiration, account_type, is_token FROM paperless_mail_mailaccount WHERE id = $1 FOR UPDATE",
+    )
+    .bind(account.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((password, stored_refresh, expiration, stored_type, is_token)) = row else {
+        tracing::error!(target: "pl_mail", "Account {} no longer exists", account.id);
+        return Ok(None);
+    };
+    match decide(account, stored_refresh.as_deref(), stored_type, is_token, expiration, Utc::now()) {
+        Decision::UseStored => {
+            tracing::debug!(target: "pl_mail", "Account {} already has a valid oauth token", account.id);
+            return Ok(Some(password));
+        }
+        Decision::Changed => {
+            tracing::warn!(target: "pl_mail", "Account {} was changed while its oauth token was due; not refreshed in this run", account.id);
+            return Ok(None);
+        }
+        Decision::Refresh => {}
+    }
+    let Some(grant) = request_refresh(account, refresh_token, cfg).await? else {
+        return Ok(None);
+    };
+    // upstream: `timezone.now() + timedelta(seconds=…)` raises OverflowError for a number outside
+    // the range of a date (uncaught → 500); here the same request fails without a panic.
+    let Some(expiration) = expiration_after(Utc::now(), grant.expires_in) else {
+        return Err(ApiError::internal("oauth refresh: expires_in out of range"));
+    };
     // account.save(): password, expiry and possibly new refresh token
     sqlx::query(
         "UPDATE paperless_mail_mailaccount SET password = $2, expiration = $3, \
          refresh_token = COALESCE($4, refresh_token) WHERE id = $1",
     )
     .bind(account.id)
-    .bind(&access_token)
+    .bind(&grant.access_token)
     .bind(expiration)
-    .bind(new_refresh)
-    .execute(db)
+    .bind(grant.refresh_token)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     tracing::debug!(target: "pl_mail", "Successfully refreshed oauth token for account {}", account.id);
-    Ok(Some(access_token))
+    Ok(Some(grant.access_token))
 }
 
 #[cfg(test)]
@@ -130,12 +222,66 @@ mod tests {
         .unwrap();
         let mut cfg = ctx::MailConfig::from_core(&core);
         cfg.gmail_token_url = format!("http://{addr}/token");
-        let db = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://u:p@127.0.0.1:1/x").unwrap();
         let acc = StoredAccount { id: 1, account_type: ACCOUNT_TYPE_GMAIL, refresh_token: Some("r".into()) };
         let start = std::time::Instant::now();
-        let r = tokio::time::timeout(OAUTH_TIMEOUT * 3, refresh_account_oauth_token(&db, &acc, &cfg)).await;
+        let r = tokio::time::timeout(OAUTH_TIMEOUT * 3, request_refresh(&acc, "r", &cfg)).await;
         assert!(matches!(r, Ok(Ok(None))), "must give up after the client timeout");
         assert!(start.elapsed() >= OAUTH_TIMEOUT);
+    }
+
+    /// Lean finding M-1: an `expires_in` outside the range of a date is refused instead of
+    /// panicking in `Duration::seconds` / `DateTime + Duration`.
+    #[test]
+    fn expiry_from_the_provider_cannot_panic() {
+        let now = Utc::now();
+        assert_eq!(expiration_after(now, 3600), Some(now + Duration::minutes(60)));
+        assert_eq!(expiration_after(now, -60), Some(now - Duration::minutes(1)));
+        assert_eq!(expiration_after(now, i64::MAX), None);
+        assert_eq!(expiration_after(now, i64::MIN), None);
+        // inside the range of `Duration`, outside the range of a date
+        assert_eq!(expiration_after(now, i64::MAX / 1000), None);
+    }
+
+    /// PR-387: a refresh only stores tokens for the account version it started from.
+    #[test]
+    fn refresh_respects_changes_made_meanwhile() {
+        let now = Utc::now();
+        let past = Some(now - Duration::minutes(5));
+        let future = Some(now + Duration::minutes(50));
+        let caller = StoredAccount { id: 1, account_type: ACCOUNT_TYPE_GMAIL, refresh_token: Some("r1".into()) };
+        // unchanged and expired: refresh
+        assert_eq!(decide(&caller, Some("r1"), ACCOUNT_TYPE_GMAIL, true, past, now), Decision::Refresh);
+        // another refresh finished while this one waited for the row lock (rotated or not)
+        assert_eq!(decide(&caller, Some("r2"), ACCOUNT_TYPE_GMAIL, true, future, now), Decision::UseStored);
+        assert_eq!(decide(&caller, Some("r1"), ACCOUNT_TYPE_GMAIL, true, future, now), Decision::UseStored);
+        // the user connected the account anew / changed the provider / switched to a password
+        assert_eq!(decide(&caller, Some("r2"), ACCOUNT_TYPE_GMAIL, true, past, now), Decision::Changed);
+        assert_eq!(decide(&caller, Some("r1"), ACCOUNT_TYPE_OUTLOOK, true, past, now), Decision::Changed);
+        assert_eq!(decide(&caller, Some("r1"), ACCOUNT_TYPE_GMAIL, false, past, now), Decision::Changed);
+        assert_eq!(decide(&caller, None, ACCOUNT_TYPE_GMAIL, true, None, now), Decision::Changed);
+    }
+
+    /// PR-452: client data saved in the UI after start applies to the next use.
+    #[test]
+    fn oauth_client_data_is_read_live() {
+        let core = pl_core::Config::from_env_map(pl_core::config::Env::from_pairs([
+            ("PAPERLESS_SECRET_KEY", "pl-mail-tests-only-0123456789abcdefghijklmnopqrstuvwxyz"),
+            ("PAPERLESS_OUTLOOK_OAUTH_CLIENT_ID", "old-id"),
+            ("PAPERLESS_OUTLOOK_OAUTH_CLIENT_SECRET", "old-secret"),
+        ]))
+        .unwrap();
+        let cfg = ctx::MailConfig::from_core(&core);
+        if std::env::var_os("PAPERLESS_OUTLOOK_OAUTH_CLIENT_ID").is_some() || std::env::var_os("PAPERRUST_OUTLOOK_OAUTH_CLIENT_ID").is_some() {
+            return; // the process environment wins over saved values; nothing to show here
+        }
+        assert_eq!(cfg.outlook_credentials(), ("old-id".to_string(), "old-secret".to_string()));
+        // what pl-settings publishes after a change in the UI
+        pl_core::config::set_live_overlay(
+            [("PAPERRUST_OUTLOOK_OAUTH_CLIENT_ID".to_string(), "new-id".to_string())].into_iter().collect(),
+        );
+        let now = cfg.outlook_credentials();
+        pl_core::config::set_live_overlay(Default::default());
+        assert_eq!(now, ("new-id".to_string(), "old-secret".to_string()));
     }
 
     #[test]

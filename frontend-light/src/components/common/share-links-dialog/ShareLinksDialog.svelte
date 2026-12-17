@@ -12,7 +12,7 @@
   import type { ModalRef } from '../../../lib/modal.svelte'
   import { toastService } from '../../../stores/toasts.svelte'
   import { docsUrl } from '../../../lib/docs-url'
-  import { daysRemainingLabel, defaultShareVersion, expirationOptions, redactionNotice, shareMode, shareUrl, shareVersions, versionName, type ShareVersion } from './share-links'
+  import { daysRemainingLabel, defaultShareVersion, expirationOptions, needsVersionChoice, redactionNotice, shareMode, shareUrl, shareVersions, versionName, type ShareVersion } from './share-links'
 
   let { modal, documentId, hasArchiveVersion = true, title = t('common.share_links') }: { modal: ModalRef<any>; documentId: number; hasArchiveVersion?: boolean; title?: string } = $props()
 
@@ -28,6 +28,8 @@
   let versions = $state<ShareVersion[]>([])
   let shareVersionId = $state<number | undefined>(undefined)
   const notice = $derived(redactionNotice(versions))
+  // Audit PR-276: several versions, none marked as redacted → no silent default, the user picks
+  const mustChoose = $derived(needsVersionChoice(versions) && shareVersionId === undefined)
   const redactState = (v: ShareVersion) => (v.redacted ? t('ui.share_is_redacted') : t('ui.share_not_redacted'))
   const versionOf = (link: ShareLink) => versions.find((v) => v.id === link.document)
 
@@ -79,6 +81,7 @@
   }
 
   async function createLink() {
+    if (mustChoose) return
     let expiration: Date | null = null
     if (expirationDays) {
       expiration = new Date()
@@ -171,12 +174,16 @@
   {#if versions.length > 1}
     <div class="input-group w-100">
       <label class="input-group-text" for="shareVersion">{t('ui.share_version')}:</label>
-      <select class="form-select fs-6" id="shareVersion" value={String(shareVersionId)} onchange={(e) => (shareVersionId = +e.currentTarget.value)}>
+      <select class="form-select fs-6" id="shareVersion" class:is-invalid={mustChoose} value={shareVersionId === undefined ? '' : String(shareVersionId)} onchange={(e) => (shareVersionId = e.currentTarget.value ? +e.currentTarget.value : undefined)}>
+        {#if shareVersionId === undefined}<option value="" disabled>{t('ui.share_choose_version')}</option>{/if}
         {#each [...versions].reverse() as v (v.id)}
           <option value={String(v.id)}>{versionName(v)}{notice ? ` (${redactState(v)})` : ''}</option>
         {/each}
       </select>
     </div>
+    {#if mustChoose}
+      <div class="small text-warning-emphasis w-100 mt-1" role="note" data-testid="share-choose-version">{t('ui.share_choose_version_hint')}</div>
+    {/if}
   {/if}
   <div class="input-group w-100">
     <div class="form-check form-switch ms-auto">
@@ -191,7 +198,7 @@
         <option value={String(option.value)}>{option.label}</option>
       {/each}
     </select>
-    <button class="btn btn-outline-primary ms-auto" type="button" onclick={createLink} disabled={loading}>
+    <button class="btn btn-outline-primary ms-auto" type="button" onclick={createLink} disabled={loading || mustChoose}>
       {#if loading}
         <div class="spinner-border spinner-border-sm me-2" role="status"></div>
       {/if}

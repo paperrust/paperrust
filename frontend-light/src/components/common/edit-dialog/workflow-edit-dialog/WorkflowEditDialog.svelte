@@ -45,6 +45,7 @@
     defaultFilterValue,
     filterTypeOptions,
     getFilterDefinition,
+    hasMaskedSecret,
     isCustomFieldQueryFilter,
     isRemovalDisabled,
     isSelectMultiple,
@@ -447,6 +448,7 @@
             <pngx-input-textarea><InputTextarea title={t('dialog.workflow.webhook_body')} bind:value={a.webhook.body} error={dlg.error?.actions?.[i]?.body} /></pngx-input-textarea>
           {/if}
           <pngx-input-entries><InputEntries title={t('dialog.workflow.webhook_headers')} bind:value={a.webhook.headers} error={dlg.error?.actions?.[i]?.headers} /></pngx-input-entries>
+          {#if hasMaskedSecret(a)}<p class="small text-muted" data-testid="workflow-secret-mask">{t('dialog.workflow.secret_mask_hint')}</p>{/if}
           <pngx-input-switch><InputSwitch title={t('dialog.workflow.include_document')} bind:value={a.webhook.include_document} /></pngx-input-switch>
         </div>
       </div>
@@ -462,6 +464,7 @@
             error={dlg.error?.actions?.[i]?.passwords}
             hint={t('dialog.workflow.passwords_stored_in_plain')}
           /></pngx-input-textarea>
+          {#if hasMaskedSecret(a)}<p class="small text-muted" data-testid="workflow-secret-mask">{t('dialog.workflow.secret_mask_hint')}</p>{/if}
         </div>
       </div>
     {:else if a.type === WorkflowActionType.MoveToTrash}

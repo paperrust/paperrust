@@ -21,7 +21,24 @@ PG_IMAGE="${PARITY_REF_PG_IMAGE:-docker.io/library/postgres:18}"
 REDIS_IMAGE="${PARITY_REF_REDIS_IMAGE:-docker.io/valkey/valkey:9-alpine}"
 P=prref
 SECRET="paperless-rs-reference-secret-key-local-only-0123456789"
+MARK=".paperrust-parity-ref"
 log() { echo "[ref-docker] $*"; }
+die() { echo "[ref-docker] FEHLER: $*" >&2; exit 1; }
+
+# The working folder is deleted by `down` and partly by `reset`. Both only act on a folder that `up`
+# created itself (marker file); a folder that already holds foreign files is refused untouched.
+claim_work() {
+	[[ -n "$W" && "$W" == /* ]] || die "PARITY_REF_WORK muss ein absoluter Pfad sein: '$W'"
+	if [[ -e "$W" && ! -d "$W" ]]; then die "$W ist kein Ordner"; fi
+	if [[ -d "$W" && -n "$(ls -A "$W")" && ! -f "$W/$MARK" ]]; then
+		die "$W ist nicht leer und wurde nicht von diesem Skript angelegt ($MARK fehlt) – anderen PARITY_REF_WORK wählen"
+	fi
+	mkdir -p "$W"
+	echo 'managed by scripts/parity-reference-docker.sh - removed by "down"' >"$W/$MARK"
+}
+require_owned() {
+	[[ -n "$W" && -f "$W/$MARK" ]] || die "$W wurde nicht von diesem Skript angelegt ($MARK fehlt) – nichts gelöscht"
+}
 
 psql_super() { docker exec -i "$P-db" psql -v ON_ERROR_STOP=1 -q -U postgres -d postgres "$@"; }
 manage() { docker exec -w /usr/src/paperless/src "$P-web" python3 manage.py "$@"; }
@@ -72,6 +89,7 @@ snapshot() {
 }
 
 cmd_up() {
+	claim_work
 	mkdir -p "$W/data/index" "$W/media" "$W/consume" "$W/logs"
 	# Never version the working folder (by default it is under results/)
 	printf '# scripts/parity-reference-docker.sh – Wegwerfdaten\n*\n' >"$W/.gitignore"
@@ -109,6 +127,8 @@ cmd_up() {
 }
 
 cmd_reset() {
+	require_owned
+	[[ -f "$W/snapshot/data.tar" ]] || die "$W/snapshot/data.tar fehlt – nichts zurückgesetzt"
 	psql_super -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='paperless' AND pid <> pg_backend_pid();" >/dev/null
 	psql_super -c "DROP DATABASE IF EXISTS paperless WITH (FORCE);" \
 		-c "CREATE DATABASE paperless OWNER paperless TEMPLATE paperless_snapshot STRATEGY WAL_LOG;"
@@ -134,6 +154,8 @@ EOF
 
 cmd_down() {
 	docker rm -f "$P-web" "$P-redis" "$P-db" >/dev/null 2>&1 || true
+	if [[ ! -e "$W" ]]; then return 0; fi
+	require_owned
 	rm -rf "$W"
 }
 

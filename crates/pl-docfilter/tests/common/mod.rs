@@ -11,6 +11,8 @@ pub struct MockDb {
     pub fields: Vec<CustomFieldDef>,
     /// (document_id, field_id, value_document_ids)
     pub links: Vec<(i64, i64, Value)>,
+    /// documents a restricted caller cannot see (applies when a visibility subquery is passed)
+    pub hidden_docs: Vec<i64>,
 }
 
 impl FilterDb for MockDb {
@@ -35,6 +37,18 @@ impl FilterDb for MockDb {
     async fn doc_link_instances(&self, field_id: i64, document_ids: &[i64]) -> Result<Vec<(i64, Value)>, FilterError> {
         Ok(self.links.iter().filter(|(d, f, _)| *f == field_id && document_ids.contains(d)).map(|(d, _, v)| (*d, v.clone())).collect())
     }
+    async fn doc_link_instances_visible(
+        &self,
+        field_id: i64,
+        document_ids: &[i64],
+        visible: Option<&SelectStatement>,
+    ) -> Result<Vec<(i64, Value)>, FilterError> {
+        let all = self.doc_link_instances(field_id, document_ids).await?;
+        Ok(match visible {
+            None => all,
+            Some(_) => all.into_iter().filter(|(d, _)| !self.hidden_docs.contains(d)).collect(),
+        })
+    }
 }
 
 /// One field per data type, named `<type>_field`, IDs 1.. (like the upstream test setup).
@@ -57,7 +71,7 @@ pub fn upstream_fields() -> MockDb {
             },
         });
     }
-    MockDb { fields, links: Vec::new() }
+    MockDb { fields, links: Vec::new(), hidden_docs: Vec::new() }
 }
 
 pub fn mk_user(id: i64, is_active: bool, is_superuser: bool) -> User {
@@ -91,6 +105,7 @@ pub fn ctx() -> FilterContext {
         tz: "Europe/Berlin".parse().unwrap(),
         now: Utc.with_ymd_and_hms(2024, 8, 22, 12, 0, 0).unwrap(),
         date_parser_languages: None,
+        viewer: None,
     }
 }
 

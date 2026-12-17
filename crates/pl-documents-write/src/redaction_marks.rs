@@ -33,7 +33,7 @@ pub async fn ensure(pool: &PgPool) -> Result<(), sqlx::Error> {
             "DO $paperrust$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('paperrust_redaction'));\n{}\nEND $paperrust$",
             MIGRATION.1
         );
-        sqlx::query(&script).execute(&mut *c).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*script)).execute(&mut *c).await?;
     }
     READY.store(true, Ordering::Relaxed);
     Ok(())
@@ -52,7 +52,23 @@ pub async fn record(pool: &PgPool, root_id: i64, source_id: i64, checksum: &str,
     Ok(())
 }
 
-/// Is `checksum` a redacted version? Error or missing table: `false`.
+/// Audit PR-277: is the version with `checksum` of the document series `root_id` a redacted one?
+/// A mark belongs to the series whose redaction produced it; a byte-identical file in another
+/// series does not inherit it. Error or missing table: `false`.
+pub async fn is_redacted_for(pool: &PgPool, root_id: i64, checksum: &str) -> bool {
+    let exists: Result<bool, _> = sqlx::query_scalar("SELECT to_regclass('public.paperrust_redaction') IS NOT NULL").fetch_one(pool).await;
+    if !matches!(exists, Ok(true)) {
+        return false;
+    }
+    let Ok(root) = i32::try_from(root_id) else { return false };
+    sqlx::query_scalar::<_, bool>(IS_REDACTED_FOR_SQL).bind(checksum).bind(root).fetch_one(pool).await.unwrap_or(false)
+}
+
+/// Mark lookup of [`is_redacted_for`]: checksum **and** series.
+const IS_REDACTED_FOR_SQL: &str = "SELECT EXISTS (SELECT 1 FROM paperrust_redaction WHERE checksum = $1 AND root_document_id = $2)";
+
+/// Is `checksum` a redacted version of *any* document? Error or missing table: `false`.
+/// Not for deciding what to show on a document: use [`is_redacted_for`] (audit PR-277).
 pub async fn is_redacted(pool: &PgPool, checksum: &str) -> bool {
     let exists: Result<bool, _> = sqlx::query_scalar("SELECT to_regclass('public.paperrust_redaction') IS NOT NULL").fetch_one(pool).await;
     if !matches!(exists, Ok(true)) {
@@ -76,5 +92,12 @@ mod tests {
             assert!(!sql.contains(bad), "{bad}");
         }
         assert!(super::MIGRATION.0.starts_with("pl_documents_write."));
+    }
+
+    /// PR-277: the lookup used for a document is bound to its series, not to the checksum alone.
+    #[test]
+    fn lookup_is_bound_to_the_document_series() {
+        let sql = super::IS_REDACTED_FOR_SQL;
+        assert!(sql.contains("checksum = $1") && sql.contains("root_document_id = $2"), "{sql}");
     }
 }

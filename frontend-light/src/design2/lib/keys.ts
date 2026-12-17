@@ -31,7 +31,18 @@ export interface KeyLike {
 }
 
 /** Mapping for help dialog and docs (key, command, description as source text for t()) */
-export const KEYMAP: { keys: string[]; cmd: Command; label: string }[] = [
+export interface KeyEntry {
+  keys: string[]
+  cmd: Command
+  label: string
+  /** 'workspace' = only acts on a document list (documents, inbox, saved view, folder); default: everywhere */
+  scope?: 'workspace'
+}
+
+/** Commands that need a document list (handled by workspace/Workspace.svelte and the document view) */
+const WORKSPACE_COMMANDS = new Set<Command>(['next', 'prev', 'toggle-select', 'select-all', 'edit-title'])
+
+const ALL_KEYS: Omit<KeyEntry, 'scope'>[] = [
   { keys: ['Ctrl', 'K'], cmd: 'palette', label: msg('m.app.command_palette_search') },
   { keys: ['/'], cmd: 'search', label: msg('m.app.search_documents') },
   { keys: ['?'], cmd: 'help', label: msg('common.keyboard_shortcuts') },
@@ -51,6 +62,13 @@ export const KEYMAP: { keys: string[]; cmd: Command; label: string }[] = [
   { keys: ['t'], cmd: 'theme', label: msg('common.switch_light_dark') },
   { keys: ['Esc'], cmd: 'escape', label: msg('m.app.close_clear_selection') },
 ]
+
+export const KEYMAP: KeyEntry[] = ALL_KEYS.map((k) => (WORKSPACE_COMMANDS.has(k.cmd) ? { ...k, scope: 'workspace' as const } : k))
+
+/** Entries for the shortcut help of the current page: workspace commands only where they have a target */
+export function keysFor(inWorkspace: boolean): KeyEntry[] {
+  return KEYMAP.filter((k) => inWorkspace || k.scope !== 'workspace')
+}
 
 const GO: Record<string, Command> = { o: 'go-overview', i: 'go-inbox', d: 'go-documents', a: 'go-assistant', m: 'go-manage', s: 'go-settings' }
 

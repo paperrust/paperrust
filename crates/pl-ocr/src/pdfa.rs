@@ -1028,7 +1028,15 @@ pub fn check(data: &[u8], part: u8) -> Vec<Violation> {
             if part == 1 && s.dict.has(b"Filter") {
                 add("6.7.2", "metadata stream must not be filtered in PDF/A-1".into());
             }
-            let raw = s.decompressed_content().unwrap_or_default();
+            // AUD-1a: bounded; an oversized metadata stream is a violation, not an empty packet
+            let raw = match s.decompressed_content_with_limit(crate::pdfwrite::MAX_STREAM_DECODED) {
+                Ok(r) => r,
+                Err(e) if crate::pdfwrite::is_limit_error(&e) => {
+                    add("parse", "metadata stream exceeds the decompression limit".into());
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            };
             let x = String::from_utf8_lossy(&raw).into_owned();
             if !x.contains("<?xpacket begin=") {
                 add("6.6.2.1", "XMP packet header missing".into());
@@ -1084,7 +1092,18 @@ pub fn check(data: &[u8], part: u8) -> Vec<Violation> {
         match d.get(b"DestOutputProfile") {
             Ok(Object::Reference(pid)) => {
                 profiles.insert(*pid);
-                match doc.get_object(*pid).ok().and_then(|o| o.as_stream().ok()).map(|s| s.decompressed_content().unwrap_or_default()) {
+                let profile = doc.get_object(*pid).ok().and_then(|o| o.as_stream().ok()).map(|s| {
+                    // AUD-1a: bounded; an oversized profile is reported, never read truncated
+                    match s.decompressed_content_with_limit(crate::pdfwrite::MAX_STREAM_DECODED) {
+                        Ok(p) => p,
+                        Err(e) if crate::pdfwrite::is_limit_error(&e) => {
+                            add("parse", "ICC profile stream exceeds the decompression limit".into());
+                            Vec::new()
+                        }
+                        Err(_) => Vec::new(),
+                    }
+                });
+                match profile {
                     Some(p) => match icc_header_ok(&p, part) {
                         Ok((n, _)) => {
                             intent_n = Some(n);
@@ -1113,7 +1132,10 @@ pub fn check(data: &[u8], part: u8) -> Vec<Violation> {
     let mut u = Usage::default();
     for pid in doc.get_pages().values() {
         let res = page_res(&doc, *pid);
-        scan_ops(&doc, &doc.get_page_content(*pid), res, &mut u);
+        match crate::pdfwrite::page_content(&doc, *pid) {
+            Ok(c) => scan_ops(&doc, &c, res, &mut u),
+            Err(_) => add("parse", "page content exceeds the decompression limit".into()),
+        }
         if let Ok(pd) = doc.get_dictionary(*pid) {
             if part == 1
                 && matches!(
@@ -1226,7 +1248,7 @@ pub fn check(data: &[u8], part: u8) -> Vec<Violation> {
                     .and_then(|o| dict_of(&doc, o))
                     .and_then(|fd| fd.get(b"FontFile2").ok())
                     .and_then(|o| deref(&doc, o).as_stream().ok())
-                    && let Ok(ttf) = ff.decompressed_content()
+                    && let Ok(ttf) = ff.decompressed_content_with_limit(crate::pdfwrite::MAX_STREAM_DECODED)
                     && crate::glyphless::read::table(&ttf, b"head").is_some()
                     && crate::glyphless::read::num_glyphs(&ttf) == Some(2)
                 {
@@ -1285,8 +1307,9 @@ pub fn check(data: &[u8], part: u8) -> Vec<Violation> {
                         add("6.4", "form transparency group not allowed in PDF/A-1".into());
                     }
                     let res = res_dict(&doc, s.dict.get(b"Resources").ok());
-                    if let Ok(c) = s.decompressed_content() {
-                        scan_ops(&doc, &c, res, &mut u);
+                    match crate::pdfwrite::content_stream_data(s) {
+                        Ok(c) => scan_ops(&doc, &c, res, &mut u),
+                        Err(_) => add("parse", "form XObject content exceeds the decompression limit".into()),
                     }
                 }
                 Some(b"PS") => add("6.2.10", "PostScript XObject".into()),
@@ -1294,8 +1317,9 @@ pub fn check(data: &[u8], part: u8) -> Vec<Violation> {
             }
             if matches!(s.dict.get(b"PatternType"), Ok(Object::Integer(1))) {
                 let res = res_dict(&doc, s.dict.get(b"Resources").ok());
-                if let Ok(c) = s.decompressed_content() {
-                    scan_ops(&doc, &c, res, &mut u);
+                match crate::pdfwrite::content_stream_data(s) {
+                    Ok(c) => scan_ops(&doc, &c, res, &mut u),
+                    Err(_) => add("parse", "pattern content exceeds the decompression limit".into()),
                 }
             }
         }

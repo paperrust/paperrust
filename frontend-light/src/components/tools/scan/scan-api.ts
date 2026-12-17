@@ -1,5 +1,6 @@
 // Scanner integration (PaperRust extension): API /api/x-scan/… (crates/pl-scan/src/api.rs) and pure helpers
 // for the pages "Scan" (tools/scan) and "Scanners" (tools/scanners).
+import { withPrefix } from '../../../lib/script-prefix'
 import { api } from '../../../api/client'
 import { ApiError } from '../../../api/v1'
 
@@ -13,6 +14,8 @@ export interface Scanner {
   model: string | null
   base_url?: string
   uuid?: string | null
+  /** superusers only: fingerprint of the certificate confirmed for an https scanner, null = none confirmed */
+  tls_fingerprint?: string | null
 }
 
 export interface SourceCaps {
@@ -74,6 +77,8 @@ export interface SmtpInfo {
   tls: boolean
   require_tls: boolean
   implicit_tls: boolean
+  /** unencrypted logins/documents were explicitly allowed (PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT) */
+  allow_plaintext?: boolean
   max_mb: number | null
   error: string | null
 }
@@ -83,12 +88,14 @@ interface List<T> {
   results: T[]
 }
 
-const BASE = '/api/x-scan'
+const BASE = withPrefix('/api/x-scan')
 
 export const listScanners = () => api.get<List<Scanner>>(`${BASE}/scanners/`).then((r) => r.results)
 export const capabilities = (id: number) => api.get<Capabilities>(`${BASE}/scanners/${id}/capabilities/`)
 export const addScanner = (url: string, name?: string) => api.request<Scanner>('POST', `${BASE}/scanners/`, name ? { url, name } : { url })
 export const renameScanner = (id: number, name: string) => api.request<Scanner>('PATCH', `${BASE}/scanners/${id}/`, { name })
+/** Bind the scanner to the certificate it presents now (PATCH {"accept_certificate": true}, superuser). */
+export const acceptCertificate = (id: number) => api.request<Scanner>('PATCH', `${BASE}/scanners/${id}/`, { accept_certificate: true })
 export const deleteScanner = (id: number) => api.request<void>('DELETE', `${BASE}/scanners/${id}/`)
 export const discover = () => api.get<List<Found> & { error?: string }>(`${BASE}/discover/`)
 
@@ -118,8 +125,21 @@ export const ERROR_KEYS: Record<string, string> = {
   unsupported: 'scan.error_unsupported',
   protocol: 'scan.error_protocol',
   too_large: 'scan.error_too_large',
+  too_many_pages: 'scan.error_too_many_pages',
+  job_too_large: 'scan.error_job_too_large',
   pdf: 'scan.error_pdf',
   intake: 'scan.error_intake',
+  server_busy: 'scan.error_server_busy',
+  certificate_changed: 'scan.error_certificate_changed',
+  certificate_unconfirmed: 'scan.error_certificate_unconfirmed',
+}
+
+/** Does the scanner use https (only then a certificate is bound to it)? */
+export const usesHttps = (s: Pick<Scanner, 'base_url'>) => /^https:/i.test(s.base_url ?? '')
+
+/** Fingerprint in groups of four characters, easier to compare with the device's display or web page. */
+export function formatFingerprint(fp: string | null | undefined): string {
+  return (fp ?? '').replace(/(.{4})(?=.)/g, '$1 ')
 }
 
 /** Error code from an API response or a job. */

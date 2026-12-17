@@ -321,9 +321,10 @@ Boolean `allow_null`, HTML-Eingabe-Regeln, `JSONField(binary=True)`: nur Strings
 „Value must be valid JSON.“; `user_args`/`barcode_tag_mapping` sind bei PUT Pflicht). `run_validation`
 schreibt in `request.data`: bei Form/Multipart ohne Datei ist der QueryDict unveränderlich → 500 wie
 upstream. Speichern immer nach pk 1 (`AbstractSingletonModel.save`, Upsert aller Spalten), `app_logo`
-NULL → `""` (`FieldFile.__str__`). Logo: altes Logo zuerst gelöscht, neues über `pl_settings::logo`
-(gemeinsam mit v2). `perform_update`: `llmindex_index(rebuild=True)` wenn KI-Index aktiv und (Index
-fehlt oder Embedding-Konfiguration geändert); Index-Prüfung über den Dienst
+NULL → `""` (`FieldFile.__str__`). Logo: neues über `pl_settings::logo` (gemeinsam mit v2) gespeichert,
+altes erst nach dem COMMIT gelöscht (Known difference 15). `perform_update`: `llmindex_index(rebuild=True)`
+wenn KI-Index aktiv und (Index fehlt oder Embedding-Konfiguration geändert), in derselben Transaktion wie
+die Änderung eingereiht (Known difference 16); Index-Prüfung über den Dienst
 `config_write::LlmIndexExists` (pl-server, Feature `ai`). Parität: tests/parity/standalone-gaps.
 
 ### `config.destroy` – `DELETE /api/config/{pk}/` (Standalone 2026-11-09)
@@ -413,6 +414,46 @@ fehlt oder Embedding-Konfiguration geändert); Index-Prüfung über den Dienst
     pl-classifier) und prüft deshalb die Datei des PaperRust-Modells; `PAPERLESS_MODEL_FILE` verschiebt
     sie nicht (das upstream-Pickle bleibt für einen Rückweg unangetastet).
 14. **Passwort-Maske konstant** (2026-11-21, upstream 64bf7f845 / #14784, nach v3.4.2): `password`-Felder werden immer als `"**********"` (10 Sterne) ausgegeben; v3.4.2 sendete `"*" * max(10, len(passwort))` und verriet damit die Länge. „Nur Sterne oder leer“ = unverändert, wie bisher. Betrifft die Passwort-/Schlüsselfelder von `/api/config/`.
+
+15. **App-Logo, Reihenfolge beim Ersetzen** (Audit PR-011, v1-Pfad, 2026-11-29): upstream löscht die alte
+    Logodatei, bevor die neue gespeichert ist (`instance.app_logo.delete()`); scheiterte danach Speichern,
+    Schreiben oder COMMIT, zeigte die Konfiguration auf eine gelöschte Datei. PaperRust löscht die alte
+    Datei erst nach dem COMMIT und nur, wenn die Konfiguration nicht mehr auf sie zeigt; bei einem Fehler
+    wird die neue Datei entfernt, das aktive Logo bleibt. Folge: ein erneuter Upload unter demselben
+    Namen bekommt einen freien Namen (`_<7 Zeichen>`) statt desselben Speichernamens. Test:
+    `config_write::tests::old_logo_is_removed_only_when_replaced`.
+16. **KI-Index-Neuaufbau in der Transaktion der Änderung** (Audit PR-202, 2026-11-29): upstream sendet
+    `llmindex_index(rebuild=True)` nach dem Speichern. Ging das Senden schief (Warteschlange gestört,
+    Prozessende zwischen COMMIT und Senden), war der Neuaufbau für immer verloren – das nächste gleiche
+    Speichern sieht einen vorhandenen Index und dieselbe Konfiguration. PaperRust reiht die Aufgabe über
+    `pl_queue::PgQueue::enqueue_in` in der Transaktion der Konfigurationsänderung ein: beides wird
+    zusammen festgeschrieben oder gar nicht (Einreihfehler → 500, nichts geändert). Ohne eingehängte
+    Warteschlange wie bisher nur ein Logeintrag. Test: `config_write::tests::rebuild_needed_for_model_change_or_missing_index`.
+17. **Aufgaben ohne Dokumentrecht** (Audit PR-201, 2026-11-29): upstream filtert die Aufgabenliste nach
+    Aufgabenbesitz (besitzerlose Aufgaben sieht jeder mit `view_paperlesstask`) und gibt `input_data`,
+    `result_data` und Dokument-IDs ohne Blick auf die Dokumentrechte aus. PaperRust blendet für Aufrufer,
+    die nicht Staff/Superuser sind, bei jeder Aufgabe, die auf ein Dokument zeigt
+    (`result_data.document_id`, `result_data.duplicate_of`, `input_data.document_id`), das sie **jetzt**
+    nicht sehen dürfen, die dokumentbezogenen Felder aus: v10 `input_data = {}`, `result_data = null`,
+    `related_document_ids = []`; v9 `task_file_name`, `result`, `related_document` = null. Typ, Status,
+    Zeiten, Besitzer bleiben. Existiert das Dokument nicht mehr, behält nur der Besitzer der Aufgabe die
+    Anzeige. Aufgaben ohne Dokumentbezug sind unverändert. Gilt für `tasks.list`, `tasks.retrieve`,
+    `tasks.active`. Nicht abgedeckt: die Filter `name`/`result` der Liste (können weiterhin auf den
+    gespeicherten Text treffen). Tests: `tasks::tests::document_data_is_hidden_without_document_permission`,
+    `tasks::serialize::tests::hidden_row_carries_no_document_data`.
+18. **Lange Listen bei `tasks.acknowledge`** (Audit PR-203, 2026-11-29): die ID-Liste geht als **ein**
+    Parameter (JSON-Text, in SQL entpackt) an die Datenbank statt als ein Parameter je ID (über 65535
+    IDs → Serverfehler). Antwort unverändert. Test: `tasks::tests::long_id_lists_use_one_bind_parameter`.
+19. **`logs.retrieve` mit `limit`** (Audit PR-204, 2026-11-29): gelesen wird nur das Dateiende
+    (blockweise von hinten, 64 KiB), nicht die ganze Datei. Zeilen wie bisher. Abweichung: ungültiges
+    UTF-8 **vor** dem gelesenen Ende führt nicht mehr zu 500 (upstream liest immer alles). Ohne `limit`
+    unverändert. Test: `logs::tests::limit_reads_only_the_tail`.
+20. **`index_status` öffnet den Index wirklich** (Audit PR-309, 2026-11-29): bisher genügte eine
+    vorhandene `meta.json`. Jetzt wird der Index wie im Suchbackend geöffnet
+    (`tantivy::Index::open_in_dir` + Reader über alle Segmente, nur lesend); unlesbare `meta.json` oder
+    fehlende Segmentdateien → `ERROR` „Error opening index, check logs for more detail.“. Nicht geprüft:
+    ob Schema/Einstellungen zum Suchbackend passen (das wartet dann auf einen Neuaufbau). Test:
+    `status::tests::index_status_needs_an_index_that_opens`.
 
 ## Paritätsstand (2026-11-08, Referenz v3.4.2 auf Windows)
 

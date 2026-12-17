@@ -9,6 +9,7 @@ Last: 5 Nutzer im Alltag (Liste, Filter, Suche, Öffnen, Vorschau, Herunterladen
 - Laufzeit 24.06 h von 24.0 h; Abbruch: nein
 - Anfragen gesamt 441969, Fehler (5xx/Verbindung) **768** {'autocomplete:0': 768}
 - Dokumente: Start 300, eingereicht 725, Aufgaben erfolgreich 1358 (davon vor Start 302), endgültig gelöscht 24, erwartet 1332, Ende 1001 → **weicht ab**
+  - Nachtrag (Korrektur der Aussage, Zahlen unverändert): „erwartet 1332“ ist ein Zählfehler des Prüfskripts, kein Dokumentverlust. Es zählte alle erfolgreichen Aufgaben (auch Massenänderungen und Papierkorb) als Einlesevorgänge. Richtig: 300 + 725 eingereicht − 24 endgültig gelöscht = 1001 = Endstand (siehe AUSWERTUNG.md). `results/release/tools/soak.py` bilanziert seitdem je eingereichter Datei.
 - Fehlgeschlagene Aufgaben: 0 []
 - Suchindex-Stichprobe: 40 geprüft, 0 nicht gefunden []
 - Papierkorb am Ende: 0

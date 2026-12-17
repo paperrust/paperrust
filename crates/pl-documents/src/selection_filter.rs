@@ -65,7 +65,7 @@ pub async fn resolve_all_query(
     let empty = Map::new();
     let filters = filters.unwrap_or(&empty);
     let params = orm_params(filters);
-    let fctx = FilterContext::new(*state.tz());
+    let fctx: FilterContext = crate::listing::filter_context(*state.tz(), user, filters.keys().map(String::as_str));
     // L1: AST + one query, visibility directly on the row (pl_store::docsql)
     let mut q = pl_store::docsql::v1_selection(db, &fctx, user, &params).await?;
     let backend = pl_search::routes::backend(state);
@@ -79,6 +79,8 @@ pub async fn resolve_all_query(
         Err(pl_search::views::SelectionError::Forbidden(msg)) => {
             return Err(ApiError::permission_denied_msg(msg));
         }
+        // DoS audit 2026-12: no search slot in time → 503 for this request
+        Err(pl_search::views::SelectionError::Other(pl_search::views::ViewError::Busy)) => return Err(ApiError::busy()),
         Err(pl_search::views::SelectionError::Other(e)) => return Err(ApiError::internal(e)),
     }
     if !excluded.is_empty() {

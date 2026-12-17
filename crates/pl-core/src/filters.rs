@@ -221,13 +221,18 @@ pub fn parse_number(value: &str) -> Result<Option<IntValue>, &'static str> {
         None => 0,
     };
     let digits: String = format!("{}{}", ip.replace('_', ""), fp.replace('_', ""));
-    let point = ip.replace('_', "").len() as i64 + exp; // digits before the decimal point
+    // Digits before the decimal point. Saturating: an exponent near `i64::MAX` must not wrap
+    // into a negative position (which read `1e9223372036854775807` as 0).
+    let point = (ip.replace('_', "").len() as i64).saturating_add(exp);
     let int_digits: String = if point <= 0 {
         String::new()
-    } else if point as usize >= digits.len() {
-        if digits.trim_start_matches('0').is_empty() {
+    } else if point as u64 >= digits.len() as u64 {
+        // Leading zeros carry no value: the integer part has `point - leading` digits. Counting
+        // them (as before) reported a long zero-padded small number as out of range.
+        let leading = (digits.len() - digits.trim_start_matches('0').len()) as i64;
+        if leading as usize == digits.len() {
             String::new()
-        } else if point > 40 {
+        } else if point - leading > 40 {
             return Ok(Some(IntValue::Overflow { negative: neg }));
         } else {
             format!("{digits}{}", "0".repeat(point as usize - digits.len()))
@@ -661,6 +666,18 @@ mod tests {
         assert_eq!(parse_number(".5"), Ok(Some(IntValue::Value(0))));
         assert_eq!(parse_number("0e999999"), Ok(Some(IntValue::Value(0))));
         assert_eq!(parse_number("1e100"), Ok(Some(IntValue::Overflow { negative: false })));
+        // Lean proof Core.lean (finding C1): an exponent near i64::MAX wrapped the digit position
+        // into a negative number (release build: value 0, debug build: panic).
+        assert_eq!(parse_number("1e9223372036854775807"), Ok(Some(IntValue::Overflow { negative: false })));
+        assert_eq!(parse_number("-12e9223372036854775806"), Ok(Some(IntValue::Overflow { negative: true })));
+        assert_eq!(parse_number("1e-9223372036854775807"), Ok(Some(IntValue::Value(0))));
+        assert_eq!(parse_number("0e9223372036854775807"), Ok(Some(IntValue::Value(0))));
+        // Lean proof Core.lean (finding C2): leading zeros counted as digits of the value, so a
+        // zero-padded small number with more than 40 positions was reported as out of range.
+        let padded = format!("{}7", "0".repeat(60));
+        assert_eq!(parse_number(&padded), Ok(Some(IntValue::Value(7))));
+        assert_eq!(parse_number(&format!("0.{}1e40", "0".repeat(35))), Ok(Some(IntValue::Value(10_000))));
+        assert_eq!(parse_number(&format!("{}1e41", "0".repeat(5))), Ok(Some(IntValue::Overflow { negative: false })));
         assert_eq!(parse_number(""), Ok(None));
         for bad in ["abc", " ", "NaN", "inf", "1..2", "1e", "_1", "1,5"] {
             assert_eq!(parse_number(bad), Err(MSG_ENTER_NUMBER), "{bad}");

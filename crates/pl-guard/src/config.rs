@@ -37,6 +37,40 @@ fn int(v: Option<String>, default: i64, min: i64) -> i64 {
     }
 }
 
+/// Longest alarm window (10 years, in minutes). A larger value is limited to it: the window is
+/// turned into seconds and into an `int` of minutes for the database, and an unbounded value
+/// overflowed both (Lean proof Guard.lean, finding G3).
+pub const MAX_WINDOW_MINUTES: i64 = 5_256_000;
+/// Longest interval between two reviews of the media folder (10 years, in seconds). A larger
+/// value is limited to it: added to the clock it overflowed and stopped the guard (finding G3).
+pub const MAX_SCAN_INTERVAL_SECS: i64 = 315_360_000;
+
+/// `n`, limited to `max` (with a warning when it was larger).
+fn capped(n: i64, max: i64, name: &str) -> i64 {
+    if n > max {
+        tracing::warn!(target: "paperless.guard", value = n, max, "{name} is larger than the maximum, using the maximum");
+        max
+    } else {
+        n
+    }
+}
+
+/// Longest S3 Object Lock period that is accepted (100 years).
+pub const MAX_LOCK_DAYS: i64 = 36_500;
+
+/// `PAPERRUST_BACKUP_S3_LOCK_DAYS`: unset = 30; anything but a whole number of days in
+/// 1..=[`MAX_LOCK_DAYS`] is refused (a silently replaced or overflowing retention period
+/// would lock backups for a time nobody chose).
+fn lock_days(v: Option<String>) -> Result<i64, String> {
+    match v.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => match s.parse::<i64>() {
+            Ok(n) if (1..=MAX_LOCK_DAYS).contains(&n) => Ok(n),
+            _ => Err(format!("PAPERRUST_BACKUP_S3_LOCK_DAYS: {s:?} is not a number of days between 1 and {MAX_LOCK_DAYS}")),
+        },
+        _ => Ok(30),
+    }
+}
+
 fn list(v: Option<String>) -> Vec<String> {
     v.unwrap_or_default().split(',').map(|s| s.trim().trim_start_matches('.').to_string()).filter(|s| !s.is_empty()).collect()
 }
@@ -66,8 +100,9 @@ impl GuardConfig {
         Self {
             enabled: on_off(get("PAPERRUST_GUARD"), true),
             threshold: int(get("PAPERRUST_GUARD_THRESHOLD"), 20, 1),
-            window_minutes: int(get("PAPERRUST_GUARD_WINDOW_MINUTES"), 10, 1),
-            scan_interval_secs: int(get("PAPERRUST_GUARD_SCAN_INTERVAL"), 900, 0) as u64,
+            window_minutes: capped(int(get("PAPERRUST_GUARD_WINDOW_MINUTES"), 10, 1), MAX_WINDOW_MINUTES, "PAPERRUST_GUARD_WINDOW_MINUTES"),
+            scan_interval_secs: capped(int(get("PAPERRUST_GUARD_SCAN_INTERVAL"), 900, 0), MAX_SCAN_INTERVAL_SECS, "PAPERRUST_GUARD_SCAN_INTERVAL")
+                as u64,
             sample_files: int(get("PAPERRUST_GUARD_SAMPLE_FILES"), 20, 0),
             watch: on_off(get("PAPERRUST_GUARD_WATCH"), true),
             extra_extensions: list(get("PAPERRUST_GUARD_EXTRA_EXTENSIONS")),
@@ -198,7 +233,8 @@ impl BackupConfig {
                     bucket: bucket.to_string(),
                     prefix: prefix.trim_matches('/').to_string(),
                     lock,
-                    lock_days: int(get("PAPERRUST_BACKUP_S3_LOCK_DAYS"), 30, 1),
+                    // only validated where it is used: without Object Lock the value has no effect
+                    lock_days: if lock == LockMode::Off { 30 } else { lock_days(get("PAPERRUST_BACKUP_S3_LOCK_DAYS"))? },
                 }))
             }
             Some(t) => Some(Target::Local(PathBuf::from(t.strip_prefix("file://").unwrap_or(&t)))),
@@ -269,5 +305,48 @@ mod tests {
         assert_eq!(s.lock_days, 30);
         assert!(!format!("{s:?}").contains("geheim"), "Debug ohne Geheimnis");
         assert_eq!(c.target.as_ref().unwrap().display(), "s3://bucket/pre/fix");
+    }
+
+    /// PR-164: a lock period outside the usable range is refused when the settings are loaded.
+    /// Lean proof Guard.lean, finding G3: absurdly large numbers are limited instead of
+    /// overflowing the window arithmetic or the clock of the guard loop.
+    #[test]
+    fn window_and_scan_interval_are_bounded() {
+        let c = GuardConfig::from_lookup(look(&[
+            ("PAPERRUST_GUARD_WINDOW_MINUTES", "9223372036854775807"),
+            ("PAPERRUST_GUARD_SCAN_INTERVAL", "9223372036854775807"),
+        ]));
+        assert_eq!(c.window_minutes, MAX_WINDOW_MINUTES);
+        assert_eq!(c.scan_interval_secs, MAX_SCAN_INTERVAL_SECS as u64);
+        assert!(std::time::Instant::now().checked_add(std::time::Duration::from_secs(c.scan_interval_secs)).is_some());
+        assert!(i32::try_from(c.window_minutes).is_ok() && (c.window_minutes as u64).checked_mul(60).is_some());
+        let c = GuardConfig::from_lookup(look(&[("PAPERRUST_GUARD_WINDOW_MINUTES", "30"), ("PAPERRUST_GUARD_SCAN_INTERVAL", "0")]));
+        assert_eq!((c.window_minutes, c.scan_interval_secs), (30, 0));
+    }
+
+    #[test]
+    fn lock_days_are_bounded() {
+        let with = |mode: &'static str, days: &'static str| {
+            BackupConfig::from_lookup(move |k| match k {
+                "PAPERRUST_BACKUP_TARGET" => Some("s3://bucket".into()),
+                "PAPERRUST_BACKUP_S3_ENDPOINT" => Some("https://s3.example.test".into()),
+                "PAPERRUST_BACKUP_S3_OBJECT_LOCK" => Some(mode.into()),
+                "PAPERRUST_BACKUP_S3_LOCK_DAYS" => Some(days.into()),
+                _ => None,
+            })
+        };
+        let days = |r: Result<BackupConfig, String>| match r.unwrap().target {
+            Some(Target::S3(s)) => s.lock_days,
+            _ => panic!(),
+        };
+        assert_eq!(days(with("governance", "90")), 90);
+        assert_eq!(days(with("governance", "36500")), MAX_LOCK_DAYS);
+        assert_eq!(days(with("governance", " ")), 30);
+        for bad in ["9223372036854775807", "36501", "0", "-1", "ten"] {
+            let e = with("compliance", bad).unwrap_err();
+            assert!(e.contains("PAPERRUST_BACKUP_S3_LOCK_DAYS"), "{bad}: {e}");
+        }
+        // without Object Lock the value is not used and does not block the configuration
+        assert!(with("off", "9223372036854775807").is_ok());
     }
 }

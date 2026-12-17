@@ -114,6 +114,14 @@ impl MemoryBackend {
             g.docs.push(d);
         }
     }
+    /// Revokes a token (tests): the user stays, the token no longer authenticates.
+    pub fn revoke_token(&self, token: &str) {
+        if let Ok(mut g) = self.data.lock() {
+            for u in g.users.iter_mut().filter(|u| u.token == token) {
+                u.token = String::new();
+            }
+        }
+    }
     pub fn audit_log(&self) -> Vec<AuditEntry> {
         self.data.lock().map(|g| g.audit.clone()).unwrap_or_default()
     }
@@ -161,7 +169,7 @@ fn doc_json(d: &MemDocument) -> Value {
 impl Backend for MemoryBackend {
     async fn authenticate(&self, token: &str) -> BResult<Option<Actor>> {
         let g = self.data.lock().map_err(|_| BackendError::Internal)?;
-        Ok(g.users.iter().find(|u| u.token == token).map(|u| Actor {
+        Ok(g.users.iter().find(|u| !token.is_empty() && u.token == token).map(|u| Actor {
             principal: principal(u),
             username: u.username.clone(),
             perms: u.perms.clone(),

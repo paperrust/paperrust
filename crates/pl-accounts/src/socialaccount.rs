@@ -64,6 +64,12 @@ pub fn django_iso(t: DateTime<Utc>) -> String {
     if us == 0 { format!("{base}Z") } else { format!("{base}.{:03}Z", us / 1000) }
 }
 
+/// `timezone.now() + timedelta(seconds=expires_in)`; `None` when the value is outside what a
+/// duration or a date can hold (Python raises `OverflowError`).
+fn token_expiry(now: DateTime<Utc>, secs: i64) -> Option<DateTime<Utc>> {
+    now.checked_add_signed(chrono::Duration::try_seconds(secs)?)
+}
+
 fn parse_iso(v: Option<&Value>) -> Option<DateTime<Utc>> {
     let s = v?.as_str()?;
     DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
@@ -449,53 +455,109 @@ fn sociallogin_from_response(ctx: &Ctx, app: &App, data: Map<String, Value>) -> 
 // ---------------------------------------------------------------------------------------------
 // paperless handle_social_account_updated
 
-/// `handle_social_account_updated(sender, request, sociallogin)`.
+/// Group names a groups claim grants (PR-407).
+///
+/// - text: that one group; list: its text/number entries (anything else in a list is ignored);
+/// - object (role map, e.g. Zitadel `{"role": {"org": "domain"}}`): a key only counts when its
+///   value says "member": `true`/`"true"`, or a non-empty object/list. `false`, `null`, numbers,
+///   other text and empty containers grant nothing. upstream takes every key regardless of its
+///   value (`for group in groups` over the dict), so `{"admins": false}` made a user an admin.
+/// - any other type: no groups.
+fn claim_group_names(groups: &Value) -> Vec<String> {
+    match groups {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().filter(|v| v.is_string() || v.is_number()).map(py_str).collect(),
+        Value::Object(o) => o
+            .iter()
+            .filter(|(_, v)| match v {
+                Value::Object(m) => !m.is_empty(),
+                Value::Array(l) => !l.is_empty(),
+                other => emailaddr::is_true_claim(other),
+            })
+            .map(|(k, _)| k.clone())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// New `(is_superuser, is_staff)` from the current values and the provider's groups. A flag whose
+/// group is not configured keeps its current value (staff is only raised for a provider-made
+/// superuser, as upstream).
+fn synced_flags(is_superuser: bool, is_staff: bool, names: &[String], superuser_group: Option<&str>, staff_group: Option<&str>) -> (bool, bool) {
+    let mut superuser = is_superuser;
+    let mut staff = is_staff;
+    if let Some(g) = superuser_group {
+        superuser = names.iter().any(|n| n == g);
+    }
+    if let Some(g) = staff_group {
+        staff = names.iter().any(|n| n == g) || superuser;
+    } else if superuser_group.is_some() {
+        staff = superuser || staff;
+    }
+    (superuser, staff)
+}
+
+/// `handle_social_account_updated(sender, request, sociallogin)` in its own transaction.
 pub async fn sync_social_groups(ctx: &Ctx, user_id: i64, extra_data: &Value) -> R<()> {
-    let Some(u) = pl_authz::user::load_user_by_id(ctx.st.db(), user_id).await? else { return Ok(()) };
-    if !u.is_active {
-        tracing::debug!(target: "paperless.auth", "Skipping social account sync for inactive user `{}`", u.username);
+    let mut tx = ctx.st.db().begin().await?;
+    sync_social_groups_on(&mut tx, &ctx.s, user_id, extra_data).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `handle_social_account_updated` on the caller's connection, which must be inside a
+/// transaction: memberships and flags are applied together or not at all (PR-383).
+///
+/// The user row is locked first (`SELECT … FOR UPDATE`), the same contract as every other writer
+/// of a user's rights (pl-auth-api `lock_user_row`, pl-api-v2 folders `fresh_caller`). Two
+/// overlapping syncs therefore run one after the other and the later complete group set wins
+/// (PR-382, no union of both). `is_active` and the flags are read **under that lock**: a user
+/// deactivated meanwhile gets nothing, and a flag revoked meanwhile is not written back – each
+/// flag is updated on its own and only when the provider mapping changes it.
+async fn sync_social_groups_on(
+    conn: &mut sqlx::PgConnection,
+    s: &crate::settings::Settings,
+    user_id: i64,
+    extra_data: &Value,
+) -> R<()> {
+    let row: Option<(String, bool, bool, bool)> =
+        sqlx::query_as("SELECT username, is_active, is_superuser, is_staff FROM auth_user WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((username, is_active, was_superuser, was_staff)) = row else { return Ok(()) };
+    if !is_active {
+        tracing::debug!(target: "paperless.auth", "Skipping social account sync for inactive user `{username}`");
         return Ok(());
     }
-    let claim = &ctx.s.social_account_sync_groups_claim;
+    let claim = &s.social_account_sync_groups_claim;
     let mut groups = extra_data.get(claim).cloned().unwrap_or(Value::Array(Vec::new()));
     if !social::py_truthy(&groups) {
         let from = |k: &str| extra_data.get(k).and_then(|v| v.get(claim)).cloned().filter(social::py_truthy);
         groups = from("userinfo").or_else(|| from("id_token")).unwrap_or(Value::Array(Vec::new()));
     }
-    let names: Vec<String> = match &groups {
-        Value::String(s) => vec![s.clone()],
-        Value::Array(a) => a.iter().filter(|v| !v.is_null()).map(py_str).collect(),
-        Value::Object(o) => o.keys().cloned().collect(),
-        _ => Vec::new(),
-    };
-    if ctx.s.social_account_sync_groups && !groups.is_null() {
-        tracing::debug!(target: "paperless.auth", "Syncing groups for user `{}`: {:?}", u.username, names);
-        let mut tx = ctx.st.db().begin().await?;
-        sqlx::query("DELETE FROM auth_user_groups WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
+    let names = claim_group_names(&groups);
+    if s.social_account_sync_groups && !groups.is_null() {
+        tracing::debug!(target: "paperless.auth", "Syncing groups for user `{username}`: {names:?}");
+        sqlx::query("DELETE FROM auth_user_groups WHERE user_id = $1").bind(user_id).execute(&mut *conn).await?;
         sqlx::query("INSERT INTO auth_user_groups (user_id, group_id) SELECT $1, g.id FROM auth_group g WHERE g.name = ANY($2) ORDER BY g.id ON CONFLICT DO NOTHING")
             .bind(user_id)
             .bind(&names)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        tx.commit().await?;
     }
-    let mut is_superuser = u.is_superuser;
-    let mut is_staff = u.is_staff;
-    if let Some(g) = &ctx.s.social_account_sync_superuser_group {
-        is_superuser = names.iter().any(|n| n == g);
+    let (is_superuser, is_staff) = synced_flags(
+        was_superuser,
+        was_staff,
+        &names,
+        s.social_account_sync_superuser_group.as_deref(),
+        s.social_account_sync_staff_group.as_deref(),
+    );
+    if is_superuser != was_superuser {
+        sqlx::query("UPDATE auth_user SET is_superuser = $1 WHERE id = $2").bind(is_superuser).bind(user_id).execute(&mut *conn).await?;
     }
-    if let Some(g) = &ctx.s.social_account_sync_staff_group {
-        is_staff = names.iter().any(|n| n == g) || is_superuser;
-    } else if ctx.s.social_account_sync_superuser_group.is_some() {
-        is_staff = is_superuser || is_staff;
-    }
-    if is_superuser != u.is_superuser || is_staff != u.is_staff {
-        sqlx::query("UPDATE auth_user SET is_superuser = $1, is_staff = $2 WHERE id = $3")
-            .bind(is_superuser)
-            .bind(is_staff)
-            .bind(user_id)
-            .execute(ctx.st.db())
-            .await?;
+    if is_staff != was_staff {
+        sqlx::query("UPDATE auth_user SET is_staff = $1 WHERE id = $2").bind(is_staff).bind(user_id).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -577,6 +639,11 @@ async fn login_view(ctx: &mut Ctx, app: App) -> R<Response> {
         m.insert("process".into(), ctx.get("process").map(Value::from).unwrap_or(Value::Null));
         return page::render("social_login.html", m, StatusCode::OK);
     }
+    // PaperRust (DoS audit 2026-12): the login start fetches the provider's discovery document;
+    // limited like the login form (allauth "login" rate, per client address).
+    if let Some(r) = crate::views::limit_or_429(ctx, "login").await? {
+        return Ok(r);
+    }
     // redirect_from_request
     let next = page::next_url(ctx);
     let process = match ctx.post("process").filter(|p| !p.is_empty()) {
@@ -587,7 +654,7 @@ async fn login_view(ctx: &mut Ctx, app: App) -> R<Response> {
     let mut auth_params = oidc::auth_params(ctx, &app);
     let callback = callback_url(ctx, &app);
     let authorize = if app.provider == OIDC {
-        let cfg = oidc::openid_config(&app).await.map_err(oidc_err)?;
+        let cfg = oidc::openid_config(&app, ctx.s.social_allow_insecure_http).await.map_err(oidc_err)?;
         oidc::cfg_str(&cfg, "token_endpoint").map_err(oidc_err)?;
         oidc::cfg_str(&cfg, "authorization_endpoint").map_err(oidc_err)?
     } else {
@@ -639,6 +706,11 @@ async fn provider_callback_view(ctx: &mut Ctx, provider: String) -> R<Response> 
 
 /// `OAuth2CallbackView.dispatch` (+ `_get_state`).
 async fn callback_view(ctx: &mut Ctx, app: App) -> R<Response> {
+    // PaperRust (DoS audit 2026-12): the callback fetches discovery, token and profile from the
+    // provider; limited like the login form (allauth "login" rate, per client address).
+    if let Some(r) = crate::views::limit_any_method_or_429(ctx, "login").await? {
+        return Ok(r);
+    }
     let state_id = ctx.param("state").map(str::to_string);
     // Headless flows (state["headless"]) are not reimplemented (allauth-headless is missing; PaperRust
     // never creates such a state – only a session from a former Django installation can hold one):
@@ -694,8 +766,10 @@ impl From<Internal> for Fetch {
 
 /// Fetch token, profile (OIDC: userinfo + ID token; otherwise `oauth2::fetch_profile`), build `SocialLogin`.
 async fn fetch_login(ctx: &mut Ctx, app: &App, state: &Map<String, Value>) -> Result<SocialLogin, Fetch> {
+    // PR-171: discovery, token exchange and userinfo only over HTTPS (or loopback / explicit switch)
+    let insecure = ctx.s.social_allow_insecure_http;
     let (cfg, token_url, basic) = if app.provider == OIDC {
-        let cfg = oidc::openid_config(app).await?;
+        let cfg = oidc::openid_config(app, insecure).await?;
         let token_url = oidc::cfg_str(&cfg, "token_endpoint")?;
         let basic = oidc::basic_auth(app, &cfg);
         (Some(cfg), token_url, basic)
@@ -706,7 +780,7 @@ async fn fetch_login(ctx: &mut Ctx, app: &App, state: &Map<String, Value>) -> Re
     let callback = callback_url(ctx, app);
     let code = ctx.param("code").unwrap_or("").to_string();
     let verifier = state.get("pkce_code_verifier").and_then(Value::as_str);
-    let tok = oidc::access_token(app, &token_url, &callback, &code, basic, verifier).await?;
+    let tok = oidc::access_token(app, &token_url, &callback, &code, basic, verifier, insecure).await?;
     // parse_token
     let mut token = Map::new();
     token.insert("id".into(), Value::Null);
@@ -724,7 +798,11 @@ async fn fetch_login(ctx: &mut Ctx, app: &App, state: &Map<String, Value>) -> Re
                 _ => None,
             };
             let Some(secs) = secs else { return Err(Fetch::Internal(Internal("ValueError: expires_in".into()))) };
-            Value::from(django_iso(Utc::now() + chrono::Duration::seconds(secs)))
+            // PR-072: an out-of-range `expires_in` from the provider is an error, not a panic.
+            let Some(at) = token_expiry(Utc::now(), secs) else {
+                return Err(Fetch::Internal(Internal("OverflowError: expires_in".into())));
+            };
+            Value::from(django_iso(at))
         }
         None => Value::Null,
     };
@@ -741,7 +819,7 @@ async fn fetch_login(ctx: &mut Ctx, app: &App, state: &Map<String, Value>) -> Re
     let mut data = Map::new();
     if fetch_userinfo || id_token.is_none() {
         let url = oidc::cfg_str(&cfg, "userinfo_endpoint")?;
-        let info = oidc::userinfo(&url, &py_str(&access)).await?;
+        let info = oidc::userinfo(&url, &py_str(&access), insecure).await?;
         data.insert("userinfo".into(), info);
     }
     if let Some(t) = id_token {
@@ -755,6 +833,11 @@ async fn fetch_login(ctx: &mut Ctx, app: &App, state: &Map<String, Value>) -> Re
             if !added {
                 return Err(Fetch::Auth("Invalid id_token".into()));
             }
+        }
+        // PR-170 (OIDC Core 5.3.2): with an ID token, UserInfo is only used when it names the
+        // same subject; otherwise the login ends here, before any account or role is selected.
+        if let Some(info) = data.get("userinfo") {
+            oidc::check_userinfo_subject(info, &claims)?;
         }
         data.insert("id_token".into(), Value::Object(claims));
     }
@@ -839,7 +922,7 @@ async fn lookup(ctx: &mut Ctx, app: &App, sl: &mut SocialLogin) -> R<()> {
 async fn first_user_for_login_email(ctx: &Ctx, email: &str) -> R<Option<i64>> {
     let email = email.to_lowercase();
     let rows: Vec<(i64, String, bool)> =
-        sqlx::query_as("SELECT user_id::int8, email, verified FROM account_emailaddress WHERE email = $1 ORDER BY id")
+        sqlx::query_as("SELECT user_id::int8, email, verified FROM account_emailaddress WHERE lower(email) = $1 ORDER BY id")
             .bind(&email)
             .fetch_all(ctx.st.db())
             .await?;
@@ -850,7 +933,7 @@ async fn first_user_for_login_email(ctx: &Ctx, email: &str) -> R<Option<i64>> {
     if let Some((u, _)) = mails.first() {
         return Ok(Some(*u));
     }
-    let row: Option<(i64,)> = sqlx::query_as("SELECT id::int8 FROM auth_user WHERE email = $1 AND lower(email) = $1 ORDER BY id LIMIT 1")
+    let row: Option<(i64,)> = sqlx::query_as("SELECT id::int8 FROM auth_user WHERE lower(email) = $1 ORDER BY id LIMIT 1")
         .bind(&email)
         .fetch_optional(ctx.st.db())
         .await?;
@@ -871,7 +954,8 @@ async fn connect(ctx: &mut Ctx, sl: SocialLogin) -> R<Response> {
         Some(_) if account_saved => (true, tr!(ctx.lang, "auth.msg.external_linked")),
         _ => {
             // sociallogin.connect(request, request.user) → save(connect=True)
-            insert_account(ctx, me.id, &sl).await?;
+            let mut conn = ctx.st.db().acquire().await?;
+            insert_account(&mut conn, me.id, &sl).await?;
             (true, tr!(ctx.lang, "auth.msg.external_linked"))
         }
     };
@@ -881,7 +965,7 @@ async fn connect(ctx: &mut Ctx, sl: SocialLogin) -> R<Response> {
     Ok(redirect(&next))
 }
 
-async fn insert_account(ctx: &Ctx, user_id: i64, sl: &SocialLogin) -> R<i64> {
+async fn insert_account(conn: &mut sqlx::PgConnection, user_id: i64, sl: &SocialLogin) -> R<i64> {
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO socialaccount_socialaccount (provider, uid, last_login, date_joined, extra_data, user_id) VALUES ($1, $2, now(), now(), $3, $4) RETURNING id::int8",
     )
@@ -889,7 +973,7 @@ async fn insert_account(ctx: &Ctx, user_id: i64, sl: &SocialLogin) -> R<i64> {
     .bind(sl.uid())
     .bind(sl.extra_data())
     .bind(user_id)
-    .fetch_one(ctx.st.db())
+    .fetch_one(&mut *conn)
     .await?;
     Ok(id)
 }
@@ -907,17 +991,26 @@ async fn authenticate(ctx: &mut Ctx, app: &App, sl: SocialLogin) -> R<Response> 
     // _accept_login
     if let Some(email) = sl.did_auth_by_email.clone() {
         let (verified,): (bool,) =
-            sqlx::query_as("SELECT COALESCE((SELECT verified FROM account_emailaddress WHERE user_id = $1 AND email = $2 LIMIT 1), false)")
-                .bind(user.id)
-                .bind(email.to_lowercase())
-                .fetch_one(ctx.st.db())
-                .await?;
+            sqlx::query_as(
+                "SELECT COALESCE((SELECT verified FROM account_emailaddress WHERE user_id = $1 AND lower(email) = $2 \
+                 ORDER BY verified DESC LIMIT 1), false)",
+            )
+            .bind(user.id)
+            .bind(email.to_lowercase())
+            .fetch_one(ctx.st.db())
+            .await?;
         if !verified && user.has_usable_password() {
+            // PR-404: whoever held the unverified local account loses every way in at once – the
+            // password and the device tokens (`prt_…`) issued under it, in one transaction (as
+            // in the password reset). Sessions end through the changed session hash.
+            let mut tx = ctx.st.db().begin().await?;
             sqlx::query("UPDATE auth_user SET password = $1 WHERE id = $2")
                 .bind(unusable_password())
                 .bind(user.id)
-                .execute(ctx.st.db())
+                .execute(&mut *tx)
                 .await?;
+            pl_authz::device::revoke_all_for_user_tx(&mut tx, user.id).await?;
+            tx.commit().await?;
         }
     }
     let user = pl_authz::user::load_user_by_id(ctx.st.db(), user.id).await?.unwrap_or(user);
@@ -1132,28 +1225,32 @@ async fn save_social_user(ctx: &mut Ctx, _app: &App, sl: &mut SocialLogin, form:
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
-    sl.user.insert("id".into(), json!(uid));
-    let account_id = insert_account(ctx, uid, sl).await?;
-    sl.account.insert("id".into(), json!(account_id));
-    sl.account.insert("user_id".into(), json!(uid));
+    // PR-406: the external identity, the addresses and the groups belong to the same
+    // transaction as the user row. If any of these steps fails, nothing is left behind (no
+    // account without a way to sign in, no half set-up first administrator) and the same person
+    // can simply try again.
+    let account_id = insert_account(&mut tx, uid, sl).await?;
     let email = sl.user_str("email");
     let addrs = sl.email_addresses.clone();
-    emailaddr::setup_user_email(ctx, uid, &email, &addrs).await?;
+    emailaddr::setup_user_email_on(ctx, &mut tx, uid, &email, &addrs).await?;
     if !ctx.s.social_account_default_groups.is_empty() {
-        add_groups(ctx, uid, &ctx.s.social_account_default_groups).await?;
+        add_groups(&mut tx, uid, &ctx.s.social_account_default_groups).await?;
     }
-    sync_social_groups(ctx, uid, &sl.extra_data()).await?;
+    sync_social_groups_on(&mut tx, &ctx.s, uid, &sl.extra_data()).await?;
+    tx.commit().await?;
+    sl.user.insert("id".into(), json!(uid));
+    sl.account.insert("id".into(), json!(account_id));
+    sl.account.insert("user_id".into(), json!(uid));
     Ok(uid)
 }
 
-async fn add_groups(ctx: &Ctx, uid: i64, names: &[String]) -> R<()> {
+async fn add_groups(conn: &mut sqlx::PgConnection, uid: i64, names: &[String]) -> R<()> {
     sqlx::query(
         "INSERT INTO auth_user_groups (user_id, group_id) SELECT $1, g.id FROM auth_group g WHERE g.name = ANY($2) ON CONFLICT DO NOTHING",
     )
     .bind(uid)
     .bind(names)
-    .execute(ctx.st.db())
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
@@ -1230,7 +1327,7 @@ async fn signup_view(ctx: &mut Ctx) -> R<Response> {
         let mut clean_email = String::new();
         let mut already_exists = false;
         if !email.is_empty() {
-            if !pl_auth_api::http::is_valid_email(&email) || email.chars().count() > 320 {
+            if !emailaddr::is_valid_email(&email) || email.chars().count() > 320 {
                 add("email", tr!(l, "auth.error.email_invalid").to_string());
             } else {
                 clean_email = email.to_lowercase();
@@ -1295,6 +1392,17 @@ pub async fn login_error(State(st): State<AppState>, req: Request<Body>) -> Resp
 mod tests {
     use super::*;
 
+    /// PR-072: `expires_in` values a provider can send never panic.
+    #[test]
+    fn token_expiry_out_of_range() {
+        let now = DateTime::parse_from_rfc3339("2026-11-08T10:31:44Z").unwrap().with_timezone(&Utc);
+        assert_eq!(token_expiry(now, 3600).map(django_iso).as_deref(), Some("2026-11-08T11:31:44Z"));
+        assert_eq!(token_expiry(now, -60).map(django_iso).as_deref(), Some("2026-11-08T10:30:44Z"));
+        for secs in [i64::MAX, i64::MIN, i64::MAX / 1000, 9_000_000_000_000_000] {
+            assert_eq!(token_expiry(now, secs), None, "{secs}");
+        }
+    }
+
     #[test]
     fn iso_like_django() {
         let t = DateTime::parse_from_rfc3339("2026-11-08T10:31:44.127456Z").unwrap().with_timezone(&Utc);
@@ -1334,6 +1442,49 @@ mod tests {
             assert_eq!(addrs[0].is_verified(), want, "{v}");
             assert_eq!(addrs[0].verified, Value::Bool(want), "stored as bool: {v}");
         }
+    }
+
+    fn names(v: Value) -> Vec<String> {
+        claim_group_names(&v)
+    }
+
+    /// PR-407: in an object claim only explicitly active entries are memberships; unsupported
+    /// claim types grant nothing.
+    #[test]
+    fn object_group_claims_need_an_active_value() {
+        assert_eq!(names(json!("admins")), vec!["admins"]);
+        assert_eq!(names(json!(["a", null, "b", 7, true, {"x": 1}])), vec!["a", "b", "7"]);
+        assert_eq!(names(json!({"admins": false, "staff": true, "users": "true"})), vec!["staff", "users"]);
+        assert_eq!(names(json!({"admins": null, "a": 0, "b": 1, "c": "false", "d": "yes", "e": "", "f": {}, "g": []})), Vec::<String>::new());
+        // role maps with details per role (Zitadel style) still work
+        assert_eq!(names(json!({"admins": {"org1": "example.invalid"}, "viewers": ["org1"]})), vec!["admins", "viewers"]);
+        for other in [json!(true), json!(1), json!(null)] {
+            assert_eq!(names(other.clone()), Vec::<String>::new(), "{other}");
+        }
+        // a false entry can raise neither flag
+        let n = names(json!({"admins": false, "staff": false}));
+        assert_eq!(synced_flags(false, false, &n, Some("admins"), Some("staff")), (false, false));
+        let n = names(json!({"admins": true, "staff": false}));
+        assert_eq!(synced_flags(false, false, &n, Some("admins"), Some("staff")), (true, true));
+    }
+
+    /// PR-383: only flags with a configured group follow the provider; the others keep the value
+    /// read under the row lock (a locally revoked flag does not come back).
+    #[test]
+    fn unmanaged_flags_keep_their_value() {
+        let groups = vec!["admins".to_string()];
+        let none: Vec<String> = Vec::new();
+        // nothing configured: nothing changes
+        assert_eq!(synced_flags(true, false, &none, None, None), (true, false));
+        assert_eq!(synced_flags(false, true, &groups, None, None), (false, true));
+        // only the staff group is managed: superuser stays as it is (also when revoked locally)
+        assert_eq!(synced_flags(false, false, &groups, None, Some("admins")), (false, true));
+        assert_eq!(synced_flags(false, true, &none, None, Some("admins")), (false, false));
+        assert_eq!(synced_flags(true, true, &none, None, Some("admins")), (true, true));
+        // only the superuser group is managed: staff is raised with it, never lowered
+        assert_eq!(synced_flags(false, false, &groups, Some("admins"), None), (true, true));
+        assert_eq!(synced_flags(true, true, &none, Some("admins"), None), (false, true));
+        assert_eq!(synced_flags(true, false, &none, Some("admins"), None), (false, false));
     }
 
     #[test]

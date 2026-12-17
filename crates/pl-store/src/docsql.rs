@@ -223,7 +223,7 @@ async fn trigram_probe(db: &sqlx::PgPool, c: TextCol, lookup: TextLookup, value:
         .and_where(text_lookup(doc_col(column), sql_lookup(lookup), value))
         .limit((TRGM_MAX_CANDIDATES + 1) as u64)
         .to_string(sea_query::PostgresQueryBuilder);
-    let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({inner}) AS pl_trgm_probe")).fetch_one(db).await.ok()?;
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!("SELECT count(*) FROM ({inner}) AS pl_trgm_probe"))).fetch_one(db).await.ok()?;
     if let Ok(mut m) = cache.lock() {
         if m.len() > 1000 {
             m.retain(|_, (at, _)| at.elapsed() < TRGM_PROBE_TTL);

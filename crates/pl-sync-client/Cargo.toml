@@ -12,11 +12,12 @@ publish.workspace = true
 # Deliberately without axum/Tauri – the shell (apps/desktop-shell, own workspace) includes it by path.
 [dependencies]
 pl-domain.workspace = true
-sqlx = { workspace = true, features = ["sqlite"] }
+# sqlx 0.9 (not the workspace 0.8): bundled SQLite 3.54 (RUSTSEC-2026-0459); only SQLite is used here.
+sqlx = { package = "sqlx", version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "json", "uuid", "macros"] }
 reqwest.workspace = true
 rustls-native-certs.workspace = true
 # Same version as reqwest/tokio-rustls in the lock (0.23, ring); for the own ServerCertVerifier.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls.workspace = true
 tokio.workspace = true
 futures.workspace = true
 serde.workspace = true
@@ -30,7 +31,7 @@ url.workspace = true
 percent-encoding.workspace = true
 bytes.workspace = true
 # Overwrite passwords after the token retrieval (docs/SYNC.md §8); is already in the lock.
-zeroize = "1"
+zeroize.workspace = true
 # Mode 2b: TLS to the server for the `/ws/status/` relay (wsrelay; same rustls version,
 # is already in the root and the shell lock via reqwest).
 tokio-rustls.workspace = true
@@ -44,4 +45,4 @@ axum.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 hyper-util.workspace = true
-rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "pem"] }
+rcgen.workspace = true

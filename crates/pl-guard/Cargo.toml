@@ -33,13 +33,12 @@ bytes.workspace = true
 tokio-util.workspace = true
 rand.workspace = true
 tempfile.workspace = true
-# Not in [workspace.dependencies] (CORE-REQUEST), pinned to fixed versions:
 # age: encryption of the backup (X25519 + ChaCha20-Poly1305, passphrase via scrypt), MIT OR Apache-2.0
-age = { version = "=0.11.1", default-features = false }
+age.workspace = true
 # notify: File system events (inotify/ReadDirectoryChangesW/kqueue), CC0-1.0
 notify.workspace = true
 # md-5: Content-MD5 for S3 PUTs with Object Lock (required by AWS), MIT OR Apache-2.0
-md-5 = "=0.10.6"
+md-5.workspace = true
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

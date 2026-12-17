@@ -46,3 +46,6 @@ tests/parity/.w2*/
 /results/testprotokoll/**/*.png
 /results/testprotokoll/**/bericht/img-*.json
 /results/testprotokoll/**/*raw.log
+
+# Certificate and key for the SMTP intake compose file (docker-compose.smtp-intake.yml): never commit
+/docker/certs/

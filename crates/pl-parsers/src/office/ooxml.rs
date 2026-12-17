@@ -22,13 +22,14 @@ const REL_NOTES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/r
 pub fn extract(data: &[u8], mime_type: &str, limits: &Limits, deadline: Deadline) -> Result<OfficeContent> {
     let zip = ZipArchive::open(data, limits)?;
     let mut out = TextSink::new(limits.max_text_chars);
-    match mime_type {
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => docx_text(&zip, limits, deadline, &mut out)?,
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => xlsx_text(&zip, limits, deadline, &mut out)?,
-        _ => pptx_text(&zip, limits, deadline, &mut out)?,
-    }
+    let r = match mime_type {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => docx_text(&zip, limits, deadline, &mut out),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => xlsx_text(&zip, limits, deadline, &mut out),
+        _ => pptx_text(&zip, limits, deadline, &mut out),
+    };
+    let truncated = out.truncation(r)?;
     let (metadata, created) = core_metadata(&zip, mime_type, limits)?;
-    Ok(OfficeContent { text: out.buf, metadata, created })
+    Ok(OfficeContent { text: out.buf, metadata, created, truncated })
 }
 
 /// Resolve a path relative to a part (`xl/workbook.xml` + `worksheets/s1.xml`).
@@ -77,6 +78,16 @@ fn read_rels(zip: &ZipArchive, part: &str, limits: &Limits) -> Result<Vec<(Strin
         }
     }
     Ok(out)
+}
+
+/// Relationship id -> target, built once per `.rels` list (PR-379). Of several relationships
+/// with the same id the first one wins, like the linear search it replaces.
+fn rel_targets(rels: &[(String, String, String)]) -> std::collections::HashMap<&str, &str> {
+    let mut m = std::collections::HashMap::with_capacity(rels.len());
+    for (id, _, target) in rels {
+        m.entry(id.as_str()).or_insert(target.as_str());
+    }
+    m
 }
 
 fn main_part(zip: &ZipArchive, limits: &Limits, default: &str) -> Result<String> {
@@ -413,8 +424,11 @@ fn xlsx_text(zip: &ZipArchive, limits: &Limits, deadline: Deadline, out: &mut Te
             }
         }
     }
+    let targets = rel_targets(&rels);
     for (name, rid) in sheets {
-        let Some((_, _, target)) = rels.iter().find(|(id, _, _)| *id == rid) else {
+        // also bounds the work for sheets without a relationship or part (PR-379)
+        deadline.check()?;
+        let Some(target) = targets.get(rid.as_str()) else {
             continue;
         };
         let path = resolve(&wb, target);
@@ -487,9 +501,10 @@ fn pptx_text(zip: &ZipArchive, limits: &Limits, deadline: Deadline, out: &mut Te
             ids.push(id.to_owned());
         }
     }
+    let targets = rel_targets(&rels);
     for rid in ids {
         deadline.check()?;
-        let Some((_, _, target)) = rels.iter().find(|(id, _, _)| *id == rid) else {
+        let Some(target) = targets.get(rid.as_str()) else {
             continue;
         };
         let slide = resolve(&pres, target);
@@ -588,9 +603,10 @@ pub(crate) fn pptx_slides(data: &[u8], limits: &Limits, deadline: Deadline) -> R
         }
     }
     let mut out = Vec::new();
+    let targets = rel_targets(&rels);
     for rid in ids {
         deadline.check()?;
-        let Some((_, _, target)) = rels.iter().find(|(id, _, _)| *id == rid) else {
+        let Some(target) = targets.get(rid.as_str()) else {
             continue;
         };
         let slide = resolve(&pres, target);

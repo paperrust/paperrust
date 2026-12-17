@@ -1,32 +1,56 @@
-# Zusatz: SMTP-Empfang für Scanner/Drucker (Scan-to-Email, docs/user/scanner.md).
+# Add-on: SMTP intake for scanners/printers (scan to e-mail, docs/user/scanner.md).
 #
-# Nur dazunehmen, wenn ein Drucker per E-Mail an PaperRust scannen soll. Ohne diese Datei ist der
-# Empfang aus und der Port nicht freigegeben.
+# Only add this file when a printer should scan to PaperRust by e-mail. Without it the intake is off
+# and the port is not published.
 #
 #   cd docker
 #   docker compose -f docker-compose.postgres.yml -f docker-compose.smtp-intake.yml up -d
-#   (oder mit docker-compose.slim.yml statt docker-compose.postgres.yml)
+#   (or with docker-compose.slim.yml instead of docker-compose.postgres.yml)
 #
-# Danach in PaperRust unter Administration → Scanner ein Gerät anlegen und das Token im Drucker als
-# SMTP-Passwort eintragen. SMTP-Server = IP des Docker-Hosts, Port = 2525.
+# Then create a device in PaperRust under Administration → Scanners and enter the token in the
+# printer as the SMTP password. SMTP server = IP of the Docker host, port = 2525.
 #
-# Sicherheit: ohne Zertifikat geht das Token unverschlüsselt durchs LAN. Den Port NIE ins Internet
-# weiterleiten. Mit Zertifikat: Datei einhängen und PAPERRUST_SMTP_INTAKE_TLS_CERT/_TLS_KEY setzen
-# (Beispiel unten). Absender einschränken mit PAPERRUST_SMTP_INTAKE_ALLOWED_IPS – Achtung: im
-# Bridge-Netz sieht PaperRust oft die Gateway-IP von Docker (z. B. 172.17.0.1) statt der Drucker-IP.
-# IP-Listen je Gerät wirken dann nicht wie gedacht; Port lieber nur an die LAN-Adresse binden.
+# Certificate (required): the intake listens on a network address here (0.0.0.0 inside the
+# container). On a network address PaperRust only starts the intake with a TLS certificate, and then
+# accepts tokens and documents only over the encrypted connection (STARTTLS). Put the certificate
+# and its key into docker/certs/ before the first start, for example a self-signed one:
+#
+#   mkdir -p certs
+#   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=paperrust" \
+#     -keyout certs/smtp.key -out certs/smtp.crt
+#
+# Without these two files the intake does not start; Administration → Scanners shows the reason, the
+# rest of PaperRust runs normally. Switch STARTTLS on in the printer. A printer usually has to be
+# told to accept a self-signed certificate (or to skip the certificate check).
+#
+# Printer without TLS: see PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT below. The token and every document
+# then cross the LAN unencrypted; anyone who can listen there can read them and reuse the token.
+#
+# Never forward the port to the internet. Restrict senders with PAPERRUST_SMTP_INTAKE_ALLOWED_IPS –
+# note: in a bridge network PaperRust often sees Docker's gateway IP (e.g. 172.17.0.1) instead of
+# the printer's IP. Per-device IP lists then do not work as intended; better bind the published port
+# to the LAN address of the host.
+#
+# Upgrading: an older copy of this file had no certificate lines. Since the certificate became
+# mandatory on network addresses, such a setup no longer starts the intake until a certificate is
+# added (or the plaintext switch below is set on purpose).
 
 services:
   paperrust:
     ports:
-      # Host-Port:Container-Port. Nur im LAN erreichbar machen, z. B. "192.168.1.10:2525:2525".
+      # host port:container port. Publish in the LAN only, e.g. "192.168.1.10:2525:2525".
       - "2525:2525"
     environment:
       PAPERRUST_SMTP_INTAKE: "on"
       PAPERRUST_SMTP_INTAKE_LISTEN: "0.0.0.0:2525"
+      PAPERRUST_SMTP_INTAKE_TLS_CERT: /usr/src/paperless/certs/smtp.crt
+      PAPERRUST_SMTP_INTAKE_TLS_KEY: /usr/src/paperless/certs/smtp.key
       # PAPERRUST_SMTP_INTAKE_ALLOWED_IPS: "192.168.1.20"
-      # STARTTLS mit eigenem Zertifikat:
-      # PAPERRUST_SMTP_INTAKE_TLS_CERT: /usr/src/paperless/certs/smtp.crt
-      # PAPERRUST_SMTP_INTAKE_TLS_KEY: /usr/src/paperless/certs/smtp.key
-    # volumes:
-    #   - ./certs:/usr/src/paperless/certs:ro
+      #
+      # Only for a printer that cannot do TLS, in a LAN you trust: accept unencrypted logins and
+      # documents. With the certificate lines above kept, TLS stays on offer and devices that can
+      # use it are still protected; without them (remove both lines and the volume) everything is
+      # sent in the clear.
+      # PAPERRUST_SMTP_INTAKE_ALLOW_PLAINTEXT: "on"
+    volumes:
+      - ./certs:/usr/src/paperless/certs:ro

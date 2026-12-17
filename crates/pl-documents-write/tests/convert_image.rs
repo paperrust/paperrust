@@ -85,3 +85,25 @@ fn broken_image_is_a_user_error() {
     let ImageError::Bad(msg) = e else { panic!("{e:?}") };
     assert!(msg.starts_with("The image could not be converted"), "{msg}");
 }
+
+/// Audit PR-224: a multi-page TIFF with transparency must not come out as a one-page PDF. Either
+/// every page is there, or the conversion is refused with a clear message.
+#[test]
+fn multi_page_tiff_with_transparency_keeps_all_pages_or_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("layers.tiff");
+    {
+        let f = std::fs::File::create(&src).unwrap();
+        let mut enc = tiff::encoder::TiffEncoder::new(f).unwrap();
+        for shade in [10u8, 120, 240] {
+            // RGBA, right half fully transparent
+            let px: Vec<u8> = (0..100 * 50).flat_map(|i| [shade, shade, shade, if i % 100 < 50 { 255 } else { 0 }]).collect();
+            enc.write_image::<tiff::encoder::colortype::RGBA8>(100, 50, &px).unwrap();
+        }
+    }
+    match convert_image(&src, "image/tiff", false, &cfg(), &t.path().join("w")) {
+        Ok(pdf) => assert_eq!(pages(&pdf), 3, "all TIFF pages must be in the PDF"),
+        Err(ImageError::Bad(msg)) => assert_eq!(msg, pl_documents_write::convert::MULTIPAGE_ALPHA),
+        Err(e) => panic!("{e:?}"),
+    }
+}

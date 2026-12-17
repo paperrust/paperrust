@@ -102,7 +102,18 @@ pub async fn parse_set_permissions(db: &PgPool, v: &Value) -> ApiResult<Result<P
 /// `set_permissions_for_objects(permissions, model, [pk], merge=False)`
 pub async fn apply_set_permissions(db: &PgPool, model: &ObjectModel, id: i64, spec: &PermissionsSpec) -> ApiResult<()> {
     let mut conn = db.acquire().await?;
-    owned::set_permissions_for_objects(&mut conn, spec, model, &[id], false).await?;
+    apply_set_permissions_in(&mut conn, model, id, spec).await
+}
+
+/// [`apply_set_permissions`] on the caller's connection/transaction, so the permissions are
+/// written (or rolled back) together with the object (audit PR-142).
+pub async fn apply_set_permissions_in(
+    conn: &mut sqlx::PgConnection,
+    model: &ObjectModel,
+    id: i64,
+    spec: &PermissionsSpec,
+) -> ApiResult<()> {
+    owned::set_permissions_for_objects(conn, spec, model, &[id], false).await?;
     Ok(())
 }
 

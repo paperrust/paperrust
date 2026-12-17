@@ -57,15 +57,51 @@ impl DeviceStore for Devices {
 #[derive(Default)]
 struct Captured {
     docs: Mutex<Vec<(IntakeDoc, Vec<u8>)>>,
+    /// fail the submit of files with these names (once each)
+    fail_once: Mutex<Vec<String>>,
+    /// what the queue answers when asked whether a task arrived (`None` = no answer)
+    known: Mutex<Option<bool>>,
+    /// a failing submit queues the task anyway (answer lost after the commit)
+    lost_answer: Mutex<bool>,
+    /// task ids already in the queue (a repeated id changes nothing, like pl-queue)
+    queued_ids: Mutex<Vec<uuid::Uuid>>,
+}
+
+impl Captured {
+    fn accept(&self, doc: IntakeDoc) -> Result<(), String> {
+        if let Some(id) = doc.task_id {
+            let mut ids = self.queued_ids.lock().unwrap();
+            if ids.contains(&id) {
+                return Ok(());
+            }
+            ids.push(id);
+        }
+        let data = std::fs::read(&doc.path).map_err(|e| e.to_string())?;
+        self.docs.lock().unwrap().push((doc, data));
+        Ok(())
+    }
 }
 
 impl Intake for Captured {
     fn submit(&self, doc: IntakeDoc) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
-            let data = std::fs::read(&doc.path).map_err(|e| e.to_string())?;
-            self.docs.lock().unwrap().push((doc, data));
+            let failing = {
+                let mut f = self.fail_once.lock().unwrap();
+                f.iter().position(|n| *n == doc.filename).map(|i| f.remove(i)).is_some()
+            };
+            if failing {
+                if *self.lost_answer.lock().unwrap() {
+                    self.accept(doc)?;
+                }
+                return Err("queue unavailable".into());
+            }
+            self.accept(doc)?;
             Ok("t".into())
         })
+    }
+    fn is_queued(&self, task_id: uuid::Uuid) -> BoxFuture<'_, Option<bool>> {
+        let r = self.known.lock().unwrap().map(|_| self.queued_ids.lock().unwrap().contains(&task_id));
+        Box::pin(async move { r })
     }
 }
 
@@ -84,9 +120,17 @@ fn data_path(name: &str) -> String {
 async fn server_with(tune: impl FnOnce(&mut SmtpConfig)) -> Server {
     let scratch = tempfile::tempdir().unwrap();
     let mut cfg =
-        SmtpConfig::from_lookup(|k| (k == pl_scan::smtp::SETTING_ENABLED).then(|| "on".to_string()), scratch.path().to_path_buf())
-            .unwrap()
-            .unwrap();
+        SmtpConfig::from_lookup(
+            |k| match k {
+                pl_scan::smtp::SETTING_ENABLED => Some("on".to_string()),
+                // loopback: plaintext is allowed there (PR-421); the tests bind 127.0.0.1 anyway
+                pl_scan::smtp::SETTING_LISTEN => Some("127.0.0.1:2525".to_string()),
+                _ => None,
+            },
+            scratch.path().to_path_buf(),
+        )
+        .unwrap()
+        .unwrap();
     cfg.max_bytes = 64 * 1024;
     tune(&mut cfg);
     let devices = Arc::new(Devices::default());
@@ -267,6 +311,141 @@ async fn revoked_token_is_refused_immediately() {
     assert!(c2.auth_plain(&t).await.starts_with("535"));
     let r = c2.send_mail(&format!("{t}@x"), "Subject: x\r\n\r\nhi").await;
     assert!(r.starts_with("550"), "{r}");
+}
+
+/// PR-117: revoking the token (or deactivating the owner) also ends a session that is already
+/// authenticated – the next message is refused.
+#[tokio::test]
+async fn revoked_token_ends_an_authenticated_session() {
+    let s = server().await;
+    let t = s.devices.add(3, 1, "");
+    let (mut c, _) = C::connect(s.addr).await;
+    c.ehlo().await;
+    assert!(c.auth_plain(&t).await.starts_with("235"));
+    let msg = message(&[("a.pdf", "application/pdf", PDF)]);
+    assert!(c.send_mail("x@y", &msg).await.starts_with("250"));
+    s.devices.revoke(&t);
+    // same connection, still "authenticated": MAIL/RCPT pass, DATA is refused before any content
+    assert!(c.cmd("MAIL FROM:<a@b>").await.starts_with("250"));
+    assert!(c.cmd("RCPT TO:<x@y>").await.starts_with("250"));
+    let r = c.cmd("DATA").await;
+    assert!(r.starts_with("554 5.7.1"), "{r}");
+    assert_eq!(s.cap.docs.lock().unwrap().len(), 1, "nothing after the revocation");
+    // the session lost its identity: no relay, a new login with the revoked token fails
+    assert!(c.cmd("MAIL FROM:<a@b>").await.starts_with("250"));
+    assert!(c.cmd("RCPT TO:<x@y>").await.starts_with("550"));
+    assert!(c.cmd("RSET").await.starts_with("250"));
+    assert!(c.auth_plain(&t).await.starts_with("535"));
+    // a device identified by its recipient address is re-checked in the same way
+    let t2 = s.devices.add(4, 1, "");
+    let (mut c2, _) = C::connect(s.addr).await;
+    c2.ehlo().await;
+    assert!(c2.cmd("MAIL FROM:<a@b>").await.starts_with("250"));
+    assert!(c2.cmd(&format!("RCPT TO:<{t2}@x>")).await.starts_with("250"));
+    s.devices.revoke(&t2);
+    let r = c2.cmd("DATA").await;
+    assert!(r.starts_with("554 5.7.1"), "{r}");
+    assert_eq!(s.cap.docs.lock().unwrap().len(), 1);
+}
+
+/// PR-116: a message is only acknowledged when all attachments are with the pipeline; the
+/// retry of the device imports nothing twice and loses nothing.
+#[tokio::test]
+async fn partial_failure_is_a_temporary_failure_and_the_retry_completes() {
+    let s = server().await;
+    let t = s.devices.add(1, 8, "");
+    *s.cap.known.lock().unwrap() = Some(true);
+    s.cap.fail_once.lock().unwrap().push("zwei.pdf".into());
+    let (mut c, _) = C::connect(s.addr).await;
+    c.ehlo().await;
+    c.auth_plain(&t).await;
+    let mut pdf2 = PDF.to_vec();
+    pdf2.extend_from_slice(b"%two\n");
+    let mut pdf3 = PDF.to_vec();
+    pdf3.extend_from_slice(b"%three\n");
+    let msg = message(&[("eins.pdf", "application/pdf", PDF), ("zwei.pdf", "application/pdf", &pdf2), ("drei.pdf", "application/pdf", &pdf3)]);
+    let r = c.send_mail("x@y", &msg).await;
+    assert!(r.starts_with("451"), "not acknowledged: {r}");
+    {
+        let docs = s.cap.docs.lock().unwrap();
+        assert_eq!(docs.iter().map(|(d, _)| d.filename.as_str()).collect::<Vec<_>>(), ["eins.pdf"]);
+        assert!(s.devices.used.lock().unwrap().is_empty());
+    }
+    // only the spool directory of the queued attachment is left (the consumer removes it)
+    assert_eq!(std::fs::read_dir(s._scratch.path()).unwrap().count(), 1);
+    // the device sends the same message again
+    let r = c.send_mail("x@y", &msg).await;
+    assert!(r.starts_with("250") && r.contains("3 document"), "{r}");
+    {
+        let docs = s.cap.docs.lock().unwrap();
+        assert_eq!(docs.iter().map(|(d, _)| d.filename.as_str()).collect::<Vec<_>>(), ["eins.pdf", "zwei.pdf", "drei.pdf"]);
+        assert_eq!(s.devices.used.lock().unwrap().as_slice(), &[(1, 3)]);
+    }
+    // afterwards the same file is a new delivery again (nothing stays remembered)
+    let r = c.send_mail("x@y", &message(&[("eins.pdf", "application/pdf", PDF)])).await;
+    assert!(r.starts_with("250") && r.contains("1 document"), "{r}");
+    assert_eq!(s.cap.docs.lock().unwrap().len(), 4);
+}
+
+/// PR-116: a hand-over whose answer was lost (task queued, error reported) is neither removed
+/// nor imported a second time by the retry.
+#[tokio::test]
+async fn lost_answer_does_not_duplicate_on_retry() {
+    let s = server().await;
+    let t = s.devices.add(1, 8, "");
+    // the queue gives no answer when asked → outcome unknown
+    *s.cap.lost_answer.lock().unwrap() = true;
+    s.cap.fail_once.lock().unwrap().push("eins.pdf".into());
+    let (mut c, _) = C::connect(s.addr).await;
+    c.ehlo().await;
+    c.auth_plain(&t).await;
+    let mut pdf2 = PDF.to_vec();
+    pdf2.extend_from_slice(b"%two\n");
+    let msg = message(&[("eins.pdf", "application/pdf", PDF), ("zwei.pdf", "application/pdf", &pdf2)]);
+    let r = c.send_mail("x@y", &msg).await;
+    assert!(r.starts_with("451"), "{r}");
+    assert_eq!(s.cap.docs.lock().unwrap().len(), 1, "queued behind our back");
+    // the file of the possibly queued task is still there
+    assert!(s.cap.docs.lock().unwrap()[0].0.path.exists());
+    let r = c.send_mail("x@y", &msg).await;
+    assert!(r.starts_with("250") && r.contains("2 document"), "{r}");
+    let docs = s.cap.docs.lock().unwrap();
+    assert_eq!(docs.iter().map(|(d, _)| d.filename.as_str()).collect::<Vec<_>>(), ["eins.pdf", "zwei.pdf"], "no second import");
+}
+
+/// PR-421: with a certificate on a network address TLS is mandatory even without REQUIRE_TLS –
+/// neither login nor mail on the unprotected connection.
+#[tokio::test]
+async fn network_address_with_certificate_refuses_plaintext() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cfg = SmtpConfig::from_lookup(
+        |k| match k {
+            pl_scan::smtp::SETTING_ENABLED => Some("on".to_string()),
+            pl_scan::smtp::SETTING_LISTEN => Some("0.0.0.0:2525".to_string()),
+            pl_scan::smtp::SETTING_TLS_CERT => Some(data_path("test-cert.pem")),
+            pl_scan::smtp::SETTING_TLS_KEY => Some(data_path("test-key.pem")),
+            _ => None,
+        },
+        scratch.path().to_path_buf(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(cfg.require_tls);
+    let devices = Arc::new(Devices::default());
+    let cap = Arc::new(Captured::default());
+    let t = devices.add(1, 1, "");
+    let ctx = Arc::new(Context { cfg, devices: devices.clone(), intake: cap.clone(), limits: Limits::default() });
+    // the test still binds loopback; only the configuration is that of a network listener
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (_tx, rx) = watch::channel(false);
+    tokio::spawn(pl_scan::smtp::serve(l, ctx, rx));
+    let (mut c, _) = C::connect(addr).await;
+    let e = c.ehlo().await;
+    assert!(e.contains("STARTTLS") && !e.contains("AUTH"), "{e}");
+    assert!(c.auth_plain(&t).await.starts_with("530"));
+    assert!(c.cmd("MAIL FROM:<a@b>").await.starts_with("530"));
+    assert!(cap.docs.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -457,7 +457,21 @@ PAPERRUST_SOCIALACCOUNT_PROVIDERS='{"github": {"APPS": [{"client_id": "<ID>", "s
 
 Callback address (redirect URL) to enter at the provider:
 `https://<your-paperrust-address>/accounts/<provider>/login/callback/`
-(e.g. `…/accounts/github/login/callback/`). PaperRust does not know other allauth providers (such as
+(e.g. `…/accounts/github/login/callback/`).
+
+**Your own Gitea server:** without further settings PaperRust signs in at `https://gitea.com` – even
+if the OAuth application was created on your own server. So enter the address of your instance as
+`GITEA_URL` at the provider (next to `APPS`, without a trailing slash):
+
+```conf
+PAPERRUST_APPS="allauth.socialaccount.providers.gitea"
+PAPERRUST_SOCIALACCOUNT_PROVIDERS='{"gitea": {"GITEA_URL": "https://git.example.org",
+  "APPS": [{"client_id": "<ID>", "secret": "<SECRET>"}]}}'
+```
+
+In Gitea, create the OAuth2 application with the callback address
+`https://<your-paperrust-address>/accounts/gitea/login/callback/`. In the same way there are
+`GITHUB_URL` (GitHub Enterprise) and `GITLAB_URL` for your own servers of those providers. PaperRust does not know other allauth providers (such as
 Facebook). They are skipped with a note in the log; signing in with a password and with the other
 providers keeps working.
 

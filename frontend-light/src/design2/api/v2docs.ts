@@ -1,9 +1,10 @@
 // Autosave via API v2 with `If-Match` (docs/DESIGN2.md §4.3): determine document UUID/rev for the v1 document,
 // translate v1-shaped changes into a v2 `DocumentPatch` (references as UUID). Where that is not possible
 // (no v2, document not found, field without mapping), the caller decides for v1.
+import { withPrefix } from '../../lib/script-prefix'
 import { getCookie, type Document } from '../../api/v1'
 
-const V2 = '/rs/api/v2'
+const V2 = withPrefix('/rs/api/v2')
 
 export interface V2Ref {
   uuid: string

@@ -608,6 +608,55 @@ async fn e2e_concurrent_get_or_create_tag_impl() {
 
 #[test]
 #[ignore = "braucht PAPERRUST_CONSUMER_TEST_DATABASE_URL (DB-Kopie pl_consumer_test*)"]
+fn e2e_tag_lookup_keeps_owners_apart() {
+    run_big(e2e_tag_lookup_keeps_owners_apart_impl);
+}
+
+/// PR-279: two users with private tags of the same name - a barcode/sub-folder tag for a document
+/// of one user never resolves to the other user's tag; without owner only an unowned tag is used
+/// when the lookup is restricted, and a tag that has to be created is created once.
+async fn e2e_tag_lookup_keeps_owners_apart_impl() {
+    use pl_consumer::db::{TagScope, get_or_create_tag_for};
+    let Some(pool) = pool().await else {
+        eprintln!("SKIP: PAPERRUST_CONSUMER_TEST_DATABASE_URL not set");
+        return;
+    };
+    let users: Vec<i32> = sqlx::query_scalar("select id from auth_user order by id limit 2").fetch_all(&pool).await.unwrap();
+    let [alice, bob] = users[..] else {
+        eprintln!("SKIP: needs two users in the test database");
+        return;
+    };
+    let name = format!("Private Tag {}", nonce());
+    let mut conn = pool.acquire().await.unwrap();
+    let mut own = Vec::new();
+    for owner in [alice, bob] {
+        let id: i32 = sqlx::query_scalar(
+            "insert into documents_tag (name, match, matching_algorithm, is_insensitive, color, is_inbox_tag, owner_id) \
+             values ($1, '', 1, true, '#a6cee3', false, $2) returning id",
+        )
+        .bind(&name)
+        .bind(owner)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        own.push(i64::from(id));
+    }
+    assert_eq!(get_or_create_tag_for(&mut conn, &name, TagScope::Owner(i64::from(alice))).await.unwrap(), own[0]);
+    assert_eq!(get_or_create_tag_for(&mut conn, &name.to_uppercase(), TagScope::Owner(i64::from(bob))).await.unwrap(), own[1]);
+    // no owner, restricted: neither private tag; a new unowned tag, the same on the second call
+    let public = get_or_create_tag_for(&mut conn, &name, TagScope::Unowned).await.unwrap();
+    assert!(!own.contains(&public));
+    assert_eq!(get_or_create_tag_for(&mut conn, &name, TagScope::Unowned).await.unwrap(), public);
+    // upstream scope now prefers the unowned tag; the owners still get their own
+    assert_eq!(get_or_create_tag_for(&mut conn, &name, TagScope::Everyone).await.unwrap(), public);
+    assert_eq!(get_or_create_tag_for(&mut conn, &name, TagScope::Owner(i64::from(alice))).await.unwrap(), own[0]);
+    let count: i64 =
+        sqlx::query_scalar("select count(*) from documents_tag where upper(name) = upper($1)").bind(&name).fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 3);
+}
+
+#[test]
+#[ignore = "braucht PAPERRUST_CONSUMER_TEST_DATABASE_URL (DB-Kopie pl_consumer_test*)"]
 fn e2e_upload_into_folder() {
     run_big(e2e_upload_into_folder_impl);
 }

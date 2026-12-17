@@ -197,3 +197,36 @@ die beide Zustände kennen (vor/ab Stufe 5).
 - `paperrust_note` (Plan §1.6) nicht angelegt: Notizen sind keine eigene Sync-Art, gezählt werden sie
   über den Dokument-`rev`; der Notiz-Zähler gehört zu Stufe 6.
 - `TRUNCATE`/`COPY … FROM` auf die fünf Label-Namen geht nicht mehr (Sicht) – auf die nativen Tabellen.
+
+## v2-Lesen: Ergänzungen vom 2026-11-29 (Audit PR-151/153/154)
+
+Der Vertrag der Endpunkte steht in [pl-api-v2.md](pl-api-v2.md); hier nur, was pl-store dabei zusichert.
+
+- **Ein Lesestand je Dokumentantwort** (`documents::load`, PR-151): Sichtbarkeit, Papierkorb-/Root-Filter,
+  Nutzdaten (Titel, Inhalt, Tags, Feldwerte, Notizen, Dateispalten) und `rev` werden in **einer**
+  Transaktion `REPEATABLE READ, READ ONLY` gelesen; die Sichtbarkeit wird in der Abfrage der Nutzdaten
+  selbst noch einmal geprüft (`id IN (<sichtbare Root-Dokumente>)`). Ein gleichzeitiger Entzug der
+  Freigabe mit Inhaltsänderung liefert den alten, berechtigten Stand oder nichts (Detail: 404, Liste/
+  Batch: Dokument fehlt). `GET …/notes` prüft die Sichtbarkeit in der Notiz-Abfrage selbst.
+  Kosten: `BEGIN` + `COMMIT` je Seite/Detail auf einer Verbindung, die dann alle Teilabfragen nutzt.
+- **Dokumentzähler** (`document_count` bei Tags, Korrespondenten, Dokumentarten, Ablagepfaden, PR-153):
+  nur mit Modellrecht `documents.view_document`; ohne dieses ist das Feld `null` (nicht `0`), auch wenn
+  es angefordert wurde. Mit Modellrecht zählen wie bisher nur die für den Nutzer sichtbaren Dokumente.
+- **Seitencursor** (PR-154): der Wert wird vor der Abfrage geprüft (`created`: `YYYY-MM-DD`;
+  `added`/`modified`: `YYYY-MM-DD HH:MM:SS[.ffffff]±TZ` wie PostgreSQL ihn ausgibt, auch RFC 3339;
+  `title`/Namen: Text ohne NUL). Ungültig → 400, Feld `cursor`, „Invalid cursor.“ statt 500. Meldet
+  PostgreSQL für eine Cursor-Abfrage dennoch einen Datenfehler (SQLSTATE-Klasse 22), ebenfalls 400.
+
+### Known differences
+
+- `If-Match` gegen v1-Schreiber (PR-152) ist **offen**: die Advisory-Sperre serialisiert nur
+  v2-Schreiber; ein v1-Schreiber (alte API, Workflow) zwischen Revisionsprüfung und v1-Aufruf wird
+  nicht erkannt. Abhilfe braucht die v1-Schreibhandler (siehe pl-api-v2.md „Identität und rev“).
+- Prüfung 2026-11-29, zweite Runde:
+  - `Repo::ids_page` (PR-013): Keyset-Seite von `sync/ids` (`WHERE uuid > $after ORDER BY uuid LIMIT $n`,
+    Sichtbarkeit wie `ids`); fehlende Identitäten werden nur mit der ersten Seite angelegt.
+  - `Repo::file` (PR-123): liefert `FileRef.root` (das Medienverzeichnis) und prüft den Pfad nicht mehr
+    selbst; wer die Datei öffnet, muss `pl_files::serve::open_within(root, path)` verwenden (die v2-Route
+    tut das). Spart einen blockierenden Schritt je Dateiabruf.
+  - Dokumentabfrage (PR-342/PR-106): Filter laufen mit `FilterContext::for_user`; Ordner- und
+    Dokumentverknüpfungs-Filter sehen nur, was der Aufrufer sehen darf (für Superuser unverändert).

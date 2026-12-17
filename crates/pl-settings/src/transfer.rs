@@ -13,6 +13,13 @@ use serde_json::{Value, json};
 
 pub const FORMAT: &str = "paperrust-settings-encrypted";
 const ITERATIONS: u32 = 600_000;
+/// Envelope version written by [`encrypt`]; [`decrypt`] reads exactly this one.
+const VERSION: u64 = 1;
+const KDF: &str = "pbkdf2-sha256";
+/// Upper bound of the iteration count [`decrypt_in_background`] accepts from a file (cost budget
+/// of a server request; own exports use [`ITERATIONS`]). The synchronous [`decrypt`] (command
+/// line) keeps the wider bound.
+pub const MAX_BACKGROUND_ITERATIONS: u32 = 2_000_000;
 
 fn b64(d: &[u8]) -> String {
     use base64::Engine as _;
@@ -44,7 +51,7 @@ pub fn encrypt(doc: &Value, passphrase: &str) -> Result<Value, String> {
     let plain = serde_json::to_vec(doc).map_err(|e| e.to_string())?;
     let ct = cipher.encrypt(XNonce::from_slice(&nonce), plain.as_slice()).map_err(|_| "encryption failed".to_string())?;
     Ok(json!({
-        "format": FORMAT, "version": 1, "kdf": "pbkdf2-sha256", "iterations": ITERATIONS,
+        "format": FORMAT, "version": VERSION, "kdf": KDF, "iterations": ITERATIONS,
         "salt": b64(&salt), "nonce": b64(&nonce), "ciphertext": b64(&ct),
     }))
 }
@@ -54,13 +61,54 @@ pub fn is_encrypted(doc: &Value) -> bool {
     doc.get("format").and_then(Value::as_str) == Some(FORMAT)
 }
 
-/// Decrypts an export (wrong passphrase → error).
-pub fn decrypt(doc: &Value, passphrase: &str) -> Result<Value, String> {
-    let s = |k: &str| doc.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing field {k}"));
-    let iterations = doc.get("iterations").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok()).unwrap_or(ITERATIONS);
-    if !(10_000..=10_000_000).contains(&iterations) {
+/// Iteration count a file asks for (default [`ITERATIONS`]); `Err` outside `10_000..=max`.
+fn iterations_of(doc: &Value, max: u32) -> Result<u32, String> {
+    let iterations = match doc.get("iterations") {
+        None => ITERATIONS,
+        Some(v) => v.as_u64().and_then(|i| u32::try_from(i).ok()).ok_or_else(|| "unsupported iteration count".to_string())?,
+    };
+    if !(10_000..=max).contains(&iterations) {
         return Err("unsupported iteration count".into());
     }
+    Ok(iterations)
+}
+
+/// At most one passphrase derivation of server requests at a time (audit PR-139).
+static KDF_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// [`decrypt`] for server requests (audit PR-139): the key derivation is CPU work of up to
+/// seconds, so it runs on the blocking pool instead of an async server thread, one at a time, and
+/// only for files that ask for at most [`MAX_BACKGROUND_ITERATIONS`] rounds (checked before
+/// waiting for the slot).
+pub async fn decrypt_in_background(doc: Value, passphrase: String) -> Result<Value, String> {
+    iterations_of(&doc, MAX_BACKGROUND_ITERATIONS)?;
+    let _slot = KDF_SLOT.acquire().await.map_err(|_| "decryption unavailable".to_string())?;
+    tokio::task::spawn_blocking(move || decrypt(&doc, &passphrase)).await.map_err(|_| "decryption failed".to_string())?
+}
+
+/// [`encrypt`] for server requests: same blocking pool and the same single slot as
+/// [`decrypt_in_background`].
+pub async fn encrypt_in_background(doc: Value, passphrase: String) -> Result<Value, String> {
+    let _slot = KDF_SLOT.acquire().await.map_err(|_| "encryption unavailable".to_string())?;
+    tokio::task::spawn_blocking(move || encrypt(&doc, &passphrase)).await.map_err(|_| "encryption failed".to_string())?
+}
+
+/// Decrypts an export (wrong passphrase → error). Audit PR-441: envelope version and key
+/// derivation are checked first; a file of another version is rejected, not guessed at.
+pub fn decrypt(doc: &Value, passphrase: &str) -> Result<Value, String> {
+    if !is_encrypted(doc) {
+        return Err("format: not an encrypted paperrust-settings export".into());
+    }
+    match doc.get("version") {
+        Some(v) if v.as_u64() == Some(VERSION) => {}
+        Some(v) => return Err(format!("version: unsupported format version {v} (this server reads version {VERSION})")),
+        None => return Err("version: missing format version".into()),
+    }
+    if doc.get("kdf").and_then(Value::as_str) != Some(KDF) {
+        return Err("kdf: unsupported key derivation".into());
+    }
+    let s = |k: &str| doc.get(k).and_then(Value::as_str).ok_or_else(|| format!("missing field {k}"));
+    let iterations = iterations_of(doc, 10_000_000)?;
     let salt = unb64(s("salt")?)?;
     let nonce = unb64(s("nonce")?)?;
     if nonce.len() != 24 {
@@ -86,5 +134,46 @@ mod tests {
         assert_eq!(decrypt(&enc, "correct horse").unwrap(), doc);
         assert!(decrypt(&enc, "wrong horse!").unwrap_err().contains("wrong passphrase"));
         assert!(encrypt(&doc, "short").is_err());
+    }
+
+    /// Audit PR-441: another envelope version or key derivation is rejected before any work.
+    #[test]
+    fn foreign_envelope_versions_are_rejected() {
+        let enc = encrypt(&json!({"format":"paperrust-settings"}), "correct horse").unwrap();
+        let with = |k: &str, v: Value| {
+            let mut e = enc.clone();
+            e[k] = v;
+            e
+        };
+        assert!(decrypt(&with("version", json!(2)), "correct horse").unwrap_err().starts_with("version:"));
+        assert!(decrypt(&with("kdf", json!("argon2")), "correct horse").unwrap_err().starts_with("kdf:"));
+        assert!(decrypt(&with("iterations", json!("many")), "correct horse").is_err());
+        let mut no_version = enc.clone();
+        no_version.as_object_mut().unwrap().remove("version");
+        assert!(decrypt(&no_version, "correct horse").unwrap_err().starts_with("version:"));
+        assert!(decrypt(&json!({"format": "paperrust-settings"}), "correct horse").unwrap_err().starts_with("format:"));
+    }
+
+    /// Audit PR-139: the derivation runs off the async threads (a timer on the same
+    /// single-threaded runtime keeps firing meanwhile), and an over-budget iteration count is
+    /// refused before any work.
+    #[tokio::test]
+    async fn background_decrypt_keeps_the_runtime_responsive() {
+        let doc = json!({"format":"paperrust-settings","version":1,"settings":{},"appconfig":{}});
+        let enc = encrypt_in_background(doc.clone(), "correct horse".into()).await.unwrap();
+        let work = tokio::spawn(decrypt_in_background(enc.clone(), "correct horse".into()));
+        let mut ticks = 0u32;
+        while !work.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            ticks += 1;
+        }
+        assert_eq!(work.await.unwrap().unwrap(), doc);
+        assert!(ticks > 0, "the runtime thread was blocked during the key derivation");
+
+        let mut costly = enc.clone();
+        costly["iterations"] = json!(MAX_BACKGROUND_ITERATIONS + 1);
+        let started = std::time::Instant::now();
+        assert_eq!(decrypt_in_background(costly, "correct horse".into()).await.unwrap_err(), "unsupported iteration count");
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
     }
 }

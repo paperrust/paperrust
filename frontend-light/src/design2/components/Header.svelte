@@ -1,6 +1,8 @@
 <!-- Fixed header bar: logo, search/command palette (Ctrl+K; with AI on also "Ask question"), upload (with AI
      text recognition on: switch for the next uploads, field ai_ocr), notifications, user menu. -->
 <script lang="ts">
+  import { withPrefix } from '../../lib/script-prefix'
+  import { clearAccountStorage } from '../../stores/account-storage'
   import { t } from '../../lib/i18n'
   import { isLocalDesktopWindow } from '../../lib/desktop-local'
   import { session, SETTINGS_KEYS } from '../../stores/settings.svelte'
@@ -107,7 +109,7 @@
           </button>
           <button class="d2-menu-item" id="d2-switch-classic" onclick={switchClassic}><Icon name="layout-three-columns" />{t('m.ui.switch_classic_interface')}</button>
           <a class="d2-menu-item" href={router.href('settings/account')} onclick={() => (userOpen = false)}><Icon name="person-circle" />{t('frame.my_profile')}</a>
-          <a class="d2-menu-item" href="/rs/docs/README.md" target="_blank" rel="noopener" onclick={() => (userOpen = false)}><Icon name="question-circle" />{t('common.documentation')}</a>
+          <a class="d2-menu-item" href={withPrefix('/rs/docs/README.md')} target="_blank" rel="noopener" onclick={() => (userOpen = false)}><Icon name="question-circle" />{t('common.documentation')}</a>
           <button class="d2-menu-item" onclick={() => { userOpen = false; ui.helpOpen = true }}><Icon name="keyboard" />{t('common.keyboard_shortcuts')}</button>
           <button class="d2-menu-item" id="d2-start-tour" onclick={() => { userOpen = false; dispatchEvent(new Event('pr:start-tour')) }}><Icon name="signpost" />{t('m.tour.start')}</button>
           <div class="d2-menu-sep"></div>
@@ -115,7 +117,7 @@
             <a class="d2-menu-item" href={router.href('settings')} onclick={() => (userOpen = false)}><Icon name="gear" />{t('common.settings')}</a>
           {/if}
           {#if !localDesktop}
-            <a class="d2-menu-item" href="/accounts/logout/"><Icon name="door-open" />{t('common.logout')}</a>
+            <a class="d2-menu-item" href={withPrefix('/accounts/logout/')} onclick={() => clearAccountStorage()}><Icon name="door-open" />{t('common.logout')}</a>
           {/if}
         </Menu>
       {/if}

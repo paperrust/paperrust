@@ -15,13 +15,25 @@ eigen (PaperRust-Design); wer die gewohnte Ansicht von paperless-ngx möchte, w�
 - **Schon paperless-ngx im Einsatz?** → [Von paperless-ngx umsteigen](umstieg.md). Ein Befehl bzw.
   ein Klick in der Desktop-App; auf Wunsch in eine Kopie, dann bleibt paperless-ngx unberührt.
 - **Neu anfangen auf einem Server** → [Installation ohne Django](installation.md#standalone).
-- **Nur ein Rechner, kein Server** → [Desktop-App](installation.md#desktop) (Windows-Installer, noch nicht signiert).
+- **Nur ein Rechner, kein Server** → [Desktop-App](installation.md#desktop) (Windows-Installer, noch
+  nicht signiert; Linux-Paket). Beim ersten Start **Neu beginnen** wählen.
+- **Es gibt schon einen PaperRust- oder paperless-ngx-Server im Netz** → Desktop-App, beim ersten Start
+  **Mit einem Server verbinden** wählen und die Adresse des Servers eingeben. Oder einfach den Browser
+  nehmen.
 
 <a id="first-login"></a>
 
 ## 2. Anmelden und einrichten
 
-1. Administrator anlegen (`paperrust manage createsuperuser`) und unter `PAPERRUST_URL` anmelden.
+1. Anmelden – je nach Betriebsart:
+   - **Eigener Server:** Administrator mit `paperrust manage createsuperuser` anlegen (Docker: vor dem
+     ersten Start `PAPERRUST_ADMIN_USER`/`PAPERRUST_ADMIN_PASSWORD` setzen), dann unter `PAPERRUST_URL`
+     anmelden.
+   - **Desktop-App, neu begonnen:** nichts zu tun. Die App hat Ihr Konto angelegt und meldet Sie
+     automatisch an; `createsuperuser` brauchen Sie nicht.
+   - **Umstieg von paperless-ngx:** mit den bisherigen Benutzern und Passwörtern anmelden.
+   - **Desktop-App mit einem Server verbunden:** mit Ihrem Konto dieses Servers anmelden; Konten
+     verwaltet der Server.
 2. Der **Rundgang** (Benutzermenü → *Rundgang starten*) zeigt die wichtigsten Stellen. Unter
    *Einstellungen* wählen Sie Sprache, Datumsformat und Darstellung.
 3. Die wichtigsten Ordnungsbegriffe anlegen ([Begriffe](usage.md#terms-and-definitions)):

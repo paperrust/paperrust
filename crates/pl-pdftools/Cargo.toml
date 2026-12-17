@@ -11,7 +11,7 @@ publish.workspace = true
 
 [features]
 default = []
-engine = ["dep:pdfcraft-cos", "dep:pdfcraft-redact", "dep:pdfcraft-optimize", "dep:pdfcraft-annot", "dep:pdfcraft-edit", "dep:pdfcraft-model", "dep:image", "office", "heif"]
+engine = ["dep:pdfcraft-cos", "dep:pdfcraft-content", "dep:pdfcraft-redact", "dep:pdfcraft-optimize", "dep:pdfcraft-annot", "dep:pdfcraft-edit", "dep:pdfcraft-model", "dep:image", "office", "heif"]
 # Office → PDF with WordCraft (document model, import, PDF export only); runs only in the child process.
 # Part of `engine`, so that packaging (`--features engine`) stays unchanged.
 office = ["dep:wordcraft-doc", "dep:wordcraft-docx", "dep:wordcraft-docbin", "dep:wordcraft-formats", "dep:wordcraft-pdf"]
@@ -47,6 +47,9 @@ pl-core.workspace = true
 # PdfCraft (MIT OR Apache-2.0), https://github.com/storytold/pdfcraft – fixed revision, see NOTICE.
 # Alpha software: used only in the isolated child process.
 pdfcraft-cos = { git = "https://github.com/storytold/pdfcraft", rev = "0f22627bff6cde9930817e891290f653d882bbda", optional = true }
+# Content stream operators and matrices (already built: pdfcraft-redact and -edit depend on it);
+# used to find the images a mark only partly covers (scanimages.rs, PR-308).
+pdfcraft-content = { git = "https://github.com/storytold/pdfcraft", rev = "0f22627bff6cde9930817e891290f653d882bbda", optional = true }
 pdfcraft-redact = { git = "https://github.com/storytold/pdfcraft", rev = "0f22627bff6cde9930817e891290f653d882bbda", optional = true }
 pdfcraft-optimize = { git = "https://github.com/storytold/pdfcraft", rev = "0f22627bff6cde9930817e891290f653d882bbda", optional = true }
 pdfcraft-annot = { git = "https://github.com/storytold/pdfcraft", rev = "0f22627bff6cde9930817e891290f653d882bbda", optional = true }

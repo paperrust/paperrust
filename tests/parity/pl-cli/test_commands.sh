@@ -59,8 +59,12 @@ CASE="prune_audit_logs"; ok cmpall
 # --- empty_trash (documents 196–200 in the trash)
 prep; use_env cmd_rs; "$BIN" empty_trash --doc-ids 196,197,198,199,200
 up_shell "from documents.tasks import empty_trash; empty_trash([196,197,198,199,200])"
-CASE="empty_trash (ohne auditlog, Known difference 7)"; IGN_SAVE="$IGN"; IGN="$IGN auditlog_logentry.object_pk auditlog_logentry.object_id auditlog_logentry.object_repr auditlog_logentry.action auditlog_logentry.changes auditlog_logentry.content_type_id auditlog_logentry.changes_text auditlog_logentry.actor_id auditlog_logentry.remote_addr auditlog_logentry.additional_data auditlog_logentry.serialized_data auditlog_logentry.cid auditlog_logentry.remote_port auditlog_logentry.actor_email"
-psql_db pl_w7_cmd_up -c "DELETE FROM auditlog_logentry WHERE action=2 AND content_type_id IN (SELECT id FROM django_content_type WHERE model IN ('note','customfieldinstance'))" >/dev/null
+# Audit PR-311 (2026-11-29): the command now writes the same audit "delete" rows as upstream for the
+# notes and custom field values of the emptied documents (docs/contract/pl-cli.md Known difference 7),
+# so the upstream side is no longer trimmed to match (the former DELETE of those rows is gone) and
+# the row sets must be equal. The column contents of auditlog_logentry stay out of the comparison
+# until a reference run has confirmed them (changed without a database; check on the next run).
+CASE="empty_trash (auditlog: gleiche Zeilen, Inhalte noch ungeprüft – PR-311, Known difference 7)"; IGN_SAVE="$IGN"; IGN="$IGN auditlog_logentry.object_pk auditlog_logentry.object_id auditlog_logentry.object_repr auditlog_logentry.action auditlog_logentry.changes auditlog_logentry.content_type_id auditlog_logentry.changes_text auditlog_logentry.actor_id auditlog_logentry.remote_addr auditlog_logentry.additional_data auditlog_logentry.serialized_data auditlog_logentry.cid auditlog_logentry.remote_port auditlog_logentry.actor_email"
 ok cmpall; IGN="$IGN_SAVE"
 psql_db pl_w7_cmd_up -c "SELECT count(*) FROM auditlog_logentry" ; psql_db pl_w7_cmd_rs -c "SELECT count(*) FROM auditlog_logentry"
 

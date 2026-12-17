@@ -109,8 +109,17 @@ async fn load_items(
     p: &Principal,
     c: &Ctx,
     created: Option<(NaiveDate, NaiveDate)>,
+    window: build::DateWindow,
 ) -> V2Result<(Vec<build::Item>, HashMap<i64, build::DocRow>)> {
-    let spec = LoadSpec { user_id: p.user_id, created_range: created, fields: &c.fields, field_names: &c.names, content_dates: c.extract };
+    // PR-357: only the dates the requested range needs are read (and only their documents)
+    let spec = LoadSpec {
+        user_id: p.user_id,
+        created_range: created,
+        fields: &c.fields,
+        field_names: &c.names,
+        content_dates: c.extract,
+        window: Some(window),
+    };
     let (docs, rows) = store::load(state.db(), &c.vis, &spec).await.map_err(tl)?;
     let ids: Vec<i64> = docs.keys().copied().collect();
     let states = store::states(state.db(), p.user_id, &ids).await.map_err(tl)?;
@@ -139,7 +148,7 @@ pub async fn timeline(State(state): State<AppState>, Caller(p): Caller, Query(q)
     let c = ctx(&state, &p).await?;
     let (areas, source) = lane_areas(&state, &p).await?;
     let created = kinds.as_ref().is_none_or(|k| k.contains(&DateKind::Created)).then_some((from, to));
-    let (items, docs) = load_items(&state, &p, &c, created).await?;
+    let (items, docs) = load_items(&state, &p, &c, created, build::DateWindow { from, to, spans: true }).await?;
     let tq = TimelineQuery { from, to, kinds, lanes, limit };
     let (lanes, truncated) = build::lanes(items, &docs, &areas, &tq);
     Ok(json(&json!({
@@ -161,17 +170,34 @@ pub async fn upcoming(State(state): State<AppState>, Caller(p): Caller, Query(q)
     let lanes = lanes_filter(&q)?;
     let c = ctx(&state, &p).await?;
     let (areas, _) = lane_areas(&state, &p).await?;
-    let (items, docs) = load_items(&state, &p, &c, None).await?;
+    let window = build::DateWindow { from: today - chrono::Duration::days(overdue), to: today + chrono::Duration::days(days), spans: false };
+    let (items, docs) = load_items(&state, &p, &c, None, window).await?;
     let up = build::upcoming(items, &docs, &areas, today, days, overdue, lanes.as_ref(), include_done);
     Ok(json(&json!({ "today": today, "days": days, "overdue_days": overdue, "items": up })))
 }
 
-/// Entry id → (document id) if visible, otherwise 404.
-async fn item_doc(state: &AppState, p: &Principal, id: &str) -> V2Result<i64> {
+/// Entry id in the spelling the timeline itself produces ([`item_id`]), so every valid spelling of the
+/// same entry (upper-case or braced UUID, …) addresses the same state row (PR-358). `None` = not an id.
+fn canonical_item_id(id: &str) -> Option<(uuid::Uuid, String)> {
+    let (u, kind, date) = parse_item_id(id)?;
+    Some((u, item_id(u, kind, date)))
+}
+
+/// Entry id → (document id, canonical entry id) if the document is visible, otherwise 404.
+async fn item_doc(state: &AppState, p: &Principal, id: &str) -> V2Result<(i64, String)> {
     d2::require_view_documents(p)?;
     d2::ensure(state).await?;
-    let (u, _, _) = parse_item_id(id).ok_or(V2Error(DomainError::NotFound))?;
-    store::visible_document(state.db(), &d2::visibility(p)?, u).await.map_err(tl)
+    let (u, canonical) = canonical_item_id(id).ok_or(V2Error(DomainError::NotFound))?;
+    let doc = store::visible_document(state.db(), &d2::visibility(p)?, u).await.map_err(tl)?;
+    Ok((doc, canonical))
+}
+
+/// Does the timeline of the caller have this entry (canonical id) on the visible document `doc`?
+async fn entry_exists(state: &AppState, p: &Principal, doc: i64, id: &str) -> V2Result<bool> {
+    let Some((_, kind, date)) = parse_item_id(id) else { return Ok(false) };
+    let all = store::custom_fields(state.db()).await.map_err(tl)?;
+    let (fields, _) = fields::resolve(&all, d2::setting(pl_timeline::SETTING_FIELDS).as_deref());
+    store::item_exists(state.db(), p.user_id, doc, kind, date, &fields, refresh::enabled(&d2::setting)).await.map_err(tl)
 }
 
 #[derive(Deserialize)]
@@ -195,7 +221,7 @@ pub async fn set_state(
     Path(id): Path<String>,
     V2Json(b): V2Json<StateBody>,
 ) -> V2Result<Response> {
-    let doc = item_doc(&state, &p, &id).await?;
+    let (doc, id) = item_doc(&state, &p, &id).await?;
     let snoozed: Option<Option<NaiveDate>> = match (b.snoozed_until, b.snooze_days) {
         (Some(_), Some(_)) => {
             return Err(V2Error(DomainError::field("snooze_days", "Use either snoozed_until or snooze_days.")));
@@ -211,12 +237,17 @@ pub async fn set_state(
     if b.done.is_none() && snoozed.is_none() {
         return Err(V2Error(DomainError::invalid("Nothing to change: send done, snoozed_until or snooze_days.")));
     }
+    // PR-358: a state is only stored for an entry the timeline actually has (kind and date), so no
+    // row is left behind for an outdated or made-up id. `DELETE` stays possible for any id.
+    if !entry_exists(&state, &p, doc, &id).await? {
+        return Err(V2Error(DomainError::NotFound));
+    }
     let st = store::set_state(state.db(), p.user_id, &id, doc, b.done, snoozed).await.map_err(tl)?;
     Ok(json(&json!({ "id": id, "done": st.done_at.is_some(), "done_at": st.done_at, "snoozed_until": st.snoozed_until })))
 }
 
 pub async fn clear_state(State(state): State<AppState>, Caller(p): Caller, Path(id): Path<String>) -> V2Result<Response> {
-    item_doc(&state, &p, &id).await?;
+    let (_, id) = item_doc(&state, &p, &id).await?;
     store::clear_state(state.db(), p.user_id, &id).await.map_err(tl)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -290,7 +321,7 @@ pub async fn delete_reminder(State(state): State<AppState>, Caller(p): Caller, P
 }
 
 pub async fn config(State(state): State<AppState>, Caller(p): Caller) -> V2Result<Response> {
-    d2::require_view_documents(&p)?;
+    let caller = d2::require_view_documents(&p)?;
     d2::ensure(&state).await?;
     let all = store::custom_fields(state.db()).await.map_err(tl)?;
     let (kinds, warnings) = fields::resolve(&all, d2::setting(pl_timeline::SETTING_FIELDS).as_deref());
@@ -312,7 +343,14 @@ pub async fn config(State(state): State<AppState>, Caller(p): Caller) -> V2Resul
             })
         })
         .collect();
-    let stats = store::extraction_stats(state.db()).await.map_err(tl)?;
+    // PR-356: the counts cover every document of the instance, so they are only for callers who may see
+    // global statistics (like `/api/statistics/`); everyone else gets `null`.
+    let stats = if pl_authz::perms::has_global_statistics_permission(Some(caller)) {
+        Some(store::extraction_stats(state.db()).await.map_err(tl)?)
+    } else {
+        None
+    };
+    let running = refresh::backfill_running_any(state.db()).await.map_err(tl)?;
     Ok(json(&json!({
         "extract_dates": refresh::enabled(&d2::setting),
         "kinds": DateKind::ALL.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
@@ -321,7 +359,7 @@ pub async fn config(State(state): State<AppState>, Caller(p): Caller) -> V2Resul
         "amount_fields": kinds.amount.iter().filter_map(|i| u.get(i)).collect::<Vec<_>>(),
         "setting_warnings": warnings,
         "extraction": stats,
-        "backfill_running": refresh::backfill_running(),
+        "backfill_running": running,
     })))
 }
 
@@ -340,21 +378,46 @@ pub async fn backfill(State(state): State<AppState>, Caller(p): Caller, body: ax
     if !refresh::enabled(&d2::setting) {
         return Err(V2Error(DomainError::invalid(format!("Date extraction is disabled ({}).", pl_timeline::SETTING_EXTRACT))));
     }
-    if refresh::backfill_running() {
-        return Err(V2Error(DomainError::Conflict("A backfill is already running.".into())));
-    }
     d2::ensure(&state).await?;
     let force = if body.iter().all(u8::is_ascii_whitespace) {
         false
     } else {
         serde_json::from_slice::<BackfillBody>(&body).map_err(|e| V2Error(DomainError::invalid(format!("Invalid JSON: {e}"))))?.force
     };
+    // Take the cluster-wide advisory lock *before* answering: of two concurrent calls (in this or another
+    // process) exactly one gets 202 "started", the other 409; the spawned task owns the lock.
+    let Some(lock) = refresh::try_lock_backfill(state.db()).await.map_err(tl)? else {
+        return Err(V2Error(DomainError::Conflict("A backfill is already running.".into())));
+    };
     let pool = state.db().clone();
     tokio::spawn(async move {
         let dp = DateParse::from_lookup(d2::setting);
-        if let Err(e) = refresh::backfill(&pool, &dp, force).await {
+        if let Err(e) = refresh::backfill_locked(&pool, &dp, force, lock).await {
             tracing::error!(target: "paperrust.timeline", error = %e, "timeline backfill failed");
         }
     });
     Ok(json_with_rev(StatusCode::ACCEPTED, &json!({ "started": true }), None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-358: equivalent spellings of an entry id lead to the id the timeline produces.
+    #[test]
+    fn item_ids_are_canonical() {
+        let canonical = "8a3c1e52-4a0e-4b8e-9d3e-0c2f6e3b9a11.due.20270131";
+        for spelling in [
+            canonical,
+            "8A3C1E52-4A0E-4B8E-9D3E-0C2F6E3B9A11.due.20270131",
+            "8a3c1e524a0e4b8e9d3e0c2f6e3b9a11.due.20270131",
+            "{8a3c1e52-4a0e-4b8e-9d3e-0c2f6e3b9a11}.due.20270131",
+            "urn:uuid:8a3c1e52-4a0e-4b8e-9d3e-0c2f6e3b9a11.due.20270131",
+        ] {
+            assert_eq!(canonical_item_id(spelling).map(|c| c.1).as_deref(), Some(canonical), "{spelling}");
+        }
+        assert!(canonical_item_id("8a3c1e52-4a0e-4b8e-9d3e-0c2f6e3b9a11.nonsense.20270131").is_none());
+        assert!(canonical_item_id("8a3c1e52-4a0e-4b8e-9d3e-0c2f6e3b9a11.due.20271340").is_none());
+        assert!(canonical_item_id("x").is_none());
+    }
 }

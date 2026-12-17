@@ -25,9 +25,24 @@
 #       docker compose up -d db
 #       docker compose run --rm webserver paperrust migrate --from "postgres://paperless:paperless@db:5432/paperless"
 #     (Anleitung in einfachen Worten: docs/user/umstieg.md)
-#  6. Zurück: Image wieder auf ghcr.io/paperless-ngx/paperless-ngx:3.4.2 setzen (war die Version älter:
-#     Sicherung aus Schritt 1 bzw. die Server-Kopie *_vor_umstieg_* zurückholen), broker/tika/
-#     gotenberg aus der alten Datei wieder aufnehmen, up -d. Die paperrust_*-Tabellen stören nicht.
+#  6. Going back to paperless-ngx: NEVER just switch the image back on this database. The first
+#     PaperRust `migrate` changes the schema (it drops the django-treenode columns of documents_tag,
+#     migration pl_objects.0001_paperrust_tag_adjacency); no paperless-ngx version, 3.4.2 included,
+#     can open that database afterwards. This holds for every supported starting version (3.0.0-3.4.2).
+#     Choose one way:
+#       a) Restore the backup (everything added or changed in PaperRust since the switch is lost):
+#          docker compose down, start only the database (docker compose up -d db), restore the dump from step 1
+#            docker compose exec -T db pg_restore -U paperless -d paperless --clean --if-exists < paperless-vorher.pgdump
+#          or point PAPERLESS_DBNAME at the server-side copy *_vor_umstieg_* made by `paperrust migrate
+#          --from`, restore the data/ and media/ volumes saved in step 1 as well, put the previous
+#          docker-compose.yml back (same paperless-ngx version as before the switch, with
+#          broker/tika/gotenberg) and run up -d.
+#       b) Keep the changes made in PaperRust: while PaperRust is still running
+#            docker compose exec webserver document_exporter ../export
+#          (writes the paperless-ngx 3.4.2 export format), then set up an EMPTY paperless-ngx 3.4.2
+#          (new database and new data/media volumes) and run document_importer ../export there.
+#          PaperRust-only data (paperrust_* tables) is not part of the export.
+#     Details: docs/user/umstieg.md ("Zurück zu paperless-ngx"), docs/user/migration.md#back
 #
 # Gleich bleiben MÜSSEN: PAPERLESS_SECRET_KEY, PAPERLESS_DB*, PAPERLESS_FILENAME_FORMAT, Volumes.
 # Was sich bemerkbar ändert (kein PDF-Abbild für Office, keine Bildbereinigung bei OCR, eigener

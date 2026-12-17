@@ -15,10 +15,10 @@ use pl_core::AppState;
 use pl_core::sqlbind::SqlxBinder;
 use sea_query::{Alias, Expr, PostgresQueryBuilder, Query, SelectStatement};
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 use crate::authz::{
-    apply_set_permissions, check_object_perm, grantees, parse_owner, parse_set_permissions, require_model_perm, user_can_change, visible,
+    apply_set_permissions_in, check_object_perm, grantees, parse_owner, parse_set_permissions, require_model_perm, user_can_change, visible,
 };
 use crate::fields::{
     CharOpts, ChoiceOpts, Errors, F, IntOpts, bool_field, char_field, choice_int, choice_str, int_field, json_field, parse_bool, py_str,
@@ -290,7 +290,7 @@ async fn get_object(db: &PgPool, ctx: &Ctx, _method: &Method, pk: &str) -> ApiRe
     select_columns(&mut q);
     q.and_where(Expr::cust_with_values("sv.id = $1", [id]));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_optional(db).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_optional(db).await?;
     let Some(row) = row else {
         return Err(ApiError::not_found(LABEL));
     };
@@ -305,7 +305,7 @@ async fn reload(db: &PgPool, id: i64) -> ApiResult<View> {
     select_columns(&mut q);
     q.and_where(Expr::cust_with_values("sv.id = $1", [id]));
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(&sql, values).fetch_one(db).await?;
+    let row = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
     Ok(from_row(&row)?)
 }
 
@@ -323,7 +323,7 @@ async fn list_inner(db: &PgPool, ctx: &Ctx) -> ApiResult<Response> {
     let mut cq = q.clone();
     cq.expr(Expr::cust("COUNT(*)::int8"));
     let (sql, values) = cq.build_sqlx(PostgresQueryBuilder);
-    let count: i64 = sqlx::query_scalar_with(&sql, values).fetch_one(db).await?;
+    let count: i64 = sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(db).await?;
 
     match ordering_terms(ctx, &["name"]) {
         Some(t) => apply_ordering(&mut q, &t, |n| format!("sv.{n}")),
@@ -336,14 +336,14 @@ async fn list_inner(db: &PgPool, ctx: &Ctx) -> ApiResult<Response> {
         let mut iq = q.clone();
         iq.expr(Expr::cust("sv.id::int8"));
         let (sql, values) = iq.build_sqlx(PostgresQueryBuilder);
-        Some(sqlx::query_scalar_with::<_, i64, _>(&sql, values).fetch_all(db).await?)
+        Some(sqlx::query_scalar_with::<_, i64, _>(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?)
     } else {
         None
     };
     select_columns(&mut q);
     q.limit(page.page_size).offset(page.offset());
     let (sql, values) = q.build_sqlx(PostgresQueryBuilder);
-    let rows = sqlx::query_with(&sql, values).fetch_all(db).await?;
+    let rows = sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).fetch_all(db).await?;
     let views: Vec<View> = rows.iter().map(from_row).collect::<Result<_, _>>()?;
     let ids: Vec<i64> = views.iter().map(|v| v.id).collect();
     let sc = ser_ctx(db, ctx, &ids).await?;
@@ -594,8 +594,12 @@ async fn validate(db: &PgPool, ctx: &Ctx, mut data: Map<String, Value>, partial:
     Ok(attrs)
 }
 
-/// `OwnedObjectSerializer.validate_unique_together`
-async fn unique_violation(db: &PgPool, name: &str, owner: Option<i64>, exclude: Option<i64>) -> ApiResult<bool> {
+/// `OwnedObjectSerializer.validate_unique_together`. Runs in the write transaction after a
+/// transaction-scoped advisory lock on (owner, name): the table has no unique constraint, so the
+/// lock is what keeps two parallel requests from both passing the check (audit PR-142).
+async fn unique_violation(conn: &mut PgConnection, name: &str, owner: Option<i64>, exclude: Option<i64>) -> ApiResult<bool> {
+    let key = format!("paperrust.savedview:{}:{name}", owner.map(|o| o.to_string()).unwrap_or_default());
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(&key).execute(&mut *conn).await?;
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM documents_savedview WHERE name = $1 \
          AND owner_id IS NOT DISTINCT FROM $2::int8 AND id <> $3::int8)",
@@ -603,7 +607,7 @@ async fn unique_violation(db: &PgPool, name: &str, owner: Option<i64>, exclude: 
     .bind(name)
     .bind(owner)
     .bind(exclude.unwrap_or(-1))
-    .fetch_one(db)
+    .fetch_one(&mut *conn)
     .await?)
 }
 
@@ -611,7 +615,7 @@ fn unique_error() -> ApiError {
     ApiError::bad_request(json!({"error": "Object violates owner / name unique constraint"}))
 }
 
-async fn insert_rules(db: &PgPool, view_id: i64, rules: &[(i64, Option<String>)]) -> ApiResult<()> {
+async fn insert_rules(conn: &mut PgConnection, view_id: i64, rules: &[(i64, Option<String>)]) -> ApiResult<()> {
     for (rt, v) in rules {
         sqlx::query(
             "INSERT INTO documents_savedviewfilterrule (rule_type, value, saved_view_id) \
@@ -620,28 +624,56 @@ async fn insert_rules(db: &PgPool, view_id: i64, rules: &[(i64, Option<String>)]
         .bind(*rt as i16)
         .bind(v)
         .bind(view_id)
-        .execute(db)
+        .execute(&mut *conn)
         .await?;
     }
     Ok(())
 }
 
-/// `_update_legacy_visibility_preferences`
-async fn update_legacy(db: &PgPool, uid: i64, view_id: i64, dash: Option<bool>, side: Option<bool>) -> ApiResult<()> {
-    if dash.is_none() && side.is_none() {
-        return Ok(());
+/// Ids in one of the legacy visibility lists (list, string or dict, as upstream reads them).
+/// `None` = a value upstream fails on.
+fn visible_ids(v: Option<&Value>) -> Option<BTreeSet<i64>> {
+    let mut s = BTreeSet::new();
+    match v {
+        None => {}
+        Some(Value::Array(a)) => {
+            for x in a {
+                // int(raw) for str(raw).isdigit()
+                let st = py_str(x);
+                if !st.is_empty()
+                    && st.chars().all(|c| c.is_ascii_digit())
+                    && let Ok(n) = st.parse::<i64>()
+                {
+                    s.insert(n);
+                }
+            }
+        }
+        Some(Value::String(st)) => {
+            for c in st.chars() {
+                if let Some(d) = c.to_digit(10) {
+                    s.insert(d as i64);
+                }
+            }
+        }
+        Some(Value::Object(m)) => {
+            for k in m.keys() {
+                if !k.is_empty()
+                    && k.chars().all(|c| c.is_ascii_digit())
+                    && let Ok(n) = k.parse::<i64>()
+                {
+                    s.insert(n);
+                }
+            }
+        }
+        Some(_) => return None,
     }
-    sqlx::query(
-        "INSERT INTO documents_uisettings (settings, user_id) \
-         SELECT '{}'::jsonb, $1::int8 WHERE NOT EXISTS \
-         (SELECT 1 FROM documents_uisettings WHERE user_id = $1::int8)",
-    )
-    .bind(uid)
-    .execute(db)
-    .await?;
-    let cur: Option<sqlx::types::Json<Value>> =
-        sqlx::query_scalar("SELECT settings FROM documents_uisettings WHERE user_id = $1::int8").bind(uid).fetch_one(db).await?;
-    let mut settings = match cur.map(|j| j.0) {
+    Some(s)
+}
+
+/// The settings value with `view_id` added to / removed from the two visibility lists; every
+/// other key is passed through unchanged. `None` = a list upstream fails on.
+fn apply_visibility(current: Option<Value>, view_id: i64, dash: Option<bool>, side: Option<bool>) -> Option<Value> {
+    let mut settings = match current {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
@@ -649,66 +681,49 @@ async fn update_legacy(db: &PgPool, uid: i64, view_id: i64, dash: Option<bool>, 
         Some(Value::Object(m)) => m.clone(),
         _ => Map::new(),
     };
-    let ids = |v: Option<&Value>| -> ApiResult<BTreeSet<i64>> {
-        let mut s = BTreeSet::new();
-        match v {
+    let mut d = visible_ids(svs.get("dashboard_views_visible_ids"))?;
+    let mut s = visible_ids(svs.get("sidebar_views_visible_ids"))?;
+    for (set, flag) in [(&mut d, dash), (&mut s, side)] {
+        match flag {
+            Some(true) => {
+                set.insert(view_id);
+            }
+            Some(false) => {
+                set.remove(&view_id);
+            }
             None => {}
-            Some(Value::Array(a)) => {
-                for x in a {
-                    // int(raw) for str(raw).isdigit()
-                    let st = py_str(x);
-                    if !st.is_empty()
-                        && st.chars().all(|c| c.is_ascii_digit())
-                        && let Ok(n) = st.parse::<i64>()
-                    {
-                        s.insert(n);
-                    }
-                }
-            }
-            Some(Value::String(st)) => {
-                for c in st.chars() {
-                    if let Some(d) = c.to_digit(10) {
-                        s.insert(d as i64);
-                    }
-                }
-            }
-            Some(Value::Object(m)) => {
-                for k in m.keys() {
-                    if !k.is_empty()
-                        && k.chars().all(|c| c.is_ascii_digit())
-                        && let Ok(n) = k.parse::<i64>()
-                    {
-                        s.insert(n);
-                    }
-                }
-            }
-            Some(_) => return Err(ApiError::ServerError),
-        }
-        Ok(s)
-    };
-    let mut d = ids(svs.get("dashboard_views_visible_ids"))?;
-    let mut s = ids(svs.get("sidebar_views_visible_ids"))?;
-    if let Some(b) = dash {
-        if b {
-            d.insert(view_id);
-        } else {
-            d.remove(&view_id);
-        }
-    }
-    if let Some(b) = side {
-        if b {
-            s.insert(view_id);
-        } else {
-            s.remove(&view_id);
         }
     }
     svs.insert("dashboard_views_visible_ids".into(), Value::Array(d.into_iter().map(Value::from).collect()));
     svs.insert("sidebar_views_visible_ids".into(), Value::Array(s.into_iter().map(Value::from).collect()));
     settings.insert("saved_views".into(), Value::Object(svs));
-    sqlx::query("UPDATE documents_uisettings SET settings = $1 WHERE user_id = $2::int8")
-        .bind(sqlx::types::Json(Value::Object(settings)))
+    Some(Value::Object(settings))
+}
+
+/// `_update_legacy_visibility_preferences`. Audit PR-145: runs in the caller's transaction; the
+/// first row is created idempotently (`ON CONFLICT` on the unique `user_id`) and the settings are
+/// read under the row lock (`FOR UPDATE`), so the value written back is based on the latest
+/// committed one and a parallel change of other settings is not overwritten with a stale copy.
+async fn update_legacy(conn: &mut PgConnection, uid: i64, view_id: i64, dash: Option<bool>, side: Option<bool>) -> ApiResult<()> {
+    if dash.is_none() && side.is_none() {
+        return Ok(());
+    }
+    sqlx::query("INSERT INTO documents_uisettings (settings, user_id) VALUES ('{}'::jsonb, $1::int8) ON CONFLICT (user_id) DO NOTHING")
         .bind(uid)
-        .execute(db)
+        .execute(&mut *conn)
+        .await?;
+    let cur: Option<sqlx::types::Json<Value>> =
+        sqlx::query_scalar("SELECT settings FROM documents_uisettings WHERE user_id = $1::int8 FOR UPDATE")
+            .bind(uid)
+            .fetch_one(&mut *conn)
+            .await?;
+    let Some(settings) = apply_visibility(cur.map(|j| j.0), view_id, dash, side) else {
+        return Err(ApiError::ServerError);
+    };
+    sqlx::query("UPDATE documents_uisettings SET settings = $1 WHERE user_id = $2::int8")
+        .bind(sqlx::types::Json(settings))
+        .bind(uid)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }
@@ -734,7 +749,10 @@ async fn create_inner(db: &PgPool, ctx: &Ctx, body: &[u8]) -> ApiResult<Response
         return Err(ApiError::ServerError);
     };
     let owner = if owner_in_request { attrs.owner.unwrap_or(None) } else { Some(ctx.user.id) };
-    if unique_violation(db, &name, owner, None).await? {
+    // Audit PR-142: uniqueness check, view, permissions, rules and the visibility lists are one
+    // transaction; any error (or a dropped request) rolls all of it back.
+    let mut tx = db.begin().await?;
+    if unique_violation(&mut tx, &name, owner, None).await? {
         return Err(unique_error());
     }
     let mut cols = vec![a("name"), a("icon"), a("sort_reverse"), a("owner_id")];
@@ -755,14 +773,15 @@ async fn create_inner(db: &PgPool, ctx: &Ctx, body: &[u8]) -> ApiResult<Response
     let mut iq = Query::insert();
     iq.into_table(a("documents_savedview")).columns(cols).values_panic(vals).returning(Query::returning().expr(Expr::cust("id::int8")));
     let (sql, values) = iq.build_sqlx(PostgresQueryBuilder);
-    let id: i64 = sqlx::query_scalar_with(&sql, values).fetch_one(db).await?;
+    let id: i64 = sqlx::query_scalar_with(sqlx::AssertSqlSafe(&*sql), values).fetch_one(&mut *tx).await?;
     if let Some(spec) = &attrs.set_permissions {
-        apply_set_permissions(db, &OM, id, spec).await?;
+        apply_set_permissions_in(&mut tx, &OM, id, spec).await?;
     }
     if let Some(rules) = &attrs.filter_rules {
-        insert_rules(db, id, rules).await?;
+        insert_rules(&mut tx, id, rules).await?;
     }
-    update_legacy(db, ctx.user.id, id, attrs.show_on_dashboard, attrs.show_in_sidebar).await?;
+    update_legacy(&mut tx, ctx.user.id, id, attrs.show_on_dashboard, attrs.show_in_sidebar).await?;
+    tx.commit().await?;
     let v = reload(db, id).await?;
     Ok(json_response(StatusCode::CREATED, &single_json(db, ctx, &v).await?))
 }
@@ -792,12 +811,16 @@ async fn update_inner(db: &PgPool, ctx: &Ctx, pk: &str, body: &[u8], partial: bo
     if (owner_changes || attrs.set_permissions.is_some()) && !(ctx.user.is_superuser || is_owner || is_unowned) {
         return Err(ApiError::insufficient());
     }
+    // Audit PR-142: one transaction for permissions, uniqueness check, view, rules and the
+    // visibility lists. The order is upstream's (permissions before the check); a rejected check
+    // now rolls the permissions back instead of leaving them applied.
+    let mut tx = db.begin().await?;
     if let Some(spec) = &attrs.set_permissions {
-        apply_set_permissions(db, &OM, inst.id, spec).await?;
+        apply_set_permissions_in(&mut tx, &OM, inst.id, spec).await?;
     }
     if let Some(owner) = attrs.owner {
         let name = attrs.name.clone().unwrap_or_else(|| inst.name.clone());
-        if unique_violation(db, &name, owner, Some(inst.id)).await? {
+        if unique_violation(&mut tx, &name, owner, Some(inst.id)).await? {
             return Err(unique_error());
         }
     }
@@ -839,13 +862,14 @@ async fn update_inner(db: &PgPool, ctx: &Ctx, pk: &str, body: &[u8], partial: bo
     if any {
         uq.and_where(Expr::col(a("id")).eq(inst.id));
         let (sql, values) = uq.build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(&sql, values).execute(db).await?;
+        sqlx::query_with(sqlx::AssertSqlSafe(&*sql), values).execute(&mut *tx).await?;
     }
     if let Some(rules) = &attrs.filter_rules {
-        sqlx::query("DELETE FROM documents_savedviewfilterrule WHERE saved_view_id = $1::int8").bind(inst.id).execute(db).await?;
-        insert_rules(db, inst.id, rules).await?;
+        sqlx::query("DELETE FROM documents_savedviewfilterrule WHERE saved_view_id = $1::int8").bind(inst.id).execute(&mut *tx).await?;
+        insert_rules(&mut tx, inst.id, rules).await?;
     }
-    update_legacy(db, ctx.user.id, inst.id, attrs.show_on_dashboard, attrs.show_in_sidebar).await?;
+    update_legacy(&mut tx, ctx.user.id, inst.id, attrs.show_on_dashboard, attrs.show_in_sidebar).await?;
+    tx.commit().await?;
     let v = reload(db, inst.id).await?;
     Ok(json_response(StatusCode::OK, &single_json(db, ctx, &v).await?))
 }
@@ -893,6 +917,32 @@ mod tests {
                 "3": {"non_field_errors": ["Invalid data. Expected a dictionary, but got int."]}
             }))
         );
+    }
+
+    /// Audit PR-145: only the two visibility lists change; other settings (also inside
+    /// `saved_views`) pass through, so the value written under the row lock loses nothing.
+    #[test]
+    fn visibility_update_keeps_other_settings() {
+        let cur = json!({
+            "language": "de",
+            "dark_mode": {"enabled": true},
+            "saved_views": {"warn_on_unsaved_change": false, "dashboard_views_visible_ids": [1, "2", "x"], "sidebar_views_visible_ids": [1]}
+        });
+        let out = apply_visibility(Some(cur), 7, Some(true), Some(false)).unwrap();
+        assert_eq!(
+            out,
+            json!({
+                "language": "de",
+                "dark_mode": {"enabled": true},
+                "saved_views": {"warn_on_unsaved_change": false, "dashboard_views_visible_ids": [1, 2, 7], "sidebar_views_visible_ids": [1]}
+            })
+        );
+        let out = apply_visibility(Some(out), 1, None, Some(false)).unwrap();
+        assert_eq!(out["saved_views"]["sidebar_views_visible_ids"], json!([]));
+        assert_eq!(out["saved_views"]["dashboard_views_visible_ids"], json!([1, 2, 7]));
+        assert_eq!(apply_visibility(None, 3, Some(true), None).unwrap()["saved_views"]["dashboard_views_visible_ids"], json!([3]));
+        // a value upstream fails on
+        assert!(apply_visibility(Some(json!({"saved_views": {"dashboard_views_visible_ids": 5}})), 3, Some(true), None).is_none());
     }
 
     #[test]

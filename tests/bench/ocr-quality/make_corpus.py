@@ -582,6 +582,43 @@ def verify_no_text(path: Path) -> list[str]:
 
 # ------------------------------------------------------------------------------------------------
 
+MARKER = ".paperrust-ocr-corpus"
+CORPUS_SUFFIXES = (".png", ".jpg", ".pdf", ".gt.txt")
+
+
+def corpus_owned(out: Path) -> bool:
+    """True if `out` may be emptied: empty, marked by this tool, or a corpus of an earlier version.
+
+    An earlier corpus (written before the marker existed) is recognised by its content only: a
+    manifest.json plus nothing but flat corpus files. Any sub-directory or foreign file makes the
+    directory foreign.
+    """
+    entries = list(out.iterdir())
+    if not entries or (out / MARKER).is_file():
+        return True
+    if not (out / "manifest.json").is_file():
+        return False
+    return all(e.is_file() and not e.is_symlink() and (e.name == "manifest.json" or e.name.endswith(CORPUS_SUFFIXES))
+               for e in entries)
+
+
+def prepare_outdir(out: Path) -> None:
+    """Empties a corpus directory of this tool; refuses a directory it does not own (nothing is deleted)."""
+    if out.is_symlink() or (out.exists() and not out.is_dir()):
+        raise SystemExit(f"{out}: not a plain directory - refusing")
+    if out.exists():
+        if not corpus_owned(out):
+            raise SystemExit(f"{out} is not empty and was not created by make_corpus.py ({MARKER} missing) - "
+                             "choose another output directory; nothing was deleted")
+        for e in out.iterdir():
+            if e.is_dir() and not e.is_symlink():
+                shutil.rmtree(e)
+            else:
+                e.unlink()
+    else:
+        out.mkdir(parents=True)
+    (out / MARKER).write_text("managed by tests/bench/ocr-quality/make_corpus.py - emptied on every run\n", encoding="utf-8")
+
 
 def main() -> None:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -590,9 +627,7 @@ def main() -> None:
         seed = int(sys.argv[sys.argv.index("--seed") + 1])
         args = [a for a in args if a != str(seed)]
     out = Path(args[0]) if args else REPO / "results/bench/ocr-quality/corpus"
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
+    prepare_outdir(out)
     rng = np.random.default_rng(seed)
     images: list[dict] = []
     pdfs: list[dict] = []
