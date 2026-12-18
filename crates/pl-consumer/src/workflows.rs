@@ -1446,7 +1446,14 @@ pub(crate) async fn apply_simple_action(
     match action.action_type {
         ACTION_ASSIGNMENT => {
             if !action.assign_tags.is_empty() {
-                docops::add_nested_tags(conn, audit, &fresh(), &action.assign_tags).await?;
+                let mut attempt = 1;
+                loop {
+                    match docops::add_nested_tags(conn, audit, &fresh(), &action.assign_tags).await {
+                        Ok(_) => break,
+                        Err(e) if retry_tag_write(&e, &mut attempt).await => {}
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             if let Some(c) = action.assign_correspondent {
                 doc.row.correspondent_id = Some(c);
@@ -1463,7 +1470,14 @@ pub(crate) async fn apply_simple_action(
         }
         ACTION_REMOVAL => {
             if action.remove_all_tags {
-                docops::clear_tags(conn, audit, &fresh()).await?;
+                let mut attempt = 1;
+                loop {
+                    match docops::clear_tags(conn, audit, &fresh()).await {
+                        Ok(()) => break,
+                        Err(e) if retry_tag_write(&e, &mut attempt).await => {}
+                        Err(e) => return Err(e),
+                    }
+                }
             } else {
                 let mut remove = Vec::new();
                 for t in &action.remove_tags {
@@ -1473,7 +1487,14 @@ pub(crate) async fn apply_simple_action(
                 remove.sort_unstable();
                 remove.dedup();
                 if !remove.is_empty() {
-                    docops::remove_tags(conn, audit, &fresh(), &remove).await?;
+                    let mut attempt = 1;
+                    loop {
+                        match docops::remove_tags(conn, audit, &fresh(), &remove).await {
+                            Ok(()) => break,
+                            Err(e) if retry_tag_write(&e, &mut attempt).await => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
             }
             let r = &mut doc.row;
@@ -1493,6 +1514,22 @@ pub(crate) async fn apply_simple_action(
         _ => {}
     }
     Ok(())
+}
+
+/// Retry decision for a tag write of the bundled follow-up (stress run 2026-12-17: the tag INSERT of a
+/// "document updated" workflow was chosen as deadlock victim against a concurrent bulk_edit
+/// `modify_tags`, and the whole `bulk_update_documents` task failed). The bundled path runs in
+/// autocommit and the tag INSERT/DELETE is the first write of `add_nested_tags`/`remove_tags`/
+/// `clear_tags`; an aborted statement wrote nothing, so the call is repeated as a whole (it reads
+/// the current tags again). `true` = wait done, try again.
+async fn retry_tag_write(e: &sqlx::Error, attempt: &mut u32) -> bool {
+    if !db::is_retryable(e) || *attempt >= db::MAX_ATTEMPTS {
+        return false;
+    }
+    tracing::warn!(target: "paperless.tasks", attempt = *attempt, "workflow tag change retried after {e}");
+    tokio::time::sleep(db::retry_backoff(*attempt)).await;
+    *attempt += 1;
+    true
 }
 
 /// `apply_removal_to_document`.
@@ -1622,5 +1659,53 @@ mod tests {
         let a = ActionDef { assign_custom_fields_values: Some(serde_json::json!({"3": "x"})), ..Default::default() };
         assert_eq!(a.cf_value(3), Value::from("x"));
         assert_eq!(a.cf_value(4), Value::Null);
+    }
+    /// Database error with a given SQLSTATE (sqlx has no public constructor).
+    #[derive(Debug)]
+    struct FakeDbError(&'static str);
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "fake database error {}", self.0)
+        }
+    }
+    impl std::error::Error for FakeDbError {}
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            "deadlock detected"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    /// Stress run 2026-12-17 (bulk_update_documents failed with a deadlock on the workflow tag
+    /// INSERT): deadlocks and serialization failures of a tag write are retried up to
+    /// `db::MAX_ATTEMPTS` attempts in total, any other error is not.
+    #[tokio::test]
+    async fn tag_write_retries_deadlock_only() {
+        let deadlock = sqlx::Error::Database(Box::new(FakeDbError("40P01")));
+        let serial = sqlx::Error::Database(Box::new(FakeDbError("40001")));
+        let unique = sqlx::Error::Database(Box::new(FakeDbError("23505")));
+        let mut attempt = 1;
+        assert!(retry_tag_write(&deadlock, &mut attempt).await);
+        assert!(retry_tag_write(&serial, &mut attempt).await);
+        assert_eq!(attempt, db::MAX_ATTEMPTS);
+        assert!(!retry_tag_write(&deadlock, &mut attempt).await, "gives up after MAX_ATTEMPTS");
+        let mut attempt = 1;
+        assert!(!retry_tag_write(&unique, &mut attempt).await);
+        assert!(!retry_tag_write(&sqlx::Error::RowNotFound, &mut attempt).await);
+        assert_eq!(attempt, 1);
     }
 }

@@ -1155,6 +1155,15 @@ def s7_consistency(api, env, a, fac, full_files=False):
                     f"AND date_created > to_timestamp({env.t_start})")
         if t:
             REC.finding("queue", f"{len(t)} fehlgeschlagene Aufgaben ohne Grund", examples=t[:5])
+        # Run 2026-12-17: a bulk_update task failed with a deadlock (error text present) and was not
+        # reported. Expected failures are only consume tasks of the deliberately broken test files;
+        # every other failed task and every database error (OperationalError) is a finding.
+        t = env.sql("SELECT task_id, task_type, left(result_data->>'error_message', 160) FROM documents_paperlesstask "
+                    "WHERE lower(status) = 'failure' AND (task_type <> 'consume_file' "
+                    "OR result_data->>'error_type' = 'OperationalError') "
+                    f"AND date_created > to_timestamp({env.t_start})")
+        if t:
+            REC.finding("queue", f"{len(t)} Aufgaben mit Datenbank- oder unerwartetem Fehler", examples=t[:5])
         # Counter caches (trigger-maintained) against real count
         cnt = env.sql("SELECT count(*) FROM documents_document WHERE deleted_at IS NULL")
         res["db_live_documents"] = int(cnt[0][0]) if cnt else None
