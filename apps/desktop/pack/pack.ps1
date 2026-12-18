@@ -129,7 +129,15 @@ function Get-Pinned([string]$Name, [string]$Url, [string]$Sha256, [long]$Size) {
     }
     Write-Host ("    lade {0} ({1:N1} MB)" -f $Url, ($Size / 1MB))
     $part = "$file.part"
-    Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $part
+    # Retry: CDN hiccups (e.g. HTTP 618 from GitHub release downloads) must not fail a whole package build.
+    for ($try = 1; ; $try++) {
+        try { Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $part; break }
+        catch {
+            if ($try -ge 4) { throw }
+            Write-Warning ("{0}: download attempt {1} failed ({2}) - retrying" -f $Name, $try, $_.Exception.Message)
+            Start-Sleep -Seconds (15 * $try)
+        }
+    }
     $got = (Get-FileHash -Algorithm SHA256 $part).Hash.ToLowerInvariant()
     if ($got -ne $Sha256) {
         Remove-Item -Force $part

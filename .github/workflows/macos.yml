@@ -77,7 +77,8 @@ jobs:
     name: Desktop package macOS ${{ matrix.arch }} (unsigned)
     needs: frontend-dist
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    # macos-15-intel runners are slow: a cold release build of pl-server can exceed 3 h.
+    timeout-minutes: 330
     # Intel is a best-effort extra: its failure does not fail the workflow.
     continue-on-error: ${{ matrix.arch == 'x86_64' }}
     strategy:
