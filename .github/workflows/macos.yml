@@ -117,7 +117,12 @@ jobs:
             apps/desktop-shell -> ../../target
       - name: Tesseract (Homebrew, bundled into the package)
         run: |
-          brew install tesseract
+          if ! brew install tesseract; then
+            # macos-15-intel ships python.org files in /usr/local/bin (e.g. idle3.15); a python@3.x
+            # dependency Homebrew builds there then fails `brew link`. Overwrite those links, retry once.
+            for f in $(brew list --formula | grep '^python@'); do brew link --overwrite "$f" || true; done
+            brew install tesseract
+          fi
           tesseract --version
           otool -L "$(brew --prefix tesseract)/lib/libtesseract.5.dylib"
       - uses: actions/download-artifact@v8
