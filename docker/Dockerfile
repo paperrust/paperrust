@@ -141,6 +141,8 @@ WORKDIR /build
 # Nur, was der Build braucht (Änderungen an Doku/Frontend bauen Rust nicht neu).
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+# sea-query-binder ported to sqlx 0.9 ([patch.crates-io] in Cargo.toml)
+COPY vendor vendor
 COPY apps/desktop apps/desktop
 COPY docs/design/assets docs/design/assets
 # Benutzer-Doku: in paperrust eingebaut (pl-server docs.rs, /rs/docs/)
