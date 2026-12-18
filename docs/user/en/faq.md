@@ -106,7 +106,7 @@ separate worker) there is a shared cache in PostgreSQL: `PAPERRUST_CACHE=postgre
 
 ## Is there a Docker image?
 
-Yes: `ghcr.io/paperrust/paperrust` for amd64 and arm64; the tag is the version (e.g. `0.1.3`). You
+Yes: `ghcr.io/paperrust/paperrust` for amd64 and arm64; the tag is the version (e.g. `0.1.4`). You
 can also build it yourself from the repository (`docker/Dockerfile`). See
 [Installation → Docker](installation.md#docker).
 

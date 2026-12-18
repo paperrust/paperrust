@@ -184,14 +184,14 @@ paperless-ngx Celery workers are no longer needed afterwards and can be removed.
 ## Docker
 
 The container image is published: `ghcr.io/paperrust/paperrust` for `linux/amd64` and
-`linux/arm64`. The tag is the version (e.g. `0.1.3`; also the line `0.1` and `latest`). Which version
+`linux/arm64`. The tag is the version (e.g. `0.1.4`; also the line `0.1` and `latest`). Which version
 is the newest and what changed is in the release notes
-([0.1.3](../../RELEASE-NOTES-0.1.3.en.md)). Pin a fixed version tag for production.
+([0.1.4](../../RELEASE-NOTES-0.1.4.en.md)). Pin a fixed version tag for production.
 
 ```sh
 cd docker && mkdir -p consume export
 # first set PAPERRUST_SECRET_KEY (and optionally PAPERRUST_ADMIN_USER/PASSWORD) in docker-compose.env
-export PAPERRUST_IMAGE=ghcr.io/paperrust/paperrust:0.1.3
+export PAPERRUST_IMAGE=ghcr.io/paperrust/paperrust:0.1.4
 docker compose -f docker-compose.postgres.yml pull
 docker compose -f docker-compose.postgres.yml up -d      # PaperRust + PostgreSQL 17, port 8000
 ```
@@ -308,7 +308,7 @@ German):
 - **Consumption folder** on NAS shares: `PAPERRUST_CONSUMER_POLLING_INTERVAL=10` (set in the templates),
   because network shares often do not report changes.
 - The templates use the published image `ghcr.io/paperrust/paperrust:latest`. To stay on a fixed
-  version, set the tag to that version (e.g. `:0.1.3`).
+  version, set the tag to that version (e.g. `:0.1.4`).
 
 **Updating on a NAS:** like paperless-ngx, the UI shows a notice when a newer PaperRust version
 exists (`/api/remote_version/` asks the PaperRust releases; disable with

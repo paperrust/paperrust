@@ -34,7 +34,7 @@ Built on FreeBSD 14.4; the packages run on 14.4 and newer 14.x (pkg ABI `FreeBSD
 ### 1. Package
 
 ```sh
-pkg add ./paperrust-0.1.3.pkg
+pkg add ./paperrust-0.1.4.pkg
 ```
 
 `pkg add` pulls the dependencies from the FreeBSD repository: `tesseract` (with `tesseract-data`,
@@ -45,7 +45,7 @@ Without the package (tarball):
 
 ```sh
 pkg install tesseract pdfium liberation-fonts-ttf ca_root_nss
-tar -xzf PaperRust-0.1.3-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
+tar -xzf PaperRust-0.1.4-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
 pw groupadd paperrust
 pw useradd paperrust -g paperrust -d /var/db/paperrust -s /usr/sbin/nologin -c PaperRust
 install -d -o paperrust -g paperrust -m 0750 /var/db/paperrust /var/log/paperrust

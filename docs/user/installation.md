@@ -188,14 +188,14 @@ paperless-ngx werden danach nicht mehr gebraucht und können weg.
 ## Docker
 
 Das Container-Image ist veröffentlicht: `ghcr.io/paperrust/paperrust` für `linux/amd64` und
-`linux/arm64`. Der Tag ist die Version (z. B. `0.1.3`; dazu die Reihe `0.1` und `latest`). Welche
+`linux/arm64`. Der Tag ist die Version (z. B. `0.1.4`; dazu die Reihe `0.1` und `latest`). Welche
 Version die neueste ist und was sich geändert hat, steht in den Release-Notizen
-([0.1.3](../RELEASE-NOTES-0.1.3.md)). Für den Betrieb einen festen Versions-Tag eintragen.
+([0.1.4](../RELEASE-NOTES-0.1.4.md)). Für den Betrieb einen festen Versions-Tag eintragen.
 
 ```sh
 cd docker && mkdir -p consume export
 # zuerst PAPERRUST_SECRET_KEY (und auf Wunsch PAPERRUST_ADMIN_USER/PASSWORD) in docker-compose.env setzen
-export PAPERRUST_IMAGE=ghcr.io/paperrust/paperrust:0.1.3
+export PAPERRUST_IMAGE=ghcr.io/paperrust/paperrust:0.1.4
 docker compose -f docker-compose.postgres.yml pull
 docker compose -f docker-compose.postgres.yml up -d      # PaperRust + PostgreSQL 17, Port 8000
 ```
@@ -313,7 +313,7 @@ Fertige Vorlagen liegen unter `docker/nas/` (Anleitung je Gerät: `docker/nas/RE
 - **Eingangsordner** auf NAS-Freigaben: `PAPERRUST_CONSUMER_POLLING_INTERVAL=10` (in den Vorlagen gesetzt),
   weil Netzfreigaben Änderungen oft nicht melden.
 - Die Vorlagen verwenden das veröffentlichte Image `ghcr.io/paperrust/paperrust:latest`. Für einen
-  festen Stand den Tag auf die Version setzen (z. B. `:0.1.3`).
+  festen Stand den Tag auf die Version setzen (z. B. `:0.1.4`).
 
 **Aktualisieren auf dem NAS:** Die Oberfläche zeigt wie paperless-ngx einen Hinweis, wenn es eine
 neuere PaperRust-Version gibt (Abfrage der PaperRust-Releases über `/api/remote_version/`,

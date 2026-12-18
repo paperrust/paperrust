@@ -106,7 +106,7 @@ Prozesse (getrennter Worker) gibt es einen gemeinsamen Cache in PostgreSQL: `PAP
 
 ## Gibt es ein Docker-Image?
 
-Ja: `ghcr.io/paperrust/paperrust` für amd64 und arm64, der Tag ist die Version (z. B. `0.1.3`).
+Ja: `ghcr.io/paperrust/paperrust` für amd64 und arm64, der Tag ist die Version (z. B. `0.1.4`).
 Es lässt sich auch selbst aus dem Repository bauen (`docker/Dockerfile`). Siehe
 [Installation → Docker](installation.md#docker).
 

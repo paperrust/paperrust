@@ -19,7 +19,7 @@ Gotenberg. Apps and scripts written for paperless-ngx keep working.
 | Tag | Meaning |
 |---|---|
 | `latest` | Newest stable release |
-| `0.1`, `0.1.3`, ... | Release line / exact release (pin one of these in production) |
+| `0.1`, `0.1.4`, ... | Release line / exact release (pin one of these in production) |
 | `edge` | Manual development build, not for production |
 
 Platforms: `linux/amd64`, `linux/arm64`. The same image is also published as `ghcr.io/paperrust/paperrust`.

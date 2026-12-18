@@ -3305,7 +3305,7 @@ dependencies = [
 
 [[package]]
 name = "paperrust-desktop"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libc",
  "rand 0.8.8",
@@ -3654,7 +3654,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pl-accounts"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "pl-ai"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3716,7 +3716,7 @@ dependencies = [
 
 [[package]]
 name = "pl-api-v2"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "bytes",
@@ -3748,7 +3748,7 @@ dependencies = [
 
 [[package]]
 name = "pl-auth-api"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3775,7 +3775,7 @@ dependencies = [
 
 [[package]]
 name = "pl-authz"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "argon2",
  "axum",
@@ -3805,7 +3805,7 @@ dependencies = [
 
 [[package]]
 name = "pl-automation"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "chrono",
@@ -3832,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "pl-classifier"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -3847,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "pl-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aes",
  "axum",
@@ -3898,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "pl-consumer"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -3936,7 +3936,7 @@ dependencies = [
 
 [[package]]
 name = "pl-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3960,7 +3960,7 @@ dependencies = [
 
 [[package]]
 name = "pl-dbmigrate"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3983,7 +3983,7 @@ dependencies = [
 
 [[package]]
 name = "pl-docfilter"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "chrono",
@@ -4006,7 +4006,7 @@ dependencies = [
 
 [[package]]
 name = "pl-documents"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "chrono",
@@ -4036,7 +4036,7 @@ dependencies = [
 
 [[package]]
 name = "pl-documents-write"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4074,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "pl-domain"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4086,11 +4086,11 @@ dependencies = [
 
 [[package]]
 name = "pl-envlive"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "pl-fields-views"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "chrono",
@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "pl-files"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "bzip2",
@@ -4141,7 +4141,7 @@ dependencies = [
 
 [[package]]
 name = "pl-guard"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "age",
  "axum",
@@ -4176,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "pl-indexer"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4194,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "pl-labels"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "flate2",
@@ -4212,7 +4212,7 @@ dependencies = [
 
 [[package]]
 name = "pl-mail"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4251,7 +4251,7 @@ dependencies = [
 
 [[package]]
 name = "pl-matching"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "pl-objects"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "chrono",
@@ -4290,7 +4290,7 @@ dependencies = [
 
 [[package]]
 name = "pl-ocr"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "pl-parsers"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cfb 0.16.0",
  "chrono",
@@ -4337,7 +4337,7 @@ dependencies = [
 
 [[package]]
 name = "pl-pdfops"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -4358,7 +4358,7 @@ dependencies = [
 
 [[package]]
 name = "pl-pdftools"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "craft-heif",
  "image",
@@ -4386,7 +4386,7 @@ dependencies = [
 
 [[package]]
 name = "pl-ppocr"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "image",
  "ort",
@@ -4398,7 +4398,7 @@ dependencies = [
 
 [[package]]
 name = "pl-queue"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "pl-scan"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4457,7 +4457,7 @@ dependencies = [
 
 [[package]]
 name = "pl-search"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "chrono",
@@ -4483,7 +4483,7 @@ dependencies = [
 
 [[package]]
 name = "pl-server"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-compression",
  "axum",
@@ -4548,7 +4548,7 @@ dependencies = [
 
 [[package]]
 name = "pl-settings"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -4575,7 +4575,7 @@ dependencies = [
 
 [[package]]
 name = "pl-store"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "chrono",
@@ -4601,7 +4601,7 @@ dependencies = [
 
 [[package]]
 name = "pl-sync"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "serde",
@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "pl-sync-client"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "bytes",
@@ -4645,7 +4645,7 @@ dependencies = [
 
 [[package]]
 name = "pl-system"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4676,7 +4676,7 @@ dependencies = [
 
 [[package]]
 name = "pl-templating"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4693,7 +4693,7 @@ dependencies = [
 
 [[package]]
 name = "pl-timeline"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "pl-matching",
@@ -4709,7 +4709,7 @@ dependencies = [
 
 [[package]]
 name = "pl-workflows"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "chrono",
