@@ -199,9 +199,15 @@ jobs:
           digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no manifest digest for $IMAGE:$TAG: '$digest'"; exit 1; }
           raw=$(docker buildx imagetools inspect --raw "$IMAGE@$digest")
+          # With provenance/SBOM each build pushes an index (image + attestation); imagetools create
+          # flattens those, so the published list holds their children, not the per-run digest itself.
           for d in *; do
-            jq -e --arg d "sha256:$d" 'any(.manifests[]; .digest == $d)' <<<"$raw" >/dev/null \
-              || { echo "$IMAGE:$TAG ($digest) does not contain sha256:$d of this run"; exit 1; }
+            run_raw=$(docker buildx imagetools inspect --raw "$IMAGE@sha256:$d")
+            want=$(jq -r --arg d "sha256:$d" 'if has("manifests") then .manifests[].digest else $d end' <<<"$run_raw")
+            for w in $want; do
+              jq -e --arg w "$w" 'any(.manifests[]; .digest == $w)' <<<"$raw" >/dev/null \
+                || { echo "$IMAGE:$TAG ($digest) does not contain $w (from sha256:$d) of this run"; exit 1; }
+            done
           done
           archs=$(jq -r '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | unique | join(", ")' <<<"$raw")
           echo "digest=$digest archs=$archs"
@@ -256,7 +262,8 @@ jobs:
             echo "no release v$VERSION: nothing to update"
             exit 0
           fi
-          if grep -qF "$IMAGE:$VERSION" notes.md; then echo "release notes name $IMAGE:$VERSION already"; exit 0; fi
+          # Match the Docker line itself; the upgrade notes may name the image too.
+          if grep -qF "\`$IMAGE:$VERSION\` (" notes.md; then echo "release notes name $IMAGE:$VERSION already"; exit 0; fi
           [ -n "$ARCHS" ] || { echo "no architectures from the manifest check"; exit 1; }
           echo "- Docker: \`$IMAGE:$VERSION\` ($ARCHS)" >>notes.md
           gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
