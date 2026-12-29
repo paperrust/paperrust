@@ -892,6 +892,11 @@ scheitert) ist erledigt: `txscope.rs`.
 
 ### Known differences (zusätzlich)
 
+- **Archive-only page rotation (PaperRust extension)**: POST `/api/documents/edit_pdf/` with
+  `source_mode: "archive_only"` and the displayed version's `archive_checksum` edits that exact
+  archive synchronously. Supply all pages in order, with relative rotations in multiples of 90.
+  Requires the same change and ownership rights as rotation. Splits, reordering, deletion, stale
+  checksums and version creation are rejected. No consumption task runs. Other modes are unchanged.
 - **PATCH/PUT `/api/documents/{id}/` (PR-213):** Nach dem Zeilenlock wird neu entschieden: Dokument,
   Benutzer (aktiv, Gruppen, Modellrechte) und Objektrecht `change_document` werden in der Transaktion
   neu gelesen; die Eigentümerprüfung für `owner`/`set_permissions` gilt gegen den jetzt gespeicherten

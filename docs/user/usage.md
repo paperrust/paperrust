@@ -372,7 +372,13 @@ Den **PDF-Editor** öffnen Sie in den Dokumentdetails (PaperRust-Design: Aktions
 **PDF-Editor**; mehrere Dokumente: Menü **PDF** über der Liste). Er zeigt alle Seiten als Vorschaubilder; dort
 drehen, verschieben und löschen Sie Seiten oder setzen Trennstellen.
 
-Drehen und Seiten löschen legen eine **neue Dateiversion** an; die bisherige Datei bleibt als ältere
+Um eine Seite im Archiv-PDF zu korrigieren, drehen Sie die Seite, wählen **Nur Archiv drehen**
+und bestätigen. Das Archiv-PDF wird ohne neue Version ersetzt. Original und OCR-Text bleiben
+unverändert. Zum Rückgängigmachen drehen Sie die Seite zurück. Eine erneute Verarbeitung des
+Originals kann die Korrektur überschreiben. Die Option setzt ein Archiv voraus und ist nur verfügbar,
+wenn alle Seiten in der ursprünglichen Reihenfolge erhalten bleiben und Sie nur Seiten drehen.
+
+Mit **Dokumentversion hinzufügen** entsteht beim Drehen oder Löschen eine **neue Dateiversion**; die bisherige Datei bleibt als ältere
 [Version](#document-file-versions) erhalten. Die neue Datei ist aber eine andere Datei: Eine digitale
 Signatur gilt für sie nicht mehr.
 

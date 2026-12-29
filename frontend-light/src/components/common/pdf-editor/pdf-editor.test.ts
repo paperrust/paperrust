@@ -1,6 +1,6 @@
 // After common/pdf-editor/pdf-editor.component.spec.ts (logic without DOM).
 import { describe, expect, it } from 'vitest'
-import { PdfEditorEditMode, computeDocIndex, editModeFrom, getOperations, initialPages, moveItem, rotateBy } from './pdf-editor'
+import { PdfEditorEditMode, computeDocIndex, editModeFrom, getOperations, initialPages, moveItem, rotateBy, rotationOnly } from './pdf-editor'
 
 describe('PDF-Editor', () => {
   it('pdfLoaded: eine Operation je Seite', () => {
@@ -42,4 +42,15 @@ describe('PDF-Editor', () => {
     expect(editModeFrom('create')).toBe(PdfEditorEditMode.Create)
     expect(editModeFrom(undefined)).toBe(PdfEditorEditMode.Create)
   })
+})
+
+it('offers archive correction only for rotations of the complete ordered page list', () => {
+  const pages = initialPages(2)
+  expect(rotationOnly(pages, 2)).toBe(false)
+  pages[1].rotate = 90
+  expect(rotationOnly(pages, 2)).toBe(true)
+  expect(rotationOnly(pages, 3)).toBe(false)
+  expect(rotationOnly(moveItem(pages, 1, 0), 2)).toBe(false)
+  pages[0].splitAfter = true
+  expect(rotationOnly(pages, 2)).toBe(false)
 })

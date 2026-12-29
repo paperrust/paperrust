@@ -361,7 +361,7 @@ async fn edit_pdf_inner(
     user: &CurrentUser,
     _session: bool,
     headers: &HeaderMap,
-    _peer: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
     body: &Bytes,
 ) -> ApiResult<Response> {
     let queue = queue_or_delegate(state)?;
@@ -385,7 +385,10 @@ async fn edit_pdf_inner(
     let delete_original = bool_field(&data, "delete_original", false, &mut errors);
     let update_document = bool_field(&data, "update_document", false, &mut errors);
     let include_metadata = bool_field(&data, "include_metadata", true, &mut errors);
-    let mode = source_mode_field(&data, &mut errors);
+    // Use a distinct source mode so older servers reject the request instead of
+    // silently turning an archive correction into a new document.
+    let archive_only = data.get("source_mode").and_then(Value::as_str) == Some("archive_only");
+    let mode = if archive_only { SourceMode::ExplicitSelection } else { source_mode_field(&data, &mut errors) };
     let from_webui = bool_field(&data, "from_webui", false, &mut errors);
     if !errors.is_empty() {
         return Err(invalid(errors));
@@ -405,6 +408,20 @@ async fn edit_pdf_inner(
     let Some(first) = ids.first().copied() else {
         return Err(ApiError::Uncaught("IndexError: list index out of range".into()));
     };
+    if archive_only {
+        if delete_original || update_document {
+            return Err(ApiError::Validation(drf::non_field("Archive rotation cannot delete the original or add a version")));
+        }
+        let expected = data
+            .get("archive_checksum")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::Validation(drf::non_field("Archive rotation requires the previewed archive checksum")))?;
+        drop(conn);
+        let log = explicit_actor(state, user.id, &RequestMeta::for_state(state, headers, peer));
+        crate::archive_rotation::rotate(state, user.id, first, expected, operations, &log).await?;
+        return Ok(ok_result());
+    }
     let Some(doc) = docs::load_live(&mut conn, first).await? else {
         return Err(ApiError::Uncaught("Document matching query does not exist.".into()));
     };

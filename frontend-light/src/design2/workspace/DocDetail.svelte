@@ -203,7 +203,7 @@
   {:else if doc}
     <div class="body" class:wide>
       {#if wide}
-        <div class="pvcol"><Preview {doc} bind:password={pdfPassword} /></div>
+        <div class="pvcol">{#key reloadKey}<Preview {doc} bind:password={pdfPassword} />{/key}</div>
       {/if}
       <div class="metacol">
         <div class="tabs" role="tablist" aria-label={t('m.workspace.document')}>
@@ -222,7 +222,7 @@
         </div>
         <div class="panel" class:d2-scroll={tab !== 'preview'} role="tabpanel" id="d2-tabpanel" aria-labelledby="d2-tab-{tab}">
           {#if tab === 'preview'}
-            <Preview {doc} bind:password={pdfPassword} />
+            {#key reloadKey}<Preview {doc} bind:password={pdfPassword} />{/key}
           {:else if tab === 'details'}
             {#if doc}<AskDocument {doc} />{/if}
             {#key reloadKey}<MetaForm {doc} onsaved={(d) => (doc = { ...doc!, ...d })} onreload={() => reloadKey++} />{/key}

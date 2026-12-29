@@ -357,7 +357,12 @@ Open the **PDF editor** from the document details (PaperRust design: action menu
 for several documents: the **PDF** menu above the list). It shows every page as a thumbnail; there you
 rotate, move and delete pages or set split points.
 
-Rotating and deleting pages create a **new file version**; the previous file stays as an older
+To correct a sideways page in an existing archive PDF, rotate the page, select **Rotate archive only**
+and confirm. This replaces the archive PDF without adding a version. The original and the OCR text
+stay unchanged. Rotate back to undo. Reprocessing from the original can replace the correction.
+The option requires an archive and is available only for rotations, with all pages in their original order.
+
+With **Add document version**, rotating or deleting pages creates a **new file version**; the previous file stays as an older
 [version](#document-file-versions). The new file is a different file, though: a digital signature no
 longer holds for it.
 

@@ -4,6 +4,7 @@
      (document-barcodes). Dialogs (create, share links, email, reprocess, PDF editor, remove password)
      and UTIF are only loaded on demand. -->
 <script lang="ts">
+  import type { PdfEditorResult } from '../common/pdf-editor/PdfEditor.svelte'
   import '../../styles/components/document-detail.css'
   import { onDestroy, onMount, untrack } from 'svelte'
   import { t, locale } from '../../lib/i18n'
@@ -734,7 +735,7 @@
         documentID: d.id,
         versionID: sourceDocumentId,
         password,
-        onconfirm: async (setEnabled: (b: boolean) => void, r: { operations: { page: number; rotate: number; doc: number }[]; deleteOriginal: boolean; updateDocument: boolean; includeMetadata: boolean }) => {
+        onconfirm: async (setEnabled: (b: boolean) => void, r: PdfEditorResult) => {
           setEnabled(false)
           try {
             await api.editPdfDocuments([sourceDocumentId], {
@@ -742,9 +743,14 @@
               delete_original: r.deleteOriginal,
               update_document: r.updateDocument,
               include_metadata: r.includeMetadata,
-              source_mode: 'explicit_selection',
+              source_mode: r.archiveChecksum ? 'archive_only' : 'explicit_selection',
+              archive_checksum: r.archiveChecksum,
             })
-            toastService.showInfo(t('dialog.pdf_editor.started', { PH: d.title }))
+            toastService.showInfo(r.archiveChecksum ? t('dialog.pdf_editor.archive_saved') : t('dialog.pdf_editor.started', { PH: d.title }))
+            if (r.archiveChecksum && doc?.id === d.id && selectedVersionId === sourceDocumentId) {
+              previewRevision++
+              loadMetadata()
+            }
             ref.close()
             if (r.deleteOriginal) openDocuments.closeDocument(d)
           } catch (e) {

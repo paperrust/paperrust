@@ -19,6 +19,7 @@ pub mod migrations {
 }
 
 pub mod actions;
+mod archive_rotation;
 pub mod audit;
 pub mod auditlog;
 pub mod bulk_edit;

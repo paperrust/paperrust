@@ -2,6 +2,7 @@
 // classic UI). Same dialogs and API calls as components/document-detail/DocumentDetail.svelte
 // (editPdf, openRedact, openShrink, openConvertPdf, reprocess, printDocument, openEmailDocument, openShareLinks)
 // and components/document-list/bulk-editor/BulkEditor.svelte (rotateSelected, mergeSelected, mergeSelectedAsVersions).
+import type { PdfEditorResult } from '../../components/common/pdf-editor/PdfEditor.svelte'
 import { fullLocale, t } from '../../lib/i18n'
 import { api } from '../../api/client'
 import type { Document } from '../../api/v1'
@@ -32,7 +33,7 @@ export async function openPdfEditor(d: Document, done: (deletedOriginal: boolean
       documentID: d.id,
       versionID: d.id,
       password,
-      onconfirm: async (setEnabled: SetEnabled, r: { operations: { page: number; rotate: number; doc: number }[]; deleteOriginal: boolean; updateDocument: boolean; includeMetadata: boolean }) => {
+      onconfirm: async (setEnabled: SetEnabled, r: PdfEditorResult) => {
         setEnabled(false)
         try {
           await api.editPdfDocuments([d.id], {
@@ -40,9 +41,10 @@ export async function openPdfEditor(d: Document, done: (deletedOriginal: boolean
             delete_original: r.deleteOriginal,
             update_document: r.updateDocument,
             include_metadata: r.includeMetadata,
-            source_mode: 'explicit_selection',
+            source_mode: r.archiveChecksum ? 'archive_only' : 'explicit_selection',
+            archive_checksum: r.archiveChecksum,
           })
-          toastService.showInfo(t('dialog.pdf_editor.started', { PH: d.title }))
+          toastService.showInfo(r.archiveChecksum ? t('dialog.pdf_editor.archive_saved') : t('dialog.pdf_editor.started', { PH: d.title }))
           ref.close()
           done(r.deleteOriginal)
         } catch (e) {

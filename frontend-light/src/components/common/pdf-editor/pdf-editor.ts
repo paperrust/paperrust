@@ -3,6 +3,7 @@
 export enum PdfEditorEditMode {
   Update = 'update',
   Create = 'create',
+  Archive = 'archive_only',
 }
 
 export interface PageOperation {
@@ -52,4 +53,10 @@ export function getOperations(pages: PageOperation[]): { page: number; rotate: n
 /** Stored default mode (setting "default-edit-mode"), otherwise create new */
 export function editModeFrom(v: unknown): PdfEditorEditMode {
   return v === PdfEditorEditMode.Update ? PdfEditorEditMode.Update : PdfEditorEditMode.Create
+}
+
+/** Archive correction never removes, splits or reorders pages. */
+export function rotationOnly(pages: PageOperation[], total: number): boolean {
+  return pages.length === total && pages.every((p, i) => p.page === i + 1 && !p.splitAfter && p.rotate % 90 === 0)
+    && pages.some((p) => p.rotate % 360 !== 0)
 }

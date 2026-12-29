@@ -412,14 +412,14 @@ fn row_is_new_state(stored: &(String, Option<String>, Option<String>), text: &st
 /// PR-329: files put in place by a reprocessing run, each with the file it replaced (set aside
 /// next to it as `.<name>.<id>.bak`). `rollback` restores the previous files, `commit` drops them.
 #[derive(Default)]
-struct MediaSwaps {
+pub struct MediaSwaps {
     done: Vec<(PathBuf, Option<PathBuf>)>,
 }
 
 impl MediaSwaps {
     /// Moves `src` to `target`; an existing `target` is set aside first and comes back if the
     /// move fails.
-    fn replace(&mut self, src: &Path, target: &Path) -> std::io::Result<()> {
+    pub fn replace(&mut self, src: &Path, target: &Path) -> std::io::Result<()> {
         let backup = if target.is_file() {
             let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let b = target.with_file_name(format!(".{name}.{}.bak", uuid::Uuid::new_v4().simple()));
@@ -440,7 +440,7 @@ impl MediaSwaps {
     }
 
     /// The database kept the old state: remove the new files, put the previous ones back.
-    fn rollback(self) {
+    pub fn rollback(self) {
         for (target, backup) in self.done.into_iter().rev() {
             let _ = std::fs::remove_file(&target);
             if let Some(b) = backup
@@ -452,7 +452,7 @@ impl MediaSwaps {
     }
 
     /// The database has the new state: the previous files are no longer needed.
-    fn commit(self) {
+    pub fn commit(self) {
         for (_, backup) in self.done {
             if let Some(b) = backup {
                 let _ = std::fs::remove_file(b);
@@ -461,7 +461,7 @@ impl MediaSwaps {
     }
 
     /// Outcome unknown: leave new and previous files; returns the kept previous files.
-    fn keep_for_later(self) -> Vec<PathBuf> {
+    pub fn keep_for_later(self) -> Vec<PathBuf> {
         self.done.into_iter().filter_map(|(_, b)| b).collect()
     }
 }

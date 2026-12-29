@@ -208,11 +208,12 @@ export type BulkEditSourceMode = 'latest_version' | 'explicit_selection'
 
 /** EditPdfDocumentsRequest (services/rest/document.service.ts) */
 export interface EditPdfDocumentsRequest {
+  archive_checksum?: string
   operations: { page: number; rotate?: number; doc?: number }[]
   delete_original?: boolean
   update_document?: boolean
   include_metadata?: boolean
-  source_mode?: BulkEditSourceMode
+  source_mode?: BulkEditSourceMode | 'archive_only'
 }
 
 /** RemovePasswordDocumentsRequest (services/rest/document.service.ts) */

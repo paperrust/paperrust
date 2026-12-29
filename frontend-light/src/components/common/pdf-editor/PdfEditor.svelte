@@ -8,6 +8,7 @@
 <script module lang="ts">
   export type PdfEditorResult = {
     operations: { page: number; rotate: number; doc: number }[]
+    archiveChecksum?: string
     deleteOriginal: boolean
     updateDocument: boolean
     includeMetadata: boolean
@@ -25,7 +26,7 @@
   import { api } from '../../../api/client'
   import { rawValue, session } from '../../../stores/settings.svelte'
   import { loadPdfjs, pdfjsAssetUrl } from '../pdf-viewer/pdfjs'
-  import { PdfEditorEditMode, type PageOperation, initialPages, rotateBy, moveItem, getOperations, editModeFrom } from './pdf-editor'
+  import { PdfEditorEditMode, type PageOperation, initialPages, rotateBy, moveItem, getOperations, rotationOnly, editModeFrom } from './pdf-editor'
 
   let {
     modal,
@@ -62,6 +63,10 @@
   const hasSplit = $derived(pages.some((p) => p.splitAfter))
 
   // ---- pdf.js: load file once (pdfLoaded) ------------------------------------------------
+  let archiveChecksum = $state<string | undefined>()
+  let totalPages = $state(0)
+  const canRotateArchive = $derived(!!archiveChecksum && rotationOnly(pages, totalPages))
+  const archiveOnly = $derived(editMode === PdfEditorEditMode.Archive)
   let pdfDoc: any = null
   let loadingTask: any = null
   let destroyed = false
@@ -69,7 +74,11 @@
 
   onMount(async () => {
     try {
-      const { lib } = await loadPdfjs()
+      const [{ lib }, metadata] = await Promise.all([
+        loadPdfjs(),
+        api.getMetadata(documentID, versionID ?? null).catch(() => undefined),
+      ])
+      if (metadata?.has_archive_version && metadata.archive_size) archiveChecksum = metadata.archive_checksum
       if (destroyed) return
       loadingTask = lib.getDocument({
         url: pdfSrc(),
@@ -82,7 +91,8 @@
       const doc = await loadingTask.promise
       if (destroyed) return
       pdfDoc = doc
-      pages = initialPages(doc.numPages)
+      totalPages = doc.numPages
+      pages = initialPages(totalPages)
     } catch (e: any) {
       if (!destroyed) loadError = String(e?.message ?? e)
     }
@@ -160,7 +170,7 @@
   function toggleSplit(i: number) {
     pages[i].splitAfter = !pages[i].splitAfter
     // force create mode
-    if (pages[i].splitAfter) editMode = PdfEditorEditMode.Create
+    if (pages[i].splitAfter && !archiveOnly) editMode = PdfEditorEditMode.Create
   }
   const selectAll = () => pages.forEach((p) => (p.selected = true))
   const deselectAll = () => pages.forEach((p) => (p.selected = false))
@@ -191,9 +201,11 @@
   const onDragEnd = () => (dragIndex = overIndex = null)
 
   async function confirm() {
+    if (archiveOnly && !canRotateArchive) return
     const result: PdfEditorResult = {
       operations: getOperations(pages),
-      deleteOriginal,
+      archiveChecksum: archiveOnly ? archiveChecksum : undefined,
+      deleteOriginal: !archiveOnly && deleteOriginal,
       updateDocument: editMode == PdfEditorEditMode.Update,
       includeMetadata,
     }
@@ -299,7 +311,16 @@
         <pngx-bs-icon name="pencil">{@html icon('pencil')}</pngx-bs-icon>
         <span class="form-check-label ms-2">{t('admin.settings.add_document_version')}</span>
       </label>
+      {#if archiveChecksum}
+        <input type="radio" class="btn-check" bind:group={editMode} value={PdfEditorEditMode.Archive} id="editModeArchive" name="editmode" disabled={!canRotateArchive}>
+        <label for="editModeArchive" class="btn btn-outline-primary btn-sm" title={t('dialog.pdf_editor.archive_hint')}>
+          {t('dialog.pdf_editor.archive_only')}
+        </label>
+      {/if}
     </div>
+    {#if archiveOnly}
+      <small>{t('dialog.pdf_editor.archive_hint')}</small>
+    {/if}
     {#if editMode === PdfEditorEditMode.Create}
       <div class="form-group d-flex">
         <div class="form-check">
@@ -314,7 +335,7 @@
     {/if}
     <div class="form-group ms-md-auto">
       <button type="button" class="btn me-2 {cancelBtnClass}" onclick={() => modal.dismiss()} disabled={!buttonsEnabled}>{cancelBtnCaption}</button>
-      <button type="button" class="btn {btnClass}" onclick={confirm} disabled={pages.length === 0 || !buttonsEnabled}>{btnCaption}</button>
+      <button type="button" class="btn {btnClass}" onclick={confirm} disabled={pages.length === 0 || !buttonsEnabled || (archiveOnly && !canRotateArchive)}>{btnCaption}</button>
     </div>
   </div>
 </div></pngx-pdf-editor>

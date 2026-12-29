@@ -63,6 +63,29 @@ pub fn rotate_pdf(src: &Path, dst: &Path, degrees: i64) -> Result<()> {
     pdf::save(&mut doc, dst)
 }
 
+/// Rotate the existing archive in page order, preserving its OCR layer and document
+/// structure. Validate against the actual PDF: a caller must not shorten the page list.
+pub fn rotate_archive_pages(src: &Path, dst: &Path, operations: &[PageOperation]) -> Result<()> {
+    let mut doc = pdf::load(src, None)?;
+    let pages = pdf::page_ids(&doc);
+    if operations.len() != pages.len()
+        || operations
+            .iter()
+            .enumerate()
+            .any(|(i, op)| op.page != i as i64 + 1 || op.doc_idx() != 0 || op.rotate.unwrap_or_default() % 90 != 0)
+        || !operations.iter().any(|op| op.rotate.unwrap_or_default() % 360 != 0)
+    {
+        return Err(PdfOpsError::Value("Expected rotations only, with every archive page in its original position".into()));
+    }
+    for (page, op) in pages.into_iter().zip(operations) {
+        let degrees = op.rotate.unwrap_or_default().rem_euclid(360);
+        if degrees != 0 {
+            pdf::rotate_page(&mut doc, page, degrees, true)?;
+        }
+    }
+    pdf::save(&mut doc, dst)
+}
+
 /// `remove_pages`: remove 1-based pages on the opened document (info, XMP, bookmarks
 /// stay). Duplicates are ignored, highest first.
 pub fn remove_pages(src: &Path, dst: &Path, pages: &[i64]) -> Result<()> {
@@ -231,6 +254,34 @@ impl PdfMerger {
 mod tests {
     use super::*;
     use crate::pdf::testpdf;
+
+    #[test]
+    fn archive_rotation_keeps_existing_orientation_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let (scan, archive, out) = (file("scan.pdf"), file("archive.pdf"), file("out.pdf"));
+        testpdf::write(&scan, &["A", "B"]);
+        let op = |page, rotate| PageOperation { page, rotate: Some(rotate), doc: None };
+        rotate_archive_pages(&scan, &archive, &[op(1, 90), op(2, 0)]).unwrap();
+        rotate_archive_pages(&archive, &out, &[op(1, 0), op(2, 90)]).unwrap();
+        assert_eq!(testpdf::rotations(&scan), [0, 0]);
+        assert_eq!(testpdf::rotations(&archive), [90, 0]);
+        assert_eq!(testpdf::rotations(&out), [90, 90]);
+        assert_eq!(testpdf::texts(&out), ["A", "B"]);
+        rotate_archive_pages(&out, &archive, &[op(1, -90), op(2, 180)]).unwrap();
+        assert_eq!(testpdf::rotations(&archive), [0, 270]);
+        for bad in [
+            vec![op(1, 90)],
+            vec![op(2, 90), op(1, 0)],
+            vec![op(1, 90), op(1, 0)],
+            vec![op(1, 0), op(2, 0)],
+            vec![op(1, 45), op(2, 90)],
+            vec![op(1, 90), PageOperation { doc: Some(1), ..op(2, 0) }],
+        ] {
+            assert!(rotate_archive_pages(&scan, &file("bad.pdf"), &bad).is_err());
+            assert!(!file("bad.pdf").exists());
+        }
+    }
 
     #[test]
     fn rotate_keeps_info_and_rotates_all() {
