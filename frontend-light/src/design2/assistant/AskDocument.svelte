@@ -141,9 +141,9 @@
         <form class="composer" onsubmit={(e) => (e.preventDefault(), send())}>
           <label class="d2-sr" for="d2-ask-doc-q">{t('m.assistant.question')}</label>
           <textarea id="d2-ask-doc-q" class="d2-input" bind:this={input} bind:value={q} rows="2" maxlength="2000" placeholder={t('m.assistant.ask_document_placeholder')} onkeydown={onkey}></textarea>
-          <div class="row">
+          <div class="line">
             {#if conversation}
-              <a class="d2-btn ghost sm" href={router.href('assistant')}><Icon name="stars" />{t('common.assistant')}</a>
+              <a class="d2-btn sm" href={router.href('assistant')}><Icon name="stars" />{t('common.assistant')}</a>
             {/if}
             <span class="grow"></span>
             {#if busy}
@@ -216,7 +216,7 @@
     resize: vertical;
     min-height: 3.2em;
   }
-  .row {
+  .line {
     display: flex;
     align-items: center;
     gap: var(--d2-s2);

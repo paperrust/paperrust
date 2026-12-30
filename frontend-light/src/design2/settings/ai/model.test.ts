@@ -1,4 +1,4 @@
-// Vitest: Settings → AI (design2/settings/ai/model.ts)
+// Vitest: System → AI (design2/settings/ai/model.ts)
 import { describe, expect, it } from 'vitest'
 import { checkErrorKey, findItem, formFrom, indexInfo, patchValues, visionCandidates } from './model'
 

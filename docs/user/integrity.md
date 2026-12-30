@@ -25,7 +25,8 @@ und Systemdateien wie `Thumbs.db`, `desktop.ini`, `.DS_Store`) → Warnung
 
 - **Automatisch** als Aufgabe `sanity_check`, Standard **sonntags 00:30**
   ([`PAPERRUST_SANITY_TASK_CRON`](configuration.md#paperrust_sanity_task_cron), `disable` = aus).
-- **Von Hand** in der Oberfläche: *Einstellungen → Systemstatus → Sanity Check → Ausführen*, oder
+- **Von Hand** in der Oberfläche: *Einstellungen → Systemstatus → Sanity Check → Ausführen* (PaperRust-Design:
+  *Benutzereinstellungen → Dokumente → Systemstatus*), oder
   auf der Kommandozeile:
 
   ```sh
@@ -35,7 +36,7 @@ und Systemdateien wie `Thumbs.db`, `desktop.ini`, `.DS_Store`) → Warnung
 
 ## Wo das Ergebnis erscheint
 
-- **Systemstatus** (*Einstellungen → Systemstatus*): „Sanity Check“ ist *OK*, wenn der letzte Lauf
+- **Systemstatus** (*Einstellungen → Systemstatus*, im PaperRust-Design *Benutzereinstellungen → Dokumente*): „Sanity Check“ ist *OK*, wenn der letzte Lauf
   ohne Fehler endete, *Fehler* mit dem Ergebnistext (z. B. „2 document(s) with errors found. Check
   logs for details.“), *Warnung*, wenn noch nie geprüft wurde.
 - **Aufgaben** (*Aufgaben* in der Oberfläche, Benachrichtigungen): Ein geplanter Lauf mit Fehlern

@@ -172,7 +172,10 @@ test('upload', async (page) => {
   await ready(page)
   const name = `d2-upload-${Date.now().toString(36)}.txt`
   const text = 'PaperRust Design upload test. This file has enough text content to be processed without OCR at all.\n'
+  await page.click('#d2-upload')
   await page.setInputFiles('#d2-upload-input', { name, mimeType: 'text/plain', buffer: Buffer.from(text.repeat(3)) })
+  await page.waitForSelector('#d2-upload-list', { timeout: 10000 })
+  await page.keyboard.press('Escape')
   await page.waitForSelector('#d2-upload-tray', { timeout: 10000 })
   await page.waitForFunction((n) => document.querySelector('#d2-upload-tray')?.textContent?.includes(n), name)
   await page.waitForFunction(() => +(document.querySelector('#d2-upload-tray [role=progressbar]')?.getAttribute('aria-valuenow') ?? 0) >= 20, null, { timeout: 15000 })
@@ -303,6 +306,7 @@ const SCREENS = [
   ['assistant', '/assistant'],
   ['manage-tags', '/attributes/tags'],
   ['manage-workflows', '/workflows'],
+  ['ai-settings', '/ai'],
   ['settings', '/settings'],
   ['settings-general', '/settings/general'],
 ]
@@ -329,6 +333,45 @@ test('no-page-scroll', async (page, ctx) => {
   return `${SCREENS.length} Bildschirme × 3 Größen ohne Seiten-Scrollen`
 })
 
+// Phone and tablet: the assistant fills the screen, the folder view shows at most two panes side by side,
+// a tour step without an element stands in the middle, the gear is not marked on the server configuration.
+test('small-screens', async (page) => {
+  const before = (await api('/api/ui_settings/')).settings ?? {}
+  try {
+    await api('/api/ui_settings/', { method: 'POST', body: JSON.stringify({ settings: { ...before, paperrust: { ...(before.paperrust ?? {}), folders: true } } }) })
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.goto(`${M}/assistant`)
+    await ready(page)
+    const chat = await page.locator('.as .chat').boundingBox()
+    assert(chat.width >= 389, `Assistent nur ${chat.width}px breit`)
+    await page.goto(`${M}/dashboard`)
+    await ready(page)
+    await page.evaluate(() => dispatchEvent(new Event('pr:start-tour')))
+    await page.waitForSelector('#d2-tour .box')
+    await page.waitForTimeout(300)
+    const card = await page.locator('#d2-tour .box').boundingBox()
+    assert(card.x >= 8 && card.y > 100 && card.x + card.width <= 390, `Tour-Karte bei ${card.x},${card.y}`)
+    await page.keyboard.press('Escape')
+    await page.setViewportSize({ width: 768, height: 1024 })
+    await page.goto(`${M}/folders`)
+    await ready(page)
+    await page.waitForSelector('#d2-doclist [role=option]')
+    const panes = () => page.evaluate(() => [...document.querySelector('.ws').children].map((e) => Math.round(e.getBoundingClientRect().width)))
+    const closed = await panes()
+    await page.locator('#d2-doclist [role=option]').first().click()
+    await page.waitForSelector('#d2-detail')
+    const open = await panes()
+    for (const w of [closed, open]) assert(w.length === 2 && Math.min(...w) >= 180, `Spalten ${w}`)
+    await page.goto(`${M}/settings/system`)
+    await ready(page)
+    assert(!(await page.locator('#d2-nav-settings.active').count()), 'Zahnrad bei System → Konfiguration markiert')
+    return `Assistent ${chat.width}px, Tour-Karte mittig, Ordner bei 768px: ${closed} / ${open}`
+  } finally {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await api('/api/ui_settings/', { method: 'POST', body: JSON.stringify({ settings: before }) }).catch(() => {})
+  }
+})
+
 test('home', async (page) => {
   // Modular home page (docs/DESIGN2-ENTWIRREN.md §4): default, deadlines, "Customize home page" (on/off, keyboard),
   // year bar by document type/tag. The stored selection is restored at the end.
@@ -339,24 +382,24 @@ test('home', async (page) => {
     await ready(page)
     await page.waitForSelector('#d2-home')
     if (!Array.isArray(before['paperrust.home.widgets'])) for (const id of ['inbox', 'deadlines', 'recent', 'views']) await page.waitForSelector(`#d2-w-${id}`)
-    await page.waitForSelector('#d2-upcoming .card, #d2-upcoming .none, #d2-w-deadlines .un')
+    await page.waitForSelector('#d2-upcoming .box, #d2-upcoming .none, #d2-w-deadlines .un')
     let note = ''
     if (V2) {
       // real data: "Deadlines and appointments" = server, "Done" → server state
       const { body } = await v2('/timeline/upcoming?days=60&overdue_days=30')
       if (!body.items.length) {
         // Test data without deadlines in the time window (depends on today's date): check the empty display instead of failing
-        assert((await page.locator('#d2-upcoming .card').count()) === 0, 'Karten ohne Server-Fristen')
+        assert((await page.locator('#d2-upcoming .box').count()) === 0, 'Karten ohne Server-Fristen')
         note = 'keine Fristen in den Testdaten (leere Anzeige geprüft), '
       }
     }
     if (V2 && !note) {
       const { body } = await v2('/timeline/upcoming?days=60&overdue_days=30')
-      const cards = await page.locator('#d2-upcoming .card').count()
+      const cards = await page.locator('#d2-upcoming .box').count()
       assert(cards === body.items.length, `Karten ${cards} ≠ Server ${body.items.length}`)
       const first = body.items[0]
-      await page.locator('#d2-upcoming .card').first().locator('button', { hasText: /Done|Erledigt/ }).click()
-      await page.waitForFunction((n) => document.querySelectorAll('#d2-upcoming .card').length === n - 1, cards)
+      await page.locator('#d2-upcoming .box').first().locator('button', { hasText: /Done|Fertig/ }).click()
+      await page.waitForFunction((n) => document.querySelectorAll('#d2-upcoming .box').length === n - 1, cards)
       const after = (await v2('/timeline/upcoming?days=60&overdue_days=30')).body.items
       assert(!after.some((x) => x.id === first.id), 'erledigter Eintrag noch in „Fristen und Termine“')
       note = `${cards} Fristen, „Erledigt“ per API geprüft, `
@@ -365,12 +408,13 @@ test('home', async (page) => {
     await page.click('#d2-home-customize')
     const box = page.locator('#d2-hc-year')
     if (!(await box.isChecked())) await Promise.all([saved(), box.check()])
-    const order = () => page.evaluate(() => [...document.querySelectorAll('[data-w]')].map((e) => e.getAttribute('data-w')))
+    const order = () => page.evaluate(() => [...document.querySelectorAll('#d2-home [data-w]')].map((e) => e.getAttribute('data-w')))
+    await page.waitForSelector('#d2-home [data-w=year] .up')
     const i0 = (await order()).indexOf('year')
     if (i0 > 0) {
-      await box.focus()
+      await page.focus('#d2-home [data-w=year] .hide')
       await Promise.all([saved(), page.keyboard.press('Alt+ArrowUp')])
-      await page.waitForFunction((i) => [...document.querySelectorAll('[data-w]')].map((e) => e.getAttribute('data-w')).indexOf('year') === i - 1, i0)
+      await page.waitForFunction((i) => [...document.querySelectorAll('#d2-home [data-w]')].map((e) => e.getAttribute('data-w')).indexOf('year') === i - 1, i0)
     }
     const stored = (await api('/api/ui_settings/')).settings['paperrust.home.widgets']
     assert(Array.isArray(stored) && stored.find((w) => w.id === 'year')?.on === true, 'Auswahl nicht in ui_settings gespeichert')

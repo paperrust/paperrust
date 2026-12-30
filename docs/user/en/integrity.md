@@ -25,7 +25,8 @@ logo and system files such as `Thumbs.db`, `desktop.ini`, `.DS_Store`) → warni
 
 - **Automatically** as task `sanity_check`, by default **Sundays at 00:30**
   ([`PAPERRUST_SANITY_TASK_CRON`](configuration.md#paperrust_sanity_task_cron), `disable` = off).
-- **Manually** in the UI: *Settings → System status → Sanity check → Run*, or on the command line:
+- **Manually** in the UI: *Settings → System status → Sanity check → Run* (PaperRust design:
+  *User Settings → Documents → System status*), or on the command line:
 
   ```sh
   paperrust manage document_sanity_checker               # full (like paperless-ngx)
@@ -34,7 +35,7 @@ logo and system files such as `Thumbs.db`, `desktop.ini`, `.DS_Store`) → warni
 
 ## Where the result shows up
 
-- **System status** (*Settings → System status*): "Sanity check" is *OK* if the last run finished
+- **System status** (*Settings → System status*, in the PaperRust design *User Settings → Documents*): "Sanity check" is *OK* if the last run finished
   without errors, *Error* with the result text (e.g. "2 document(s) with errors found. Check logs for
   details."), *Warning* if no check has run yet.
 - **Tasks** (*Tasks* in the UI, notifications): a scheduled run with errors appears as a failed task.

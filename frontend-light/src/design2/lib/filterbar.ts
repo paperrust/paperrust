@@ -9,12 +9,13 @@ import {
   FILTER_OWNER_ISNULL,
   FILTER_SHARED_BY_USER,
 } from '../../lib/filter-rule-type'
-import { getDate, getIdSelection, getObjects, otherRules, type ObjKind } from './filters'
+import { getDateFilter, getExcluded, getMoreLike, moreCount } from './filter-extra'
+import { getIdSelection, getObjects, otherRules, type ObjKind } from './filters'
 
 // ---- Fields ------------------------------------------------------------------------------------
 // Like the classic UI (lib/query-params transformLegacyFilterRules): "has field" as
-// custom_field_query ["AND", [[id, "exists", true], …]]. Other queries (values, OR, nested) from
-// the classic UI or saved views are shown by the bar only as "Query" (resettable).
+// custom_field_query ["AND", [[id, "exists", true], …]]. Other queries (values, OR, nested) have
+// the kind "query"; the menu of the bar (workspace/FieldFilter.svelte) edits both.
 
 export type FieldFilter = { kind: 'none' } | { kind: 'exists'; ids: number[] } | { kind: 'query' }
 
@@ -46,6 +47,44 @@ export function setFields(rules: FilterRule[], ids: number[]): FilterRule[] {
   const rest = rules.filter((r) => r.rule_type !== FILTER_CUSTOM_FIELDS_QUERY)
   if (!ids.length) return rest
   return [...rest, { rule_type: FILTER_CUSTOM_FIELDS_QUERY, value: JSON.stringify(['AND', ids.map((id) => [id, 'exists', true])]) }]
+}
+
+/** The field query as stored in the rule (null = none) */
+export function getFieldQuery(rules: FilterRule[]): string | null {
+  return rules.find((r) => r.rule_type === FILTER_CUSTOM_FIELDS_QUERY && r.value)?.value ?? null
+}
+export function setFieldQuery(rules: FilterRule[], q: string | null): FilterRule[] {
+  const rest = rules.filter((r) => r.rule_type !== FILTER_CUSTOM_FIELDS_QUERY)
+  return q ? [...rest, { rule_type: FILTER_CUSTOM_FIELDS_QUERY, value: q }] : rest
+}
+
+/** Ids of the fields a query is about, in order (also inside nested conditions) */
+export function queryFieldIds(q: string | null): number[] {
+  const out = new Set<number>()
+  const walk = (v: unknown) => {
+    if (!Array.isArray(v)) return
+    if (v.length === 3 && typeof v[0] === 'number' && typeof v[1] === 'string') out.add(v[0])
+    else v.forEach(walk)
+  }
+  try {
+    walk(JSON.parse(q ?? 'null'))
+  } catch {}
+  return [...out]
+}
+
+/** Query without the conditions that have no value yet (they would find nothing); nested queries stay as they are */
+export function completeCfQuery(q: string | null): string | null {
+  if (!q) return null
+  let v: unknown
+  try {
+    v = JSON.parse(q)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(v) || v.length !== 2 || !Array.isArray(v[1])) return q
+  const empty = (a: unknown) => Array.isArray(a) && a.length === 3 && typeof a[0] === 'number' && (a[2] === '' || a[2] == null || (Array.isArray(a[2]) && !a[2].length))
+  const atoms = v[1].filter((a) => !empty(a))
+  return atoms.length ? JSON.stringify([v[0], atoms]) : null
 }
 
 // ---- Permissions ------------------------------------------------------------------------------------
@@ -101,9 +140,14 @@ const KINDS: ObjKind[] = ['tags', 'correspondent', 'document_type', 'storage_pat
 
 /** Number of set filter groups without text (counter on the "Filter" button on the phone) */
 export function activeFilterCount(rules: FilterRule[], me: number | null | undefined): number {
-  let n = KINDS.filter((k) => getObjects(rules, k).length > 0).length
+  let n = KINDS.filter((k) => getObjects(rules, k).length > 0 || getExcluded(rules, k).length > 0).length
   if (getFieldFilter(rules).kind !== 'none') n++
-  if (getDate(rules, 'from') || getDate(rules, 'to')) n++
+  for (const k of ['created', 'added'] as const) {
+    const d = getDateFilter(rules, k)
+    if (d.from || d.to || d.relative) n++
+  }
+  n += moreCount(rules)
+  if (getMoreLike(rules)) n++
   if (getOwnerMode(rules, me) !== 'all') n++
   if (remainingRules(rules).length) n++
   if (getIdSelection(rules).length) n++

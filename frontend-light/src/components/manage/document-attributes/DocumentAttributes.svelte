@@ -126,13 +126,13 @@
       <pngx-bs-icon name="trash" class="me-1">{@html icon('trash')}</pngx-bs-icon>{t('common.delete')}
     </button>
     {#if session.can('add', list.config.permissionType)}
-      <button type="button" class="btn btn-sm btn-outline-primary ms-md-5" onclick={() => list && openCreateDialog(list)}>
+      <button type="button" class="btn btn-sm btn-outline-primary ms-md-5 pr-main-action" onclick={() => list && openCreateDialog(list)}>
         <pngx-bs-icon name="plus-circle" class="me-1">{@html icon('plus-circle')}</pngx-bs-icon>{t('common.create')}
       </button>
     {/if}
   {:else if cf}
     {#if session.can('add', 'customfield')}
-      <button type="button" class="btn btn-sm btn-outline-primary" onclick={() => cf?.editField(null)}>
+      <button type="button" class="btn btn-sm btn-outline-primary pr-main-action" onclick={() => cf?.editField(null)}>
         <pngx-bs-icon name="plus-circle" class="me-1">{@html icon('plus-circle')}</pngx-bs-icon>{t('common.add_field')}
       </button>
     {/if}

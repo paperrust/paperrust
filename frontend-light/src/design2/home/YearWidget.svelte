@@ -117,9 +117,9 @@
     </div>
     <label class="d2-check small"><input type="checkbox" bind:checked={showDocs} id="d2-tl-docs" />{t('m.timeline.show_document_dates')}</label>
     <div class="year" role="group" aria-label={t('m.timeline.year')}>
-      <button class="d2-btn ghost sm icon" aria-label={t('common.previous_year')} onclick={() => year--}><Icon name="chevron-left" /></button>
+      <button class="d2-btn ghost sm icon" aria-label={t('common.previous_year')} title={t('common.previous_year')} onclick={() => year--}><Icon name="chevron-left" /></button>
       <strong aria-live="polite">{year}</strong>
-      <button class="d2-btn ghost sm icon" aria-label={t('m.timeline.next_year')} onclick={() => year++}><Icon name="chevron-right" /></button>
+      <button class="d2-btn ghost sm icon" aria-label={t('m.timeline.next_year')} title={t('m.timeline.next_year')} onclick={() => year++}><Icon name="chevron-right" /></button>
       {#if year !== new Date().getFullYear()}<button class="d2-btn sm" onclick={() => (year = new Date().getFullYear())}>{t('common.today')}</button>{/if}
     </div>
   {/snippet}

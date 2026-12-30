@@ -3,17 +3,22 @@
      Status visible; errors with "Retry", conflict (412) with "Reload". -->
 <script lang="ts">
   import { onDestroy } from 'svelte'
+  import { untrack } from 'svelte'
   import { t } from '../../lib/i18n'
   import { api } from '../../api/client'
-  import type { Document } from '../../api/v1'
+  import type { Document, DocumentSuggestions } from '../../api/v1'
   import { data } from '../../stores/data.svelte'
-  import { session } from '../../stores/settings.svelte'
+  import { session, SETTINGS_KEYS } from '../../stores/settings.svelte'
   import { Autosaver, type SaveState } from '../lib/autosave'
   import { ws } from '../stores/workspace.svelte'
+  import { docTabs } from '../stores/doctabs.svelte'
   import { Conflict, idMaps, patchV2, resolveDoc, toV2Patch, v2WriteUnsupported, type IdMaps, type V2Ref } from '../api/v2docs'
   import ObjectPicker from '../components/ObjectPicker.svelte'
   import { openCreateObject } from './pdf-actions'
   import Icon from '../components/Icon.svelte'
+  import Suggest from './Suggest.svelte'
+  import DocLinks from './DocLinks.svelte'
+  import { openSuggestions } from '../lib/suggest'
   import Visibility from '../components/Visibility.svelte'
   import { canChangeVisibility, type VisibilityValue } from '../lib/visibility'
   import { folders } from '../stores/folders.svelte'
@@ -53,6 +58,41 @@
       })
     }
   })
+
+  // Suggestions of the server (matching rules, what it learned from other documents, dates in the text); without them
+  // the form simply shows none. By themselves only for the inbox (user setting), else with the button: a document that is
+  // already filed does not need them
+  let suggestions = $state<DocumentSuggestions | null>(null)
+  async function loadSuggestions(quiet = false) {
+    const my = doc.id
+    try {
+      const s = await api.getSuggestions(my)
+      if (my === doc.id) suggestions = s
+    } catch (e) {
+      if (!quiet) toastService.showError(t('detail.error_retrieving_suggestions'), e)
+    }
+  }
+  $effect(() => {
+    void doc.id
+    untrack(() => {
+      suggestions = null
+      if (!readonly && session.get(SETTINGS_KEYS.DOCUMENT_EDITING_AUTO_SUGGEST) && doc.tags.some((id) => data.tags.get(id)?.is_inbox_tag)) void loadSuggestions(true)
+    })
+  })
+  const sug = $derived(
+    openSuggestions(suggestions, { ...doc, created }, {
+      tags: (id) => data.tags.has(id),
+      correspondents: (id) => data.correspondents.has(id),
+      document_types: (id) => data.documentTypes.has(id),
+      storage_paths: (id) => data.storagePaths.has(id),
+    }),
+  )
+  const named = (ids: number[], m: Map<number, { name: string }>) => ids.map((id) => ({ key: id, label: m.get(id)!.name }))
+  const day = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+  function accept(field: 'correspondent' | 'document_type' | 'storage_path', v: number) {
+    onsaved({ ...doc, [field]: v })
+    saver.change(field, v, true)
+  }
 
   // Folder view: folder field (own endpoint, not part of the autosave patch)
   $effect(() => {
@@ -104,6 +144,7 @@
     onSaved: (d) => {
       if (d?.id === docId) onsaved(d)
       ws.patchLocal(d)
+      if (d?.id) docTabs.setTitle(d.id, d.title)
     },
   })
   function describe(e: any): string {
@@ -119,7 +160,15 @@
     prevId = id
   })
   onDestroy(() => {
-    saver.flush()
+    // nobody sees the state of this form any more: try once more after an error, then say so
+    const name = title
+    const last = saver.state === 'error' ? saver.retry() : saver.flush()
+    docTabs.trackSave(
+      docId,
+      last.then(() => {
+        if (saver.state === 'error') toastService.showError(`${t('m.workspace.not_saved')}: ${name}`, saver.lastError)
+      }),
+    )
   })
   export const flush = () => saver.flush()
 
@@ -164,7 +213,9 @@
         <button type="button" class="d2-btn sm" onclick={() => saver.retry()}>{t('common.retry')}</button>
       {/if}
     {/if}
-    {#if readonly}<span class="d2-muted"><Icon name="shield-check" /> {t('m.workspace.read_only')}</span>{/if}
+    {#if readonly}<span class="d2-muted"><Icon name="shield-check" /> {t('m.workspace.read_only')}</span>
+    {:else if !suggestions}<button type="button" class="d2-btn sm suggest" id="d2-suggest" onclick={() => loadSuggestions()}><Icon name="magic" />{t('ui.suggest')}</button>
+    {:else if !Object.values(sug).some((x) => x.length)}<span class="suggest d2-muted">{t('ui.no_novel_suggestions')}</span>{/if}
   </div>
 
   <label class="f">
@@ -186,23 +237,29 @@
         onblur={() => saver.flush()} />
     </label>
   </div>
+  {#if sug.dates.length}
+    <Suggest field={t('common.date_created')} items={sug.dates.map((d) => ({ key: d, label: day.format(new Date(d + 'T00:00:00')) }))} onpick={(d) => { created = d; saver.change('created', d, true) }} />
+  {/if}
   <div class="f">
     <span class="d2-label" id="d2-l-corr">{t('common.correspondent')}</span>
     <ObjectPicker label={t('common.correspondent')} id="d2-field-correspondent" options={opts(data.correspondents)} selected={one(doc.correspondent)} placeholder={t('common.not_assigned')} disabled={readonly}
       oncreate={readonly || !session.can('add', 'correspondent') ? undefined : (n) => openCreateObject('correspondent', n, (v) => { onsaved({ ...doc, correspondent: v }); saver.change('correspondent', v, true) })}
       onchange={(n) => { const v = (n[0] as number | undefined) ?? null; onsaved({ ...doc, correspondent: v }); saver.change('correspondent', v, true) }} />
+    <Suggest field={t('common.correspondent')} items={named(sug.correspondents, data.correspondents)} onpick={(v) => accept('correspondent', v)} />
   </div>
   <div class="f">
     <span class="d2-label">{t('common.document_type')}</span>
     <ObjectPicker label={t('common.document_type')} id="d2-field-document_type" options={opts(data.documentTypes)} selected={one(doc.document_type)} placeholder={t('common.not_assigned')} disabled={readonly}
       oncreate={readonly || !session.can('add', 'documenttype') ? undefined : (n) => openCreateObject('document_type', n, (v) => { onsaved({ ...doc, document_type: v }); saver.change('document_type', v, true) })}
       onchange={(n) => { const v = (n[0] as number | undefined) ?? null; onsaved({ ...doc, document_type: v }); saver.change('document_type', v, true) }} />
+    <Suggest field={t('common.document_type')} items={named(sug.document_types, data.documentTypes)} onpick={(v) => accept('document_type', v)} />
   </div>
   <div class="f">
     <span class="d2-label">{t('common.storage_path')}</span>
     <ObjectPicker label={t('common.storage_path')} id="d2-field-storage_path" options={opts(data.storagePaths)} selected={one(doc.storage_path)} placeholder={t('common.default')} disabled={readonly}
       oncreate={readonly || !session.can('add', 'storagepath') ? undefined : (n) => openCreateObject('storage_path', n, (v) => { onsaved({ ...doc, storage_path: v }); saver.change('storage_path', v, true) })}
       onchange={(n) => { const v = (n[0] as number | undefined) ?? null; onsaved({ ...doc, storage_path: v }); saver.change('storage_path', v, true) }} />
+    <Suggest field={t('common.storage_path')} items={named(sug.storage_paths, data.storagePaths)} onpick={(v) => accept('storage_path', v)} />
   </div>
   {#if folders.enabled}
     <div class="f">
@@ -226,6 +283,7 @@
         {/each}
       </div>
     {/if}
+    <Suggest field={t('common.tags')} items={named(sug.tags, data.tags)} onpick={(v) => { const tags = [...doc.tags, v]; onsaved({ ...doc, tags }); saver.change('tags', tags, true) }} />
   </div>
 
   <div class="f">
@@ -253,18 +311,18 @@
               {#each def.extra_data?.select_options ?? [] as o (o.id)}<option value={o.id}>{o.label}</option>{/each}
             </select>
           {:else if def?.data_type === 'documentlink'}
-            <span class="d2-muted">{Array.isArray(c.value) ? (c.value as number[]).map((x) => '#' + x).join(', ') : '–'}</span>
+            <DocLinks label={def.name} self={doc.id} ids={Array.isArray(c.value) ? (c.value as number[]) : []} disabled={readonly} onchange={(ids) => setCf(i, ids, true)} />
           {:else if def?.data_type === 'longtext'}
             <textarea class="d2-textarea" value={(c.value as string) ?? ''} disabled={readonly} aria-label={def.name} oninput={(e) => setCf(i, e.currentTarget.value)} onblur={() => saver.flush()}></textarea>
           {:else}
             <input class="d2-input" type={def?.data_type === 'url' ? 'url' : 'text'} value={(c.value as string) ?? ''} disabled={readonly} aria-label={def?.name ?? ''} placeholder={def?.data_type === 'monetary' ? 'EUR0.00' : ''} oninput={(e) => setCf(i, e.currentTarget.value)} onblur={() => saver.flush()} />
           {/if}
-          {#if !readonly}<button type="button" class="d2-btn ghost sm icon" aria-label={t('common.remove', { PH: def?.name ?? '' })} onclick={() => removeCf(i)}><Icon name="x-lg" /></button>{/if}
+          {#if !readonly}<button type="button" class="d2-btn ghost sm icon" aria-label={t('common.remove', { PH: def?.name ?? '' })} title={t('common.remove', { PH: def?.name ?? '' })} onclick={() => removeCf(i)}><Icon name="x-lg" /></button>{/if}
         </div>
       </div>
     {/each}
     {#if !readonly}
-      <ObjectPicker label={t('common.add_field')} variant="chip" icon="plus-lg" options={data.customFields.filter((f) => !cfs.some((c) => c.field === f.id)).map((f) => ({ id: f.id, name: f.name }))} selected={[]} onchange={(_, id) => addCf(id)} />
+      <ObjectPicker label={t('common.add_field')} variant="chip" icon="plus-circle" options={data.customFields.filter((f) => !cfs.some((c) => c.field === f.id)).map((f) => ({ id: f.id, name: f.name }))} selected={[]} onchange={(_, id) => addCf(id)} />
     {/if}
   {/if}
 </form>
@@ -290,6 +348,9 @@
   }
   .status[data-state='error'] {
     color: var(--d2-danger);
+  }
+  .suggest {
+    margin-left: auto;
   }
   .errtxt {
     flex-basis: 100%;

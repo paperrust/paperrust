@@ -19,7 +19,7 @@ für mehr (Verteilen der App, Geräteverwaltung, Anbindung an Buchhaltung) stehe
   ([Konfiguration](configuration.md)).
 - **Mehrere Prozesse** (Webserver und Worker getrennt) gehen mit `PAPERRUST_CACHE=postgres`
   ([Konfiguration](configuration.md#message-broker)).
-- **Einstellungen** stellt ein Administrator in der Oberfläche ein (*Verwalten → Konfiguration → Server*);
+- **Einstellungen** stellt ein Administrator in der Oberfläche ein (*System → Konfiguration → Server*);
   in der Umgebung müssen nur Datenbank und `SECRET_KEY` stehen
   ([Einstellungen in der Oberfläche](configuration.md#settings-ui)).
 

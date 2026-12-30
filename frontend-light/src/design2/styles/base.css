@@ -76,10 +76,19 @@ textarea {
 .d2-ico svg {
   width: 100%;
   height: 100%;
-  fill: currentColor;
+  overflow: visible; /* icon on a fractional pixel: never cut its edge */
+}
+/* In buttons 18px whatever the text size: at 16px the lines of the icons (Lucide, lib/icons.ts) fall between two pixels
+   and get blurry. (`size` of an icon wins.) */
+:is(.d2-btn, .d2-menu-item, .chipbtn, .search) .d2-ico {
+  font-size: 18px;
+}
+/* Large icons (empty states, tiles): finer lines, otherwise they look heavy */
+.d2-ico.large .lucide {
+  stroke-width: 1.5;
 }
 
-/* Buttons */
+/* Buttons. Standard (which color, when an icon): docs/DESIGN2.md §2, guarded by tools/design2-buttons.test.mjs */
 .d2-btn {
   display: inline-flex;
   align-items: center;
@@ -119,8 +128,29 @@ textarea {
 .d2-btn.ghost:hover {
   background: var(--d2-surface-2);
 }
-.d2-btn.danger {
+.d2-btn.on {
+  background: var(--d2-accent-soft);
+  color: var(--d2-accent-text);
+}
+.d2-btn.danger,
+.d2-menu-item.danger {
   color: var(--d2-danger);
+}
+.d2-btn.danger:hover {
+  background: var(--d2-danger-soft);
+}
+/* last step of deleting (question in a dialog or panel) */
+.d2-btn.danger.primary {
+  border-color: var(--d2-danger);
+  background: var(--d2-danger);
+  color: var(--d2-surface);
+}
+.d2-btn.danger.primary:hover {
+  background: color-mix(in srgb, var(--d2-danger) 85%, var(--d2-text));
+}
+/* on the sidebar and the top bar (not in their menus) */
+:is(.hdr, .hdr .actions, .hdr .pop, #d2-nav .pop, #d2-nav .bottom) > .d2-btn.ghost:hover {
+  background: var(--d2-frame-hover);
 }
 .d2-btn.icon {
   width: var(--d2-control-h);
@@ -134,6 +164,13 @@ textarea {
 .d2-btn.sm.icon {
   width: 26px;
   padding: 0;
+}
+
+/* Link that opens a new tab (components/NewTab.svelte) */
+.d2-new-tab {
+  display: inline-flex;
+  margin-left: 4px;
+  vertical-align: baseline;
 }
 
 /* Inputs */
@@ -302,6 +339,11 @@ button.d2-chip {
 .d2-menu-item:hover,
 .d2-menu-item:focus-visible {
   background: var(--d2-surface-2);
+}
+.d2-menu-item:disabled {
+  background: none;
+  color: var(--d2-text-3);
+  cursor: default;
 }
 .d2-menu-sep {
   height: 1px;

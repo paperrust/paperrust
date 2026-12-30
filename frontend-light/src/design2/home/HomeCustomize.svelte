@@ -1,27 +1,15 @@
-<!-- "Customize home page": components on/off and order (dragging, up/down buttons or Alt+arrow up/down in the
-     row). Every change is saved immediately (ui_settings `paperrust.home.widgets`, per user).
-     Usable standalone, e.g. in Settings → Appearance. -->
+<!-- "Customize home page" as a list in Settings → Appearance (the home page itself uses CustomizePanel.svelte): components on/off and order (dragging, up/down buttons or Alt+arrow up/down in the
+     row). Every change is saved immediately (ui_settings `paperrust.home.widgets`, per user). -->
 <script lang="ts">
   import { tick } from 'svelte'
-  import { t, msg } from '../../lib/i18n'
+  import { t } from '../../lib/i18n'
   import { toastService } from '../../stores/toasts.svelte'
   import Icon from '../components/Icon.svelte'
   import { home } from './home.svelte'
-  import { available, moveWidget, moveWidgetTo, toggleWidget, type WidgetEntry, type WidgetId } from './widgets'
+  import { LABEL } from './labels'
+  import { available, moveWidget, moveWidgetTo, toggleWidget, type WidgetEntry } from './widgets'
 
   let { idPrefix = 'd2-hc' }: { idPrefix?: string } = $props()
-
-  const LABEL: Record<WidgetId, [string, string, string]> = {
-    ask: [msg('m.home.ask_archive'), msg('m.home.ask_archive_hint'), 'stars'],
-    deadlines: [msg('m.home.deadlines'), msg('m.home.deadlines_hint'), 'calendar-event'],
-    inbox: [msg('common.inbox'), msg('m.home.inbox_hint'), 'inbox'],
-    recent: [msg('m.home.recent'), msg('m.home.recent_hint'), 'clock-history'],
-    views: [msg('common.saved_views'), msg('m.home.views_hint'), 'bookmark'],
-    year: [msg('m.home.year_bar'), msg('m.home.year_bar_hint'), 'calendar3'],
-    stats: [msg('dashboard.statistics'), msg('m.home.stats_hint'), 'grid-1x2'],
-    upload: [msg('common.upload'), msg('m.home.upload_hint'), 'cloud-arrow-up'],
-    ai: [msg('m.ai.review_title'), msg('m.ai.widget_hint'), 'stars'],
-  }
 
   const list = $derived(home.list)
   const aiOn = $derived(home.aiOn)
@@ -107,7 +95,7 @@
     {/each}
   </ul>
   <div class="foot">
-    <button class="d2-btn sm" onclick={() => save(null)} id="{idPrefix}-reset"><Icon name="arrow-clockwise" />{t('m.home.restore_default')}</button>
+    <button class="d2-btn sm" onclick={() => save(null)} id="{idPrefix}-reset"><Icon name="arrow-counterclockwise" />{t('m.home.restore_default')}</button>
     <span class="d2-muted st" role="status" aria-live="polite">{status}</span>
   </div>
 </div>

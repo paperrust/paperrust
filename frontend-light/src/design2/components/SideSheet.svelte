@@ -1,10 +1,11 @@
-<!-- Side sheet instead of a centered dialog (docs/DESIGN2.md §4.6): on the right, full height, focus stays in the sheet. -->
+<!-- Side sheet instead of a centered dialog (docs/DESIGN2.md §4.6): on the right, full height, focus stays in the sheet.
+     center: a window in the middle for a short task that is not about the page behind it (upload). -->
 <script lang="ts">
   import { onMount, type Snippet } from 'svelte'
   import { t } from '../../lib/i18n'
   import Icon from './Icon.svelte'
   import { sheetCatchesEscape, sheetStack } from '../lib/focus'
-  let { title, onclose, width = '480px', children, footer = undefined }: { title: string; onclose: () => void; width?: string; children: Snippet; footer?: Snippet } = $props()
+  let { title, onclose, width = '480px', center = false, children, footer = undefined }: { title: string; onclose: () => void; width?: string; center?: boolean; children: Snippet; footer?: Snippet } = $props()
   let el: HTMLDivElement
   const id = `d2-sheet-${Math.random().toString(36).slice(2, 8)}`
   onMount(() => {
@@ -49,10 +50,10 @@
 </script>
 
 <div class="backdrop" role="presentation" onclick={onclose}></div>
-<div class="sheet" role="dialog" aria-modal="true" aria-labelledby={id} tabindex="-1" bind:this={el} {onkeydown} style:width>
+<div class="sheet" class:center role="dialog" aria-modal="true" aria-labelledby={id} tabindex="-1" bind:this={el} {onkeydown} style:width>
   <div class="head">
     <h2 {id}>{title}</h2>
-    <button class="d2-btn ghost icon close" aria-label={t('common.close')} onclick={onclose}><Icon name="x-lg" /></button>
+    <button class="d2-btn ghost icon close" aria-label={t('common.close')} title={t('common.close')} onclick={onclose}><Icon name="x-lg" /></button>
   </div>
   <div class="body d2-scroll">{@render children()}</div>
   {#if footer}<div class="foot">{@render footer()}</div>{/if}
@@ -77,6 +78,13 @@
     background: var(--d2-surface);
     box-shadow: var(--d2-shadow-2);
     outline: none;
+  }
+  .center {
+    inset: 50% auto auto 50%;
+    max-width: calc(100vw - 32px);
+    max-height: calc(100dvh - 32px);
+    transform: translate(-50%, -50%);
+    border-radius: var(--d2-r2);
   }
   .head {
     display: flex;

@@ -1,4 +1,4 @@
-<!-- Manage → System → Users and groups in the PaperRust design (docs/DESIGN2-ENTWIRREN.md §2). Table with tabs
+<!-- System → Users and groups in the PaperRust design (docs/DESIGN2-ENTWIRREN.md §2). Table with tabs
      Users | Groups and search; row = sidebar on the right (list stays visible). Data via v1 /api/users/ and
      /api/groups/ (like the classic page UsersGroups), roles via /rs/api/v2/roles (otherwise local default). -->
 <script lang="ts">
@@ -11,6 +11,7 @@
   import { listAllOf, patchOf } from '../../api/admin'
   import Icon from '../components/Icon.svelte'
   import Menu from '../components/Menu.svelte'
+  import PageBar from '../components/PageBar.svelte'
   import { onCommand } from '../lib/bus'
   import { loadRoles, resolveRoles, type Resolved } from '../api/roles'
   import { classify, userAccess, type RolesInfo } from './roles'
@@ -151,15 +152,14 @@
 
 <div class="ad-page" class:with-panel={!!sel}>
   <div class="ad-main">
-    <div class="ad-head">
-      <h1>{t('common.users_groups')}</h1>
-      {#if meSuper}<a class="d2-btn" href={router.href('roles')} onclick={(e) => { e.preventDefault(); router.navigate('roles') }}><Icon name="person-badge" />{t('m.admin.roles')}</a>{/if}
+    <PageBar title={t('common.users_groups')} info={t('admin.users.create_delete_edit_users')} infoLink="usage/#users-and-groups">
+      {#if meSuper}<a class="d2-btn sm" href={router.href('roles')} onclick={(e) => { e.preventDefault(); router.navigate('roles') }}><Icon name="person-badge" />{t('m.admin.roles')}</a>{/if}
       {#if tab === 'users' && session.can('add', 'user')}
-        <button type="button" class="d2-btn primary" onclick={() => open('users', null)}><Icon name="plus-lg" />{t('m.admin.add_user')}</button>
+        <button type="button" class="d2-btn primary sm" onclick={() => open('users', null)}><Icon name="plus-circle" />{t('m.admin.add_user')}</button>
       {:else if tab === 'groups' && session.can('add', 'group')}
-        <button type="button" class="d2-btn primary" onclick={() => open('groups', null)}><Icon name="plus-lg" />{t('m.admin.add_group')}</button>
+        <button type="button" class="d2-btn primary sm" onclick={() => open('groups', null)}><Icon name="plus-circle" />{t('m.admin.add_group')}</button>
       {/if}
-    </div>
+    </PageBar>
     <div class="ad-tools">
       <div class="ad-tabs" role="tablist" aria-label={t('common.users_groups')}>
         {#if canViewUsers}<button type="button" role="tab" id="ad-tab-users" class="ad-tab" aria-selected={tab === 'users'} aria-controls="ad-list" tabindex={tab === 'users' ? 0 : -1} onclick={() => setTab('users')} onkeydown={tabKey}>{t('common.users')}</button>{/if}
@@ -208,7 +208,7 @@
                   <td class="ad-col-actions" onclick={(e) => e.stopPropagation()}>
                     {#if (session.can('change', 'user') || session.can('delete', 'user')) && u.id !== meId}
                       <div class="mwrap">
-                        <button type="button" class="d2-btn ghost icon sm" aria-haspopup="menu" aria-expanded={menuFor === `u${u.id}`} aria-label={t('m.admin.more_actions', { PH: u.username })} onclick={() => (menuFor = menuFor === `u${u.id}` ? null : `u${u.id}`)}><Icon name="three-dots" /></button>
+                        <button type="button" class="d2-btn ghost icon sm" aria-haspopup="menu" aria-expanded={menuFor === `u${u.id}`} aria-label={t('m.admin.more_actions', { PH: u.username })} title={t('m.admin.more_actions', { PH: u.username })} onclick={() => (menuFor = menuFor === `u${u.id}` ? null : `u${u.id}`)}><Icon name="three-dots" /></button>
                         {#if menuFor === `u${u.id}`}
                           <Menu label={t('m.admin.more_actions', { PH: u.username })} onclose={() => (menuFor = null)}>
                             {#if session.can('change', 'user')}
@@ -249,7 +249,7 @@
                 <td class="ad-col-actions" onclick={(e) => e.stopPropagation()}>
                   {#if session.can('delete', 'group')}
                     <div class="mwrap">
-                      <button type="button" class="d2-btn ghost icon sm" aria-haspopup="menu" aria-expanded={menuFor === `g${g.id}`} aria-label={t('m.admin.more_actions', { PH: g.name })} onclick={() => (menuFor = menuFor === `g${g.id}` ? null : `g${g.id}`)}><Icon name="three-dots" /></button>
+                      <button type="button" class="d2-btn ghost icon sm" aria-haspopup="menu" aria-expanded={menuFor === `g${g.id}`} aria-label={t('m.admin.more_actions', { PH: g.name })} title={t('m.admin.more_actions', { PH: g.name })} onclick={() => (menuFor = menuFor === `g${g.id}` ? null : `g${g.id}`)}><Icon name="three-dots" /></button>
                       {#if menuFor === `g${g.id}`}
                         <Menu label={t('m.admin.more_actions', { PH: g.name })} onclose={() => (menuFor = null)}>
                           <button type="button" role="menuitem" class="d2-menu-item danger" onclick={() => open('groups', g.id, true)}><Icon name="trash" />{t('common.delete')}</button>

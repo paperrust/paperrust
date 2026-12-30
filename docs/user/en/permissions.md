@@ -31,7 +31,8 @@ permissions replace the current ones or are added to them.
 ### Permissions of new items
 
 - **Created in the web interface** (tag, document type, storage path …): the person who creates it
-  becomes the owner; nobody else gets any rights. You can change this in *Settings* under
+  becomes the owner; nobody else gets any rights. You can change this in *User Settings*
+  (classic interface: *Settings*) under
   **Permissions for new items** (owner, view rights, edit rights).
 - **Picked up from the consumption folder:** the document starts without an owner and without any
   extra permissions. Use [workflows](workflows.md#workflows) ("Set owner", "Give view rights" …)
@@ -41,7 +42,7 @@ permissions replace the current ones or are added to them.
 
 ## Users and groups
 
-In the PaperRust design you manage users and groups under *Manage → Users and groups*, in the
+In the PaperRust design you manage users and groups under *System → Users and groups*, in the
 classic interface under *Settings → Users and groups*. To manage them you need the global
 permissions "User" or "Group" yourself.
 
@@ -68,7 +69,7 @@ Instead of ticking every permission one by one, you give a user or a group a **r
   *Delete*. If you change something here, the user then has the role "Individual"; "Back to role …"
   restores the role.
 - **Own roles:** An administrator can switch the role mode from "Classic" to "Custom" (link in the
-  user management). Then *Manage → Roles* appears, where they create their own roles; the four roles
+  user management). Then *System → Roles* appears, where they create their own roles; the four roles
   serve as templates, "Administrator" stays fixed.
 - What is stored is still the normal permissions, as in paperless-ngx. Users from paperless-ngx show
   up as "Individual" if their permissions do not exactly match a role; nothing is changed by this.

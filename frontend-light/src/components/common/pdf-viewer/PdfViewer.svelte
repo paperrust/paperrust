@@ -20,6 +20,7 @@
     onafterloadcomplete,
     onrendered,
     onloaderror,
+    onfound,
   }: {
     src: string | undefined
     sourceRevision?: number
@@ -34,6 +35,8 @@
     onafterloadcomplete?: (pdf: { numPages: number }) => void
     onrendered?: () => void
     onloaderror?: (e: unknown) => void
+    /** result of `find`: number of the match shown and of all; `done` = all pages were searched */
+    onfound?: (r: { current: number; total: number; done: boolean }) => void
   } = $props()
 
   let container: HTMLDivElement
@@ -53,7 +56,23 @@
   let destroyed = false
 
   const onPageRendered = () => onrendered?.()
-  const onPagesInit = () => applyViewerState()
+  const onPagesInit = () => {
+    applyViewerState()
+    if (searched.length) find(searched)
+  }
+  const onMatchesCount = (evt: { matchesCount: { current: number; total: number } }) => onfound?.({ ...evt.matchesCount, done: true })
+  // state 0 = found, 1 = not found, 2 = found after starting over, 3 = still searching
+  const onFindState = (evt: { state: number; matchesCount: { current: number; total: number } }) => evt.state !== 3 && onfound?.({ ...evt.matchesCount, done: evt.state === 1 })
+
+  // searched texts (any of them); kept for a document that is still loading
+  let searched: string[] = []
+  /** Marks the texts on all pages and shows the next match from the current page on; no texts = remove the marks */
+  export function find(texts: string[], again = false, back = false) {
+    searched = texts
+    if (!pdfViewer?.pagesCount) return
+    if (!texts.length) eventBus.dispatch('findbarclose', { source: null })
+    else eventBus.dispatch('find', { source: null, type: again ? 'again' : '', query: texts, caseSensitive: false, entireWord: false, highlightAll: true, findPrevious: back, matchDiacritics: false })
+  }
   const onPageChanging = (evt: { pageNumber: number }) => {
     lastViewerPage = evt.pageNumber
     onpagechange?.(evt.pageNumber)
@@ -65,6 +84,8 @@
     eventBus = new V.EventBus()
     linkService = new V.PDFLinkService({ eventBus, externalLinkTarget: V.LinkTarget.BLANK, externalLinkRel: 'noopener noreferrer nofollow' })
     findController = new V.PDFFindController({ eventBus, linkService, updateMatchesCountOnProgress: false })
+    eventBus.on('updatefindmatchescount', onMatchesCount)
+    eventBus.on('updatefindcontrolstate', onFindState)
     ready = true
     setupResizeObserver()
     initViewer()
@@ -90,7 +111,13 @@
     const s = src
     const r = sourceRevision
     const p = password
-    if (!ready) return
+    if (!ready) {
+      // the first load takes these values; the next change has to count (else the first password entered is lost)
+      prevSrc = s
+      prevRev = r
+      prevPw = p
+      return
+    }
     if (s !== prevSrc || r !== prevRev || p !== prevPw) {
       const first = prevRev === -1
       prevSrc = s

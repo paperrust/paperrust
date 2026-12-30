@@ -11,7 +11,7 @@ The folder view exists only in PaperRust (not in paperless-ngx) and only in the 
 <a id="einschalten"></a>
 ## Switching it on
 
-The view is off by default. Switch it on under **Settings → Appearance → Folder view** (per user). The navigation
+The view is off by default. Switch it on under **User Settings → Display → Folder view** (per user). The navigation
 then shows the item **Folders**. Switching it off hides everything again; folders and assignments are kept.
 
 <a id="bedienen"></a>

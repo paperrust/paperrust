@@ -1,8 +1,8 @@
-// Tabs of the settings in the PaperRust design (docs/DESIGN2-ENTWIRREN.md §6): route settings/<section> → tab.
+// Tabs of the user settings in the PaperRust design (docs/DESIGN2-ENTWIRREN.md §6): route settings/<section> → tab.
 // The classic sections documents/permissions/general are together under "Documents".
 import { msg } from '../../lib/i18n'
 
-export type SettingsTab = 'display' | 'documents' | 'notifications' | 'account' | 'ai'
+export type SettingsTab = 'display' | 'documents' | 'notifications' | 'account' | 'about'
 
 export function settingsTab(section: string): SettingsTab {
   switch (section.toLowerCase()) {
@@ -15,8 +15,8 @@ export function settingsTab(section: string): SettingsTab {
     case 'account':
     case 'profile':
       return 'account'
-    case 'ai':
-      return 'ai'
+    case 'about':
+      return 'about'
     default:
       // '' | interface | display | unknown
       return 'display'

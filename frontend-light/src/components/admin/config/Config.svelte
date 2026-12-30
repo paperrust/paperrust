@@ -159,11 +159,11 @@
                                             {/if}
                                             {#if isSet(option.key)}
                                               {#if isExternal(option.config_key)}
-                                                <button type="button" class="btn btn-sm btn-link text-danger ms-auto pe-0" title={t('admin.config.use_externally_configured_value')} onclick={() => (form[option.key] = null)}>
+                                                <button type="button" class="btn btn-sm btn-link text-danger ms-auto pe-0 pr-action" title={t('admin.config.use_externally_configured_value')} onclick={() => (form[option.key] = null)}>
                                                     <pngx-bs-icon class="me-1" name="x">{@html icon('x')}</pngx-bs-icon>{t('admin.config.reset_external')}
                                                 </button>
                                               {:else}
-                                                <button type="button" class="btn btn-sm btn-link text-danger ms-auto pe-0" title={t('common.reset')} onclick={() => (form[option.key] = null)}>
+                                                <button type="button" class="btn btn-sm btn-link text-danger ms-auto pe-0 pr-action" title={t('common.reset')} onclick={() => (form[option.key] = null)}>
                                                     <pngx-bs-icon class="me-1" name="x">{@html icon('x')}</pngx-bs-icon>{t('common.reset')}
                                                 </button>
                                               {/if}

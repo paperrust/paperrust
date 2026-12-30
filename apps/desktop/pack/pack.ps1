@@ -366,6 +366,7 @@ Lizenz: GPL-3.0 (LICENSE). Fremdteile: THIRD-PARTY-LICENSES.txt
         Write-Utf8 (Join-Path $Out 'README.txt') ($readme -replace "`r?`n", "`r`n")
         Add-License 'PaperRust (paperrust, paperrust-desktop, paperrust-app, paperrust-migrate-db, paperrust-pdftool)' $Version 'GPL-3.0-only' 'https://github.com/paperrust/paperrust' 'LICENSE, NOTICE'
         Add-License 'paperless-ngx (Oberfläche static\, Schema, Verhalten)' '3.4.2' 'GPL-3.0' 'https://github.com/paperless-ngx/paperless-ngx' 'THIRD-PARTY-LICENSES\paperless-ngx\LICENSE'
+        Add-License 'Lucide-Symbole (light\)' '1.96.0' 'ISC, teils MIT (Feather)' 'https://lucide.dev' 'light\licenses\lucide.txt'
     }
 
     # ------------------------------------------------------------------ PostgreSQL

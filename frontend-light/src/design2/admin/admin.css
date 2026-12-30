@@ -18,20 +18,6 @@
   min-width: 0;
   min-height: 0;
 }
-.ad-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--d2-s2);
-  padding: var(--d2-s3) var(--d2-s4);
-  border-bottom: 1px solid var(--d2-border);
-}
-.ad-head h1 {
-  margin: 0 auto 0 0;
-  font-size: var(--d2-fs-xl);
-  font-weight: 600;
-  line-height: 1.25;
-}
 .ad-tools {
   display: flex;
   flex-wrap: wrap;
@@ -196,7 +182,7 @@
   display: flex;
   align-items: center;
   gap: var(--d2-s2);
-  min-height: 52px;
+  min-height: 48px;
   padding: 0 var(--d2-s2) 0 var(--d2-s4);
   border-bottom: 1px solid var(--d2-border);
 }
@@ -357,11 +343,6 @@
 }
 .ad-confirm .ad-line {
   justify-content: flex-end;
-}
-.d2-btn.ad-danger-solid {
-  border-color: var(--d2-danger);
-  background: var(--d2-danger);
-  color: var(--d2-surface);
 }
 .ad-toggle {
   position: relative;

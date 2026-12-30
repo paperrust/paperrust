@@ -8,7 +8,7 @@
 
 Viele Rechnungen und Briefe kommen heute per Mail. PaperRust kann Ihr Postfach regelmäßig
 abrufen und Anhänge (oder ganze Mails) als Dokumente ablegen. Sie brauchen dafür zwei Dinge. Im
-PaperRust-Design richten Sie Konten unter *Verwalten → E-Mail* ein und Regeln unter *Automatik →
+PaperRust-Design richten Sie Konten unter *System → E-Mail* ein und Regeln unter *Automatik →
 E-Mail-Abruf* (dort sehen Sie auch, welche Workflows nach einer Regel laufen – siehe
 [Automatik](automatik.md#mail)). In der klassischen Oberfläche liegt beides unter *Verwalten → E-Mail*.
 

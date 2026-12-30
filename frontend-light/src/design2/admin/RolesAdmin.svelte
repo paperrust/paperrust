@@ -1,4 +1,4 @@
-<!-- Manage → System → Roles (docs/DESIGN2-ENTWIRREN.md §1): role mode classic/custom and – in custom
+<!-- System → Roles (docs/DESIGN2-ENTWIRREN.md §1): role mode classic/custom and – in custom
      mode – create, copy, edit, delete own roles. Administrators (superusers) only. -->
 <script lang="ts">
   import './admin.css'
@@ -9,6 +9,7 @@
   import { toastService } from '../../stores/toasts.svelte'
   import Icon from '../components/Icon.svelte'
   import Menu from '../components/Menu.svelte'
+  import PageBar from '../components/PageBar.svelte'
   import { onCommand } from '../lib/bus'
   import { loadRoles, RolesError, setRoleMode } from '../api/roles'
   import { activeRoles, rolePerms, sortRoles, summarize, type Role, type RoleMode, type RolesInfo } from './roles'
@@ -77,11 +78,10 @@
 
 <div class="ad-page" class:with-panel={!!sel}>
   <div class="ad-main">
-    <div class="ad-head">
-      <h1>{t('m.admin.roles')}</h1>
-      <a class="d2-btn ghost" href={router.href('usersgroups')} onclick={(e) => { e.preventDefault(); router.navigate('usersgroups') }}><Icon name="people" />{t('common.users_groups')}</a>
-      {#if custom}<button type="button" class="d2-btn primary" onclick={() => open(null)}><Icon name="plus-lg" />{t('m.admin.add_role')}</button>{/if}
-    </div>
+    <PageBar title={t('m.admin.roles')}>
+      <a class="d2-btn sm" href={router.href('usersgroups')} onclick={(e) => { e.preventDefault(); router.navigate('usersgroups') }}><Icon name="people" />{t('common.users_groups')}</a>
+      {#if custom}<button type="button" class="d2-btn primary sm" onclick={() => open(null)}><Icon name="plus-circle" />{t('m.admin.add_role')}</button>{/if}
+    </PageBar>
 
     <div class="d2-scroll ad-list">
       {#if !meSuper}
@@ -96,7 +96,7 @@
           <h2 id="ad-mode-h">{t('m.admin.role_mode')}</h2>
           <div class="cards" role="radiogroup" aria-labelledby="ad-mode-h">
             {#each [['classic', 'm.admin.mode_classic', 'm.admin.mode_classic_hint'], ['custom', 'm.admin.mode_custom', 'm.admin.mode_custom_hint']] as [m, l, h] (m)}
-              <label class="card" class:on={info.mode === m}>
+              <label class="box" class:on={info.mode === m}>
                 <input type="radio" name="ad-mode" value={m} checked={info.mode === m} disabled={modeBusy || info.fallback} onchange={() => changeMode(m as RoleMode)} />
                 <span><span class="n">{t(l)}</span><span class="d">{t(h)}</span></span>
               </label>
@@ -125,7 +125,7 @@
                 <td class="ad-col-actions" onclick={(e) => e.stopPropagation()}>
                   {#if custom && !r.admin}
                     <div class="mwrap">
-                      <button type="button" class="d2-btn ghost icon sm" aria-haspopup="menu" aria-expanded={menuFor === String(r.id)} aria-label={t('m.admin.more_actions', { PH: roleName(r) })} onclick={() => (menuFor = menuFor === String(r.id) ? null : String(r.id))}><Icon name="three-dots" /></button>
+                      <button type="button" class="d2-btn ghost icon sm" aria-haspopup="menu" aria-expanded={menuFor === String(r.id)} aria-label={t('m.admin.more_actions', { PH: roleName(r) })} title={t('m.admin.more_actions', { PH: roleName(r) })} onclick={() => (menuFor = menuFor === String(r.id) ? null : String(r.id))}><Icon name="three-dots" /></button>
                       {#if menuFor === String(r.id)}
                         <Menu label={t('m.admin.more_actions', { PH: roleName(r) })} onclose={() => (menuFor = null)}>
                           <button type="button" role="menuitem" class="d2-menu-item" onclick={() => open(null, { copy: r })}>{t('m.admin.copy_role')}</button>
@@ -176,7 +176,7 @@
     gap: var(--d2-s2);
     max-width: 760px;
   }
-  .card {
+  .box {
     display: flex;
     align-items: flex-start;
     gap: var(--d2-s2);
@@ -186,22 +186,22 @@
     border-radius: var(--d2-r1);
     cursor: pointer;
   }
-  .card.on {
+  .box.on {
     border-color: var(--d2-accent);
     background: var(--d2-accent-soft);
   }
-  .card input {
+  .box input {
     margin: 3px 0 0;
     width: 16px;
     height: 16px;
     flex: none;
     accent-color: var(--d2-accent);
   }
-  .card .n {
+  .box .n {
     display: block;
     font-weight: 600;
   }
-  .card .d {
+  .box .d {
     display: block;
     color: var(--d2-text-2);
     font-size: var(--d2-fs-sm);
@@ -209,9 +209,6 @@
   .mwrap {
     position: relative;
     display: inline-block;
-  }
-  :global(.d2-menu-item.danger) {
-    color: var(--d2-danger);
   }
   .d2-badge {
     margin-left: var(--d2-s2);

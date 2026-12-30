@@ -9,6 +9,7 @@
   import { queryString } from '../../api/v1'
   import { toastService } from '../../stores/toasts.svelte'
   import Icon from '../components/Icon.svelte'
+  import PageBar from '../components/PageBar.svelte'
   import ReviewCard from './ReviewCard.svelte'
   import { aiStatus } from './status.svelte'
   import { applyReview, listReviews, type Review } from './api'
@@ -101,27 +102,27 @@
 </script>
 
 <div class="rl" id="d2-ai-review">
-  <header class="d2-pane-head head">
-    <h1><Icon name="stars" />{t('m.ai.review_title')}</h1>
+  {#snippet tabs()}
     <div class="seg" role="tablist" aria-label={t('m.ai.review_title')}>
       <button role="tab" aria-selected={tab === 'open'} class:on={tab === 'open'} onclick={() => setTab('open')} id="d2-ai-tab-open">
         {t('m.ai.tab_open')}{#if status?.pending}<span class="cnt">{status.pending}</span>{/if}
       </button>
       <button role="tab" aria-selected={tab === 'done'} class:on={tab === 'done'} onclick={() => setTab('done')} id="d2-ai-tab-done">{t('m.ai.tab_done')}</button>
     </div>
-    <span class="grow"></span>
+  {/snippet}
+  <PageBar title={t('m.ai.review_title')} info={t('m.ai.review_intro')} extra={tabs}>
     {#if tab === 'open' && canEdit && sureTotal > 0}
-      <button class="d2-btn primary sm" disabled={bulkBusy} onclick={applyAllSure} id="d2-ai-apply-all-sure"><Icon name="check2" />{t('m.ai.apply_all_sure', { PH: sureTotal })}</button>
+      <button class="d2-btn primary sm" disabled={bulkBusy} onclick={applyAllSure} id="d2-ai-apply-all-sure">{t('m.ai.apply_all_sure', { PH: sureTotal })}</button>
     {/if}
     <button class="d2-btn ghost sm icon" onclick={() => load()} title={t('m.ai.reload')} aria-label={t('m.ai.reload')}><Icon name="arrow-clockwise" /></button>
-  </header>
+  </PageBar>
 
   <div class="body d2-scroll">
     {#if status && !status.enabled}
       <div class="d2-empty">
         <Icon name="stars" size="2.5rem" />
         <p>{t('m.ai.off_hint')}</p>
-        {#if status.can_configure}<a class="d2-btn" href={router.href('settings/ai')}><Icon name="gear" />{t('m.ai.open_settings')}</a>{/if}
+        {#if status.can_configure}<a class="d2-btn" href={router.href('ai')}><Icon name="gear" />{t('m.ai.open_settings')}</a>{/if}
       </div>
     {:else if failed}
       <div class="d2-empty">
@@ -136,7 +137,6 @@
         {#if status?.auto_mode === 'off' && tab === 'open'}<p class="d2-muted">{t('m.ai.auto_off_hint')}</p>{/if}
       </div>
     {:else}
-      <p class="d2-muted intro">{t('m.ai.review_intro')}</p>
       <div class="list">
         {#each reviews as r (r.id)}
           <ReviewCard review={r} doc={docs[r.document] ?? null} {canEdit} onchange={changed} />
@@ -158,21 +158,6 @@
     height: 100%;
     background: var(--d2-bg);
   }
-  .head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--d2-s3);
-  }
-  h1 {
-    display: flex;
-    align-items: center;
-    gap: var(--d2-s2);
-    font-size: var(--d2-fs-xl);
-  }
-  .grow {
-    flex: 1;
-  }
   .seg {
     display: inline-flex;
     border: 1px solid var(--d2-border-strong);
@@ -183,7 +168,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 30px;
+    height: 26px;
     padding: 0 var(--d2-s3);
     border: 0;
     background: var(--d2-surface);
@@ -204,10 +189,6 @@
     flex: 1;
     min-height: 0;
     padding: var(--d2-s4);
-  }
-  .intro {
-    max-width: 70ch;
-    margin-bottom: var(--d2-s3);
   }
   .list {
     display: flex;

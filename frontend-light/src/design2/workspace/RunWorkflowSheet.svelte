@@ -4,6 +4,7 @@
      forceDefault = initial value of the switch (on for a single document, idea from paperless-ngx dev #14760);
      singleDocument = texts for one document instead of for a selection. -->
 <script lang="ts">
+  import Icon from '../components/Icon.svelte'
   import { untrack } from 'svelte'
   import { t } from '../../lib/i18n'
   import type { ManualWorkflow } from '../../api/v1'
@@ -52,7 +53,7 @@
   <p class="hint">{singleDocument ? t('common.ignore_trigger_filters_document') : t("common.ignore_workflows_trigger_filters")}</p>
   {#snippet footer()}
     <button class="d2-btn" onclick={onclose} disabled={busy}>{t('common.cancel')}</button>
-    <button class="d2-btn primary" onclick={run} disabled={busy || workflowId === null} id="d2-run-workflow-confirm">{t('common.run')}</button>
+    <button class="d2-btn primary" onclick={run} disabled={busy || workflowId === null} id="d2-run-workflow-confirm"><Icon name="play" />{t('common.run')}</button>
   {/snippet}
 </SideSheet>
 

@@ -3,7 +3,8 @@
 [Deutsch](../troubleshooting.md) · [Documentation overview](README.md)
 
 Start with PaperRust's log (stderr or service log; verbosity via `PAPERRUST_LOG`, e.g.
-`PAPERRUST_LOG=debug`) and the pages *Settings → System status* and *Tasks* in the UI.
+`PAPERRUST_LOG=debug`) and the pages *Settings → System status* (PaperRust design: *User Settings →
+Documents → System status*) and *Tasks* in the UI.
 
 <a id="start"></a>
 

@@ -1,6 +1,6 @@
 // Vitest: icons of the PaperRust design (docs/DESIGN2-ENTWIRREN.md §7 – "no wrong icons").
 import { describe, expect, it } from 'vitest'
-import { ico, iconNames, SYMBOL } from './icons'
+import { classicIcon, ico, icoSize, iconNames, SYMBOL } from './icons'
 import { applyDensity, densityOf } from './theme'
 import manageHost from '../manage/ManageHost.svelte?raw'
 import sections from '../manage/sections.ts?raw'
@@ -14,7 +14,29 @@ describe('Symbole', () => {
     const names = new Set(iconNames())
     const missing = Object.entries(SYMBOL).filter(([, n]) => !names.has(n))
     expect(missing).toEqual([])
-    for (const n of Object.values(SYMBOL)) expect(ico(n)).toContain('<svg aria-hidden="true"')
+    for (const n of Object.values(SYMBOL)) expect(ico(n)).toMatch(/^<svg [^>]*aria-hidden="true"[^>]*><./)
+  })
+  it('jeder fest geschriebene Name im PaperRust-Design hat ein Symbol', () => {
+    const names = new Set(iconNames())
+    const files = import.meta.glob<string>(['../**/*.{svelte,ts}', '!../**/*.test.ts'], { query: '?raw', import: 'default', eager: true })
+    const missing = Object.entries(files).flatMap(([f, s]) => [...s.matchAll(/(?:<Icon name="|\bicon(?:: |=)['"])([a-z0-9-]+)['"]/g)].map((m) => m[1]).filter((n) => !names.has(n)).map((n) => `${f}: ${n}`))
+    expect(missing).toEqual([])
+  })
+  it('klassische Bausteine: Lucide nur in diesem Design, Marken bleiben', async () => {
+    const { icon, setIconSource } = await import('../../components/common/bootstrap-icon/icon')
+    expect(icon('trash')).toContain('bi-trash')
+    setIconSource(classicIcon)
+    try {
+      expect(icon('trash')).toContain('class="lucide" width="18" height="18"')
+      expect(icon('trash', '1em', '1em')).toContain('width="1em" height="1em"')
+      expect(classicIcon('google')).toBe('')
+    } finally {
+      setIconSource(undefined)
+    }
+    expect(icon('trash')).toContain('bi-trash')
+  })
+  it('große Symbole behalten ihre Größe, übliche sind 18 px', () => {
+    expect(['1rem', '1.125rem', '1.2rem', '0.75rem', '2rem', undefined].map(icoSize)).toEqual(['18px', '18px', '18px', '0.75rem', '2rem', undefined])
   })
   it('kein Symbol steht für zwei Bedeutungen', () => {
     const seen = new Map<string, string>()

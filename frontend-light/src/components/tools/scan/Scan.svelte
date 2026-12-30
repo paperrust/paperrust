@@ -2,6 +2,8 @@
      Choose scanner, source/duplex/resolution/color, then progress and result. API: /api/x-scan/… (crates/pl-scan).
      The result goes into processing like an upload and belongs to the logged-in user. -->
 <script lang="ts">
+  import D2Icon from '../../common/d2/D2Icon.svelte'
+  import NewTab from '../../common/d2/NewTab.svelte'
   import { withPrefix } from '../../../lib/script-prefix'
   import { onDestroy, onMount } from 'svelte'
   import { t } from '../../../lib/i18n'
@@ -127,7 +129,7 @@
       </a>
     {/if}
     <a class="btn btn-sm btn-outline-secondary" href={DOCS} target="_blank" rel="noopener noreferrer">
-      <pngx-bs-icon name="question-circle" class="me-1">{@html icon('question-circle')}</pngx-bs-icon>{t('common.documentation')}
+      <pngx-bs-icon name="question-circle" class="me-1">{@html icon('question-circle')}</pngx-bs-icon>{t('common.documentation')}<NewTab />
     </a>
   </PageHeader>
 </pngx-page-header>
@@ -139,10 +141,11 @@
     {:else if loadError}
       <div class="alert alert-danger">{loadError}</div>
     {:else if !scanners.length}
-      <div class="alert alert-info">
+      <div class="alert alert-info pr-empty">
+        <D2Icon name="printer" class="" />
         <p class="mb-2">{t('scan.no_scanners')}</p>
         {#if isSuperuser}
-          <a class="btn btn-sm btn-primary" href={router.href('tools/scanners')}>{t('scan.add_scanner')}</a>
+          <a class="btn btn-sm btn-primary" href={router.href('tools/scanners')}><D2Icon name="plus-circle" />{t('scan.add_scanner')}</a>
         {:else}
           <span class="small">{t('scan.ask_admin')}</span>
         {/if}
@@ -156,7 +159,7 @@
               <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
               <span>{job.pages ? t('scan.scanning_pages', { PH: String(job.pages) }) : t('scan.scanning')}</span>
             </div>
-            <button class="btn btn-outline-danger btn-sm" type="button" onclick={cancel}>{t('scan.cancel')}</button>
+            <button class="btn btn-outline-danger btn-sm pr-neutral" type="button" onclick={cancel}>{t('scan.cancel')}</button>
           {:else if job.state === 'processing'}
             <div class="d-flex align-items-center gap-2">
               <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
@@ -166,7 +169,7 @@
             <div class="alert alert-success mb-3" role="status">
               <pngx-bs-icon name="check-circle" class="me-1">{@html icon('check-circle')}</pngx-bs-icon>{t('scan.done', { PH: String(job.pages) })}
             </div>
-            <button class="btn btn-primary btn-sm me-2" type="button" onclick={again}>{t('scan.scan_more')}</button>
+            <button class="btn btn-primary btn-sm me-2" type="button" onclick={again}><D2Icon name="printer" />{t('scan.scan_more')}</button>
             {#if session.can('view', 'paperlesstask')}
               <a class="btn btn-outline-secondary btn-sm" href={router.href('tasks')}>{t('common.tasks')}</a>
             {/if}

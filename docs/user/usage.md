@@ -22,7 +22,7 @@ Was ein Dokument an Angaben haben kann:
 | **Dokument** | eine eingelesene Datei samt allem, was PaperRust darüber weiß |
 | **Korrespondent** | wer das Dokument geschickt hat oder wer es bekommt – Person, Firma, Amt |
 | **Tag** | ein Etikett. Ein Dokument kann beliebig viele Tags tragen – anders als in einem Ordner steckt es damit nie nur in einer Schublade. |
-| **Ordner** (optional) | eine Ablage als Baum: Ein Dokument liegt in höchstens einem Ordner, sonst unter „Unsortiert“. Ordner sind zunächst ausgeschaltet und erscheinen erst, wenn Sie unter *Einstellungen → Darstellung → Ordneransicht* „Ordneransicht anzeigen“ einschalten (nur im PaperRust-Design). Tags bleiben daneben bestehen. Siehe [Ordner](folders.md). |
+| **Ordner** (optional) | eine Ablage als Baum: Ein Dokument liegt in höchstens einem Ordner, sonst unter „Unsortiert“. Ordner sind zunächst ausgeschaltet und erscheinen erst, wenn Sie unter *Benutzereinstellungen → Darstellung → Ordneransicht* „Ordneransicht anzeigen“ einschalten (nur im PaperRust-Design). Tags bleiben daneben bestehen. Siehe [Ordner](folders.md). |
 | **Dokumenttyp** | welche Art Dokument es ist, z. B. Rechnung, Vertrag, Kontoauszug |
 | **Speicherpfad** | wo und unter welchem Namen die Datei auf der Platte liegt, siehe [Speicherpfade](storage-paths.md#storage-paths) |
 | **Hinzugefügt** | wann PaperRust das Dokument eingelesen hat. Dieses Datum bleibt fest. |
@@ -39,26 +39,54 @@ Sie öffnen PaperRust im Browser unter `/rs/app/` (die Startadresse `/` leitet d
 Ohne eigene Wahl öffnet sich das **PaperRust-Design** (Adresse `/rs/app/m/`):
 
 - **Links die Navigation:** **Startseite**, **Posteingang** (neue, noch nicht bearbeitete Dokumente),
-  **Alle Dokumente**, **Ordner** (nur bei eingeschalteter [Ordneransicht](folders.md)), Ihre gespeicherten Ansichten, **Automatik** (Workflows, E-Mail-Abruf,
-  KI-Vorschläge – siehe [Automatik](automatik.md)), **Verwalten** (Tags, Korrespondenten,
-  Dokumenttypen, Speicherpfade, benutzerdefinierte Felder, Benutzer und Gruppen, Konfiguration,
-  Aufgaben, Protokolle, Papierkorb, Scannen, Schutz, Freigabelinks usw.) und **Einstellungen**.
+  **Alle Dokumente**, **Ordner** (nur bei eingeschalteter [Ordneransicht](folders.md)), Ihre gespeicherten Ansichten. Darunter vier Gruppen, ein Klick klappt sie auf: **Automatik** (Workflows, E-Mail-Abruf,
+  KI-Vorschläge – siehe [Automatik](automatik.md)), **Attribute** (Tags,
+  Korrespondenten, Dokumenttypen, Speicherpfade, benutzerdefinierte Felder), **Ordnen** (gespeicherte
+  Ansichten, Freigabelinks, ASN-Etiketten, Scannen, Papierkorb) und **System** (Benutzer und Gruppen,
+  E-Mail-Konten, Scanner, Schutz, Datei-Aufgaben, Protokolle, KI, Konfiguration). Ist die Navigation auf
+  Symbole eingeklappt, öffnet sich eine Gruppe als Menü. Ganz unten stehen das Benutzermenü (Mein Profil, Hell/Dunkel,
+  Tastenkürzel, Zur klassischen Oberfläche wechseln, Über PaperRust, Abmelden) und daneben die
+  **Benutzereinstellungen** (Zahnrad). Am rechten Rand ziehen Sie die Leiste breiter oder schmaler, ein
+  Doppelklick dort stellt die Standardbreite wieder her.
   Was Sie nicht dürfen, wird nicht angezeigt.
-- **Oben:** das Suchfeld (auch mit **Strg + K**, siehe [Globale Suche](#global-search)), der Knopf
-  **Hochladen**, die Benachrichtigungen und das Benutzermenü (Mein Profil, Hell/Dunkel,
-  Tastenkürzel, Dokumentation, **Rundgang starten**, Zur klassischen Oberfläche wechseln, Abmelden).
+- **Oben:** der Knopf, der die Navigation auf Symbole einklappt, das Suchfeld (auch mit **Strg + K**, siehe [Globale Suche](#global-search)), der Knopf
+  **Hochladen**, der Umschalter für **hell, dunkel oder wie das System**, der **Rundgang** (Wegweiser), die Dokumentation
+  (Fragezeichen, öffnet einen neuen Tab) und die **Glocke**. Auf dem Handy stehen Hell/Dunkel, Rundgang und Dokumentation
+  im Benutzermenü.
+- **Die Glocke** zeigt Hintergrundaufgaben und darunter Meldungen. Ein Punkt blinkt blau, solange Aufgaben laufen oder
+  warten, ein roter bleibt, bis Sie die fehlgeschlagenen Aufgaben ausblenden, kein Punkt heißt: alles in Ordnung; die Zahl
+  zählt ungelesene Meldungen. Bei den Aufgaben steht, was läuft, was wartet, was fehlgeschlagen ist und was zuletzt fertig
+  wurde (alle unter *System → Datei-Aufgaben*). Meldungen sind Antworten auf eigene Klicks, zum Beispiel wenn sich etwas
+  nicht speichern ließ. Sie bleiben in diesem Browser-Tab, bis Sie sie leeren oder die Seite neu laden. Leeren blendet
+  fehlgeschlagene Aufgaben nicht aus.
 - **Arbeitsplatz:** Liste, Vorschau und Angaben stehen nebeneinander. Nur die einzelnen Bereiche
   rollen, Kopfleiste und Navigation bleiben stehen. Auf dem Handy wird daraus eine Leiste unten.
+- **Tabs:** Jedes geöffnete Dokument bekommt einen eigenen Tab über der Vorschau. So bleiben mehrere offen, und
+  Sie wechseln zwischen ihnen. Einen Tab schließen Sie mit dem ×, der mittleren Maustaste oder **w**; **h** und
+  **l** gehen zum vorherigen und nächsten Tab. Wer mit **j** und **k** durch die Liste geht, benutzt dafür einen
+  einzigen Tab (Titel kursiv); ein Doppelklick darauf behält ihn. Ein Rechtsklick auf einen Tab (Tastatur:
+  Menütaste oder **Umschalt+F10**) schließt die anderen Tabs, die links oder rechts davon oder alle. Tabs überstehen das Neuladen der Seite und
+  enden mit dem Schließen des Browser-Tabs oder dem Abmelden.
 
-Neu bei PaperRust? Der **Rundgang** zeigt in zwölf Schritten die wichtigsten Stellen. Sie starten
-ihn im Benutzermenü (**Rundgang starten**) oder unter *Einstellungen*.
+Neu bei PaperRust? Der **Rundgang** zeigt in dreizehn Schritten die wichtigsten Stellen. Sie
+starten ihn mit dem Wegweiser oben. Unter *Benutzereinstellungen → Darstellung → Rundgang* blenden Sie den Knopf aus;
+**Rundgang starten** steht dann im Benutzermenü.
 
-Die **klassische Oberfläche** sieht aus wie paperless-ngx. Sie wählen sie unter *Einstellungen →
+Die **klassische Oberfläche** sieht aus wie paperless-ngx. Sie wählen sie unter *Benutzereinstellungen →
 Darstellung → Design der Oberfläche* oder über „Zur klassischen Oberfläche wechseln“ im
 Benutzermenü. **Beide Wege speichern die Wahl für Ihr Konto:** Auch nach der nächsten Anmeldung und
 auf anderen Geräten öffnet sich dann die klassische Oberfläche, bis Sie wieder zurückwechseln. (Nur
 wer seine Einstellungen nicht speichern darf, wechselt damit bloß für den Moment.) Beide Oberflächen
 arbeiten mit denselben Daten. Wo sich die Bedienung unterscheidet, nennt diese Seite beide Wege.
+
+<a id="farben"></a><a id="colors"></a>
+
+### Farben
+
+Unter *Benutzereinstellungen → Darstellung → Farben* wählen Sie die Farben von Seitenleiste, Kopfleiste und Seiten:
+**Dunkle Tinte** (Standard), **Warmes Papier**, **Espresso** oder **Kühler Schiefer**. Jede Auswahl gibt es hell und dunkel;
+zwischen hell, dunkel und Systemeinstellung wechseln Sie mit dem Knopf in der Kopfleiste. Die Wahl gilt für Ihr Konto, auch auf
+anderen Geräten. Die klassische Oberfläche behält ihre eigenen Farben.
 
 <a id="sprache"></a><a id="language"></a>
 
@@ -68,7 +96,7 @@ Die Oberfläche spricht **10 Sprachen**: Deutsch, Englisch, Französisch, Italie
 Niederländisch, Portugiesisch (Brasilien), Polnisch, Tschechisch und Schwedisch. Alle Texte hat
 PaperRust selbst geschrieben.
 
-Gewählt wird im PaperRust-Design unter *Einstellungen → Darstellung → Sprache*, in der klassischen
+Gewählt wird im PaperRust-Design unter *Benutzereinstellungen → Darstellung → Sprache*, in der klassischen
 Oberfläche unter *Einstellungen → Allgemein → Sprache*. Nach dem Wechsel lädt die Seite neu. Ohne
 Wahl nimmt PaperRust die Sprache des Browsers. Ist das keine der zehn (etwa Japanisch oder Dänisch), erscheinen die Texte auf Englisch,
 Datum und Zahlen aber im Format Ihrer Sprache. Schweizerdeutsch (`de-CH`) bekommt die deutschen Texte.
@@ -82,14 +110,15 @@ hatte, sieht nach dem Umstieg Englisch, bis er neu wählt.
 
 Die **Startseite** (in der englischen Oberfläche „Dashboard“) erscheint nach der Anmeldung.
 
-Im **PaperRust-Design** besteht sie aus Bausteinen. Bei einem neuen Konto sind vier davon schon
+Im **PaperRust-Design** besteht sie aus Bausteinen. Bei einem neuen Konto sind fünf davon schon
 eingeschaltet: **Posteingang** (neueste Dokumente im Posteingang), **Fristen und Termine**, **Zuletzt
-hinzugefügt** und **Gespeicherte Ansichten**. Diese Inhalte liefert PaperRust selbst – Sie haben dafür
+hinzugefügt**, **Gespeicherte Ansichten** und **Dokumente nach Dateityp**. Diese Inhalte liefert PaperRust selbst – Sie haben dafür
 keine Ansicht gespeichert. Der Baustein „Gespeicherte Ansichten“ zeigt nur
 [gespeicherte Ansichten](#saved-views), die Sie für die Startseite markiert haben, und bleibt bis
 dahin leer. Ist die KI eingeschaltet, kommen „Frage ans Archiv“ und die KI-Vorschläge dazu. Weitere
-Bausteine (Jahresleiste, Statistik, Hochladen), die Reihenfolge und das Ausblenden stellen Sie unter
-*Einstellungen → Darstellung → Startseite anpassen* ein.
+Bausteine (Jahresleiste, Statistik, Hochladen), die Reihenfolge und das Ausblenden stellen Sie auf der Startseite mit
+**Startseite anpassen** ein: Unten öffnet sich eine Leiste zum Ein- und Ausschalten, und die Bausteine ziehen
+Sie direkt an ihren Platz. Bei „Dokumente nach Dateityp“ wählen Sie dabei auch zwischen Balken und Ring. Dasselbe geht unter *Benutzereinstellungen → Darstellung → Startseite anpassen*.
 
 In der **klassischen Oberfläche** füllen Sie die Startseite mit gespeicherten Ansichten, die Sie als
 Kachel einblenden – etwa „Im Posteingang“ oder „Noch zu erledigen“.
@@ -103,10 +132,24 @@ Dateien können Sie in beiden Oberflächen einfach irgendwo fallen lassen.
 Unter **Dokumente** sehen Sie alle Dokumente, auf die Sie Zugriff haben – als Tabelle oder als
 Karten. Über der Liste filtern Sie nach Tags, Korrespondenten, Dokumenttypen, Speicherpfaden,
 Datum, benutzerdefinierten Feldern und mehr. Das Textfeld der Filterleiste sucht im
-**PaperRust-Design** in Titel und Inhalt; einen Umschalter für andere Sucharten hat es dort nicht.
-In der **klassischen Oberfläche** wählen Sie am Textfeld, worin gesucht wird: Titel, Titel und
-Inhalt, ASN oder [erweiterte Suche](#document-searches). Wer gezielt nach einer ASN oder mit der
-erweiterten Suchsyntax suchen will, nimmt dafür also die klassische Oberfläche.
+**PaperRust-Design** in Titel und Inhalt; die Treffer zeigen die Stelle mit Ihren Wörtern. Außerdem:
+
+- In den Menüs für Tags, Korrespondent, Typ und Speicherpfad **schließt** das Minuszeichen Dokumente
+  **aus**, etwa alles außer dem Tag „Steuer“. Bei Tags wählen Sie, ob **alle** oder **mindestens eines**
+  zutreffen muss.
+- **Datum** kennt Zeiträume wie „Letzte 3 Monate“, für das Dokumentdatum und den Tag des Hinzufügens.
+- **Weitere Filter** enthält ASN, Duplikate und die [erweiterte Suche](#document-searches).
+- Die beiden Knöpfe über der Liste wechseln zwischen **Liste und Tabelle**. **Spalten** wählt und ordnet
+  die Spalten der Tabelle, auch benutzerdefinierte Felder; ein Klick auf die Überschrift sortiert.
+  Ein Dokument öffnet sich aus der Tabelle in voller Breite; der erste Tab oben führt zur Tabelle zurück.
+- **Im Dokument suchen**: <kbd>Strg</kbd> + <kbd>F</kbd> oder die Lupe über dem offenen Dokument durchsucht alle
+  Seiten. Darunter steht, ob der Text auch in Notizen, Verlauf oder anderen Versionen vorkommt; ein Klick führt hin.
+  Wer ein Dokument aus einer Suche öffnet, sieht die gesuchten Wörter schon markiert.
+- **Notizen mitsuchen** in der Filterleiste findet Dokumente auch über ihre Notizen, dort nur ganze Wörter.
+- Ruht die Maus auf dem kleinen Bild eines Dokuments, erscheint eine **Vorschau**.
+
+In der **klassischen Oberfläche** wählen Sie am Textfeld, worin gesucht wird: Titel, Titel und Inhalt,
+ASN oder erweiterte Suche.
 
 Haken Sie Dokumente an, um viele auf einmal zu ändern: Tags, Korrespondent, Dokumenttyp,
 Speicherpfad, benutzerdefinierte Felder oder „Sichtbar für“ (Rechte) setzen, löschen, Workflows
@@ -121,11 +164,11 @@ Archivdateien.
 
 Ein Klick auf ein Dokument öffnet die Detailansicht mit Vorschau und Angaben.
 
-Im **PaperRust-Design** gibt es die Reiter **Details**, **Notizen**, **Verlauf** und **Inhalt** (der
-erkannte Text); auf schmalen Bildschirmen kommt **Vorschau** als Reiter dazu. Notizen und Verlauf
+Im **PaperRust-Design** gibt es die Reiter **Details**, **Notizen**, **Verlauf**, **Inhalt** (der
+erkannte Text, mit **Text korrigieren** änderbar) und **Versionen**; auf schmalen Bildschirmen kommt **Vorschau** als Reiter dazu. Notizen und Verlauf
 erscheinen nur, wenn sie eingeschaltet sind und Sie sie sehen dürfen. Eigene Reiter für Metadaten und
 Rechte gibt es hier nicht: Die Angaben zur Datei (hinzugefügt, geändert, ursprünglicher Dateiname,
-Seitenzahl, Dateityp) stehen unten im Reiter **Details**, und die Rechte stellen Sie ebenfalls dort
+Seitenzahl, Dateityp) stehen unten im Reiter **Details** (Größen und Prüfsummen unter **Dateidetails**), und die Rechte stellen Sie ebenfalls dort
 im Feld **Sichtbar für** ein. Änderungen speichert das PaperRust-Design von selbst.
 
 In der **klassischen Oberfläche** sind Inhalt, Metadaten, Notizen, Berechtigungen und Verlauf je ein
@@ -136,7 +179,7 @@ Sie den Namen ins Auswahlfeld und wählen **„… neu anlegen“**. PaperRust l
 ihn sofort zu.
 
 **Das Aktionsmenü** des Dokuments (im PaperRust-Design oben rechts) enthält: PDF-Editor, Schwärzen,
-Verkleinern, In PDF umwandeln, Neu verarbeiten, Drucken, Original herunterladen, per E-Mail senden,
+Verkleinern, Passwort entfernen (sobald ein geschütztes PDF mit seinem Passwort geöffnet ist), In PDF umwandeln, Neu verarbeiten, Ähnliche Dokumente, Drucken, Original herunterladen, per E-Mail senden,
 Freigabelinks und Workflow ausführen. Was davon erscheint, hängt vom Dateityp und Ihren Rechten ab.
 Die PDF-Werkzeuge erklärt [PDF-Werkzeuge](pdf-tools.md).
 
@@ -152,7 +195,8 @@ nachreichen oder zwei Dokumente zusammenlegen.
 - Titel, Tags, Korrespondent, Dokumenttyp, Speicherpfad und benutzerdefinierte Felder gehören dem
   Dokument als Ganzem (der „Wurzel“), nicht einer einzelnen Version.
 - Suche und angezeigter Inhalt nehmen immer die neueste Version.
-- In den Dokumentdetails wählen Sie eine ältere Version aus. Vorschau, Inhalt, Datei-Metadaten und
+- In den Dokumentdetails wählen Sie eine ältere Version aus (PaperRust-Design: Reiter **Versionen**; dort
+  laden Sie Versionen auch hoch, benennen und löschen sie). Vorschau, Inhalt, Datei-Metadaten und
   Herunterladen zeigen dann diese Version.
 - Auf der Platte bekommen Versionsdateien den normalen Dateinamen mit Endung `_v1`, `_v2` usw.
 - Löschen Sie eine Version (nicht die Wurzel), bleiben alle Angaben erhalten; die nächstjüngere
@@ -161,7 +205,7 @@ nachreichen oder zwei Dokumente zusammenlegen.
 **Zusammenlegen:** In der Dokumentliste zwei oder mehr Dokumente anhaken und **Als Versionen
 zusammenführen** wählen. Sie bestimmen, welches Dokument die Wurzel ist – dessen Angaben und Rechte
 bleiben, die anderen werden zu Versionen. Die Wurzel darf schon Versionen haben, die anderen
-Dokumente nicht. Einzeln geht es über das Menü **Versionen** eines Dokuments: **Vorhanden** wählt
+Dokumente nicht. Einzeln geht es über das Menü **Versionen** eines Dokuments in der klassischen Oberfläche: **Vorhanden** wählt
 ein anderes Dokument und hängt es als Version an.
 
 Dabei gilt:
@@ -175,13 +219,13 @@ Dabei gilt:
 
 ### Verwaltungslisten
 
-Unter **Verwalten** pflegen Sie Tags, Korrespondenten, Dokumenttypen, Speicherpfade und
-benutzerdefinierte Felder (Bereich **Attribute**), außerdem gespeicherte Ansichten, Freigabelinks
-und E-Mail-Konten. In jeder Liste können Sie Einträge anlegen, ändern, löschen und ihre Rechte
-festlegen. Benutzer und Gruppen, Konfiguration (Anwendung und Server), Aufgaben, Protokolle und Papierkorb
-liegen im selben Bereich, sichtbar je nach Ihren Rechten. Workflows und Mail-Regeln stehen im
-PaperRust-Design im Bereich [Automatik](automatik.md), in der klassischen Oberfläche unter
-*Verwalten*.
+Die Navigation des PaperRust-Designs hat für jede Art von Liste eine Gruppe. Unter **Attribute** pflegen
+Sie Tags, Korrespondenten, Dokumenttypen, Speicherpfade und benutzerdefinierte Felder, unter **Ordnen**
+gespeicherte Ansichten, Freigabelinks und den Papierkorb. In jeder Liste können Sie Einträge anlegen,
+ändern, löschen und ihre Rechte festlegen. E-Mail-Konten, Benutzer und Gruppen, Konfiguration (Anwendung
+und Server), Datei-Aufgaben und Protokolle stehen unter **System**, sichtbar je nach Ihren Rechten.
+Workflows und Mail-Regeln stehen unter [Automatik](automatik.md). In der klassischen Oberfläche stehen
+Workflows und Mail-Regeln unter *Verwalten*.
 
 <a id="nested-tags"></a>
 
@@ -240,8 +284,9 @@ und ohne gespeichertes Server-Passwort im Scanner geht es mit dem [Scan-Eingang]
 
 ### Hochladen über die Weboberfläche
 
-Klicken Sie oben auf **Hochladen** oder ziehen Sie Dateien an irgendeine Stelle der Oberfläche. Den
-Fortschritt sehen Sie oben rechts in der Verarbeitungsanzeige.
+Klicken Sie oben auf **Hochladen**: In dem Fenster legen Sie Dateien ab oder wählen sie mit **Dateien auswählen** aus.
+Sie können Dateien auch ohne das Fenster an irgendeine Stelle der Oberfläche ziehen. Den Fortschritt sehen Sie im
+Fenster und, wenn es geschlossen ist, unten rechts.
 
 <a id="usage-mobile_upload"></a><a id="mobile-upload"></a>
 
@@ -270,8 +315,9 @@ verloren, falls Sie die Kopie absichtlich wollten.
 Doppelte finden Sie so:
 
 - In den Dokumentdetails erscheint der Reiter **Duplikate** mit allen gleichen Dokumenten, die Sie
-  sehen dürfen (auch solche im Papierkorb).
-- In der Dokumentliste wählen Sie im Auswahlmenü des Textfilters **Duplikate**.
+  sehen dürfen (auch solche im Papierkorb). Im PaperRust-Design stehen sie oben unter **Details**.
+- In der Dokumentliste wählen Sie im Auswahlmenü des Textfilters **Duplikate** (PaperRust-Design:
+  **Weitere Filter**).
 - Über die API: `has_duplicates=true`.
 
 Sollen Doppelte gar nicht erst hinein, setzen Sie
@@ -289,7 +335,7 @@ Sprach-KI. In den Dokumentdetails erscheinen die Vorschläge neben den Feldern; 
 einem Klick oder ignorieren sie.
 
 Für Dokumente mit Posteingangs-Tag holt PaperRust die Vorschläge beim Öffnen automatisch. Wollen Sie
-das nicht, schalten Sie unter *Einstellungen* „Vorschläge für Dokumente im Posteingang automatisch
+das nicht, schalten Sie unter *Benutzereinstellungen* (klassische Oberfläche: *Einstellungen*) „Vorschläge für Dokumente im Posteingang automatisch
 abrufen“ aus; dann gibt es Vorschläge nur über den Knopf **Vorschlagen**. Ist ein KI-Dienst
 eingerichtet, kann er die Vorschläge zusätzlich liefern, siehe [KI-Funktionen](ai.md).
 
@@ -316,7 +362,7 @@ anzumelden**. Er sieht so aus: `{paperrust-url}/share/{zufälliger-code}`.
   erstellen“. PaperRust packt im Hintergrund ein ZIP-Archiv und gibt Ihnen einen einzigen Link. Den
   Stand (ausstehend, in Arbeit, bereit, fehlgeschlagen) sehen Sie unter „Freigabelinks für mehrere
   Dokumente verwalten“; dort können Sie fehlgeschlagene Pakete neu erstellen oder Links löschen.
-- Alle Links verwalten Sie außerdem unter *Verwalten → Freigabelinks*.
+- Alle Links verwalten Sie außerdem unter *Ordnen → Freigabelinks*.
 - Ist ein Link abgelaufen oder gelöscht, landet der Besucher auf der Anmeldeseite.
 
 > [!TIP]
@@ -391,7 +437,7 @@ Abläufe stehen dort unter „System“. Abschalten lässt sich das mit
 
 ## Papierkorb
 
-Gelöschte Dokumente landen erst im **Papierkorb** (unter *Verwalten → Papierkorb*). Dort bleiben
+Gelöschte Dokumente landen erst im **Papierkorb** (unter *Ordnen → Papierkorb*). Dort bleiben
 Datei und alle Angaben vollständig erhalten, und Sie können das Dokument jederzeit zurückholen.
 
 Endgültig weg ist ein Dokument erst, wenn Sie es im Papierkorb löschen oder die Frist abläuft. Die
@@ -435,13 +481,15 @@ Tags, die sich in der Praxis bewähren:
 ## Gespeicherte Ansichten
 
 Haben Sie in der Dokumentliste Filter, Sortierung und Spalten so eingestellt, wie Sie es brauchen,
-sichern Sie das über *Ansichten → Speichern als…*. Eine gespeicherte Ansicht
+sichern Sie das über *Ansichten → Speichern als…* (PaperRust-Design: **Ansicht speichern** unter den Filtern). Zum
+Ändern öffnen Sie die Ansicht im PaperRust-Design, wählen **Filter bearbeiten**, dann **Ansicht
+speichern** und **aktualisieren**. Eine gespeicherte Ansicht
 
 - erscheint auf Wunsch in der Seitenleiste, auf der Startseite oder an beiden Stellen,
 - hat eine eigene Seitengröße und Anzeige (Tabelle, kleine oder große Karten),
 - lässt sich über Rechte mit anderen Benutzern teilen.
 
-Ändern und sortieren unter *Verwalten → Gespeicherte Ansichten*. Über die API: `/api/saved_views/`.
+Ändern und sortieren unter *Ordnen → Gespeicherte Ansichten*. Über die API: `/api/saved_views/`.
 
 <a id="searching"></a><a id="suche"></a><a id="basic-usage_searching"></a>
 
@@ -456,7 +504,7 @@ Korrespondenten, Dokumenttypen, Speicherpfade, Benutzer, Gruppen, Mail-Konten un
 und benutzerdefinierte Felder. Nötig sind mindestens 3 Zeichen. Pro Art zeigt sie bis zu 3 Treffer,
 und nur Dinge, die Sie sehen dürfen.
 
-Dokumente sucht sie im Volltext (Titel und Inhalt). Schalten Sie unter *Einstellungen* „Ergebnisse
+Dokumente sucht sie im Volltext (Titel und Inhalt). Schalten Sie unter *Benutzereinstellungen* (klassische Oberfläche: *Einstellungen*) „Ergebnisse
 der erweiterten Suche weglassen“ ein, sucht sie nur noch im Titel. Mit dem Knopf neben dem Suchfeld
 öffnen Sie die vollständige Trefferliste in der Dokumentliste.
 
@@ -763,7 +811,7 @@ durchsuchbares PDF). Geprüft ist das mit nachgestellten Antworten, noch nicht g
 Azure-Dienst.
 
 Einrichten über die [Einstellungen zu Remote-OCR](configuration.md#PAPERRUST_REMOTE_OCR_ENGINE), als
-Umgebungsvariable oder unter *Verwalten → Konfiguration*.
+Umgebungsvariable oder unter *System → Konfiguration*.
 
 Zwei Betriebsarten ([`PAPERRUST_REMOTE_OCR_MODE`](configuration.md#PAPERRUST_REMOTE_OCR_MODE)):
 

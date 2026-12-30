@@ -1,5 +1,6 @@
 <!-- Port of admin/tasks/tasks.component.html (route tasks). Host <pngx-tasks> in App.svelte. -->
 <script lang="ts">
+  import D2Icon from '../../common/d2/D2Icon.svelte'
   import '../../../styles/components/tasks.css'
   import { onDestroy } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
@@ -288,7 +289,7 @@
     <div class="small text-muted">
       {#if hasMore}
         {t('admin.tasks.tasks', { INTERPOLATION: tasks.length, INTERPOLATION_1: count })}
-        <button class="btn btn-link show-all p-0 ms-2 align-baseline" type="button" onclick={() => setSection(section)}>
+        <button class="btn btn-link show-all p-0 ms-2 align-baseline pr-action" type="button" onclick={() => setSection(section)}>
           {t('common.show_all')}<pngx-bs-icon class="ms-1" width="1em" height="1em" name="arrow-right">{@html ricon('arrow-right', '1em', '1em')}</pngx-bs-icon>
         </button>
       {:else}
@@ -558,7 +559,7 @@
   </div>
 
   {#if isFiltered}
-    <button class="btn btn-link py-0 ms-md-auto" onclick={resetFilters}>
+    <button class="btn btn-link py-0 ms-md-auto pr-action" onclick={resetFilters}>
       <pngx-bs-icon width="1em" height="1em" name="x">{@html icon('x', '1em', '1em')}</pngx-bs-icon><small>{t('common.reset_filters')}</small>
     </button>
   {/if}
@@ -575,5 +576,5 @@
     </div>
   {/each}
 {:else if !loading || pagedTasks.length > 0}
-  <div class="alert alert-secondary fst-italic">{t('admin.tasks.no_tasks_match_current')}</div>
+  <div class="alert alert-secondary fst-italic pr-empty"><D2Icon name="list-task" class="" />{t('admin.tasks.no_tasks_match_current')}</div>
 {/if}

@@ -1,7 +1,9 @@
 /* Classic components (administration/settings) in the PaperRust design (docs/DESIGN2.md §4.6).
    Loaded lazily only with the Bootstrap style of the classic UI. Bootstrap variables → design tokens,
    dialogs as side sheets, protect the shell's own base rules against Bootstrap reboot. */
-html.d2 {
+/* body too: with "like the system" the classic theme sets its dark values there */
+html.d2,
+html.d2 body {
   --bs-body-font-family: var(--d2-font);
   --bs-body-bg: var(--d2-surface);
   --bs-body-color: var(--d2-text);
@@ -11,12 +13,14 @@ html.d2 {
   --bs-emphasis-color: var(--d2-text);
   --bs-border-radius: var(--d2-r1);
   --pr-bg-alt: var(--d2-surface-2);
+  --pr-bg-darker: var(--d2-bg);
 }
 html.d2 body {
   height: 100%;
   background: var(--d2-bg);
   font-family: var(--d2-font);
   font-size: var(--d2-fs-md);
+  line-height: var(--d2-lh);
   letter-spacing: 0;
 }
 /* Shell elements keep their look (reboot sets spacing on headings/paragraphs/lists) */
@@ -26,6 +30,7 @@ html.d2 body {
 .d2-classic {
   padding: var(--d2-s4) var(--d2-s5) var(--d2-s6);
   background: var(--d2-surface);
+  line-height: 1.5;
 }
 .d2-classic :is(h1, h2, h3, h4, h5, h6) {
   margin-bottom: 0.5rem;
@@ -36,6 +41,182 @@ html.d2 body {
 /* Page header of the classic components: not sticky, the shell already has a fixed header */
 .d2-classic .sticky-top {
   position: static;
+}
+/* Title and actions of the classic components are in the bar of the shell (components/PageBar.svelte) */
+.d2-classic pngx-page-header {
+  display: none;
+}
+/* Buttons of the classic components after the button standard (docs/DESIGN2.md §2). Classes set only for this design:
+   pr-main-action = filled, pr-neutral = outlined although filled/red in the classic design, pr-action = text link that
+   is an action (outlined here), pr-delete = red, pr-icon-first = icon left instead of right.
+   !important: styles/base.scss and the Bootstrap utilities use it too */
+html.d2 .btn:is(.btn-outline-primary, .btn-outline-secondary, .btn-outline-danger, .btn-outline-warning, .btn-secondary, .btn-light, .btn-dark, .pr-neutral, .pr-action) {
+  border: 1px solid var(--d2-border-strong) !important;
+  background-color: var(--d2-surface) !important;
+  color: var(--d2-text) !important;
+  font-weight: 500;
+}
+html.d2 .btn:is(.btn-outline-primary, .btn-outline-secondary, .btn-outline-danger, .btn-outline-warning, .btn-secondary, .btn-light, .btn-dark, .pr-neutral, .pr-action):is(:hover, :active, .show):not(:disabled) {
+  background-color: var(--d2-surface-2) !important;
+  text-decoration: none;
+}
+html.d2 .btn:is(.btn-outline-danger:not(.pr-neutral), .pr-delete) {
+  color: var(--d2-danger) !important;
+}
+html.d2 .btn:is(.btn-outline-danger:not(.pr-neutral), .pr-delete):is(:hover, :active):not(:disabled) {
+  background-color: var(--d2-danger-soft) !important;
+}
+html.d2 .btn:is(.btn-primary, .btn-warning, .pr-main-action):not(.pr-neutral, [aria-pressed='true']) {
+  border-color: var(--d2-accent) !important;
+  background-color: var(--d2-accent) !important;
+  color: var(--d2-on-accent) !important;
+}
+html.d2 .btn:is(.btn-primary, .btn-warning, .pr-main-action):not(.pr-neutral, [aria-pressed='true']):is(:hover, :active):not(:disabled) {
+  background-color: var(--d2-accent-hover) !important;
+}
+html.d2 .btn.btn-danger:not(.pr-main-action) {
+  border-color: var(--d2-danger);
+  background-color: var(--d2-danger);
+  color: var(--d2-surface);
+}
+/* Switches: the chosen one like the chosen entry of the navigation, not filled like a main action */
+html.d2 .btn-check:checked + .btn,
+html.d2 .btn[aria-pressed='true'],
+html.d2 .btn.btn-outline-primary.active {
+  border-color: var(--d2-accent) !important;
+  background-color: var(--d2-accent-soft) !important;
+  color: var(--d2-accent-text) !important;
+  z-index: 1;
+}
+html.d2 .btn:disabled {
+  opacity: 0.55;
+}
+html.d2 .btn.pr-action {
+  --bs-btn-font-size: var(--d2-fs-sm);
+  padding: 2px var(--d2-s2) !important;
+  line-height: 1.4 !important;
+  white-space: nowrap;
+}
+html.d2 .btn.pr-icon-first {
+  display: inline-flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  gap: 4px;
+}
+html.d2 .btn.pr-icon-first pngx-bs-icon {
+  margin: 0 !important;
+}
+/* ... in the title bar as small as the shell's own actions */
+html.d2 .d2-pagebar .btn-toolbar {
+  align-items: center;
+  gap: var(--d2-s2);
+}
+html.d2 .d2-pagebar .btn.btn-sm {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  margin: 0 !important;
+  padding: 0 var(--d2-s2);
+  border-radius: var(--d2-r1);
+  font-size: var(--d2-fs-sm);
+}
+html.d2 .d2-pagebar .btn.btn-sm[hidden] {
+  display: none;
+}
+html.d2 .d2-pagebar .btn-group > .btn.btn-sm:not(:first-child) {
+  margin-left: -1px !important;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+html.d2 .d2-pagebar .btn-group > .btn.btn-sm:not(:last-child) {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+/* Links to another page of the web (documentation) are links, with the mark of common/d2/NewTab.svelte */
+html.d2 .d2-pagebar .btn.btn-sm[target='_blank'] {
+  border-color: transparent !important;
+  background: none !important;
+  color: var(--d2-link) !important;
+}
+html.d2 .d2-pagebar .btn.btn-sm[target='_blank']:hover {
+  text-decoration: underline;
+}
+html.d2 .d2-pagebar .btn[target='_blank'] > pngx-bs-icon:not(.pr-new-tab) {
+  display: none;
+}
+html.d2 pngx-bs-icon.pr-new-tab {
+  margin-left: 4px;
+}
+html.d2 pngx-bs-icon.pr-new-tab svg {
+  width: 12px !important;
+  height: 12px !important;
+}
+/* Messages in the colors of this design instead of Bootstrap's */
+html.d2 .alert {
+  --alert: var(--d2-border-strong);
+  border-color: color-mix(in srgb, var(--alert) 45%, var(--d2-surface)) !important;
+  border-radius: var(--d2-r1);
+  background: var(--d2-surface-2) !important;
+  color: var(--d2-text) !important;
+}
+html.d2 .alert-warning {
+  --alert: var(--d2-warn);
+  background: var(--d2-warn-soft) !important;
+}
+html.d2 .alert-danger {
+  --alert: var(--d2-danger);
+  background: var(--d2-danger-soft) !important;
+}
+html.d2 .alert-success {
+  --alert: var(--d2-ok);
+  background: var(--d2-ok-soft) !important;
+}
+/* "Nothing here yet" as the empty state of this design (.d2-empty) */
+html.d2 .alert.pr-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--d2-s2);
+  padding: var(--d2-s6);
+  border: 0 !important;
+  background: none !important;
+  color: var(--d2-text-3) !important;
+  font-size: var(--d2-fs-md);
+  font-style: normal !important;
+  text-align: center;
+}
+html.d2 .alert.pr-empty > pngx-bs-icon svg {
+  width: 32px;
+  height: 32px;
+  stroke-width: 1.5;
+}
+html.d2 .d2-classic .row:has(> div > .pr-empty) > div {
+  width: 100%;
+}
+/* Icons in buttons as in styles/base.css (.d2-ico): 18px */
+html.d2 .btn:is(:not(.btn-link), .pr-action) pngx-bs-icon svg {
+  width: 18px;
+  height: 18px;
+}
+html.d2 .d2-pagebar :is(.input-group-text, .form-control, .form-check-label) {
+  font-size: var(--d2-fs-sm);
+}
+html.d2 .d2-pagebar .input-group {
+  flex-wrap: nowrap;
+  width: auto;
+}
+@media (max-width: 575.98px) {
+  html.d2 .d2-pagebar .input-group:has(.form-check) {
+    flex-wrap: wrap;
+    gap: var(--d2-s2);
+  }
+}
+html.d2 .d2-pagebar .input-group-text {
+  background: none;
+}
+html.d2 .d2-pagebar .form-check {
+  margin: 0 !important;
+  white-space: nowrap;
 }
 /* Dialogs as side sheet on the right, full height */
 html.d2 .modal {
@@ -59,12 +240,6 @@ html.d2 .modal-content {
 html.d2 .modal-body {
   overflow: auto;
 }
-html.d2 .btn-primary {
-  --bs-btn-bg: var(--d2-accent);
-  --bs-btn-border-color: var(--d2-accent);
-  --bs-btn-hover-bg: var(--d2-accent-hover);
-  --bs-btn-hover-border-color: var(--d2-accent-hover);
-}
 /* Density (Settings → Appearance): row height of the tables and lists of the classic components */
 html.d2 .d2-classic .table > :not(caption) > * > * {
   padding-top: var(--d2-cell-py);
@@ -75,9 +250,50 @@ html.d2 .d2-classic .list-group-item {
   padding-bottom: calc(var(--d2-cell-py) + 0.125rem);
 }
 /* Rust sparingly: links of the classic components without rust (rust only for primary button, selection, focus) */
-html.d2 .d2-classic a:not(.btn):not(.nav-link):not(.dropdown-item):not(.list-group-item) {
+html.d2 .d2-classic a:not(.btn, [role='tab']):not(.nav-link):not(.dropdown-item):not(.list-group-item) {
   color: var(--d2-link);
 }
+/* Names in lists that open the entry and the chosen area: accent as text, readable in dark mode as well */
+html.d2 .d2-classic .btn-link:not(.pr-action, .text-danger),
+html.d2 .d2-classic .nav-underline .nav-link.active {
+  color: var(--d2-accent-text);
+}
+/* Tabs look the same everywhere: neutral, the chosen one in the text color */
+html.d2 .d2-classic .nav-tabs .nav-link { color: var(--d2-text-2); }
+html.d2 .d2-classic .nav-tabs .nav-link:hover,
+html.d2 .d2-classic .nav-tabs .nav-link.active { color: var(--d2-text); }
+/* Settings pages whose own tab row is hidden (our tab bars replace it): their box hung below that row without a top
+   edge. Here it is a complete card like the other settings. */
+html.d2 .d2-classic :is(pngx-settings > form, pngx-settings-system) > .nav-tabs + div {
+  border: 1px solid var(--d2-border) !important;
+  border-radius: var(--d2-r2);
+  background: var(--d2-surface);
+  box-shadow: none !important;
+}
+.d2-classic:has(> :is(pngx-settings, pngx-settings-system)) { background: var(--d2-bg); }
+html.d2 .d2-classic .card.bg-light { background: var(--d2-surface-2) !important; }
+/* Attribute tabs on the phone: one row to swipe instead of three */
+@media (max-width: 767.98px) {
+  html.d2 .d2-classic .nav-underline { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  html.d2 .d2-classic .nav-underline .nav-link { white-space: nowrap; }
+}
+/* Mail lists: the row actions as a menu until there is room for the buttons (the classic page switches at 576px) */
+@media (max-width: 1099.98px) {
+  html.d2 .d2-classic pngx-mail .btn-group.d-block.d-sm-none { display: block !important; }
+  html.d2 .d2-classic pngx-mail .btn-toolbar.d-none.d-sm-flex { display: none !important; }
+  html.d2 .d2-classic pngx-mail .row > .col-3 { width: 12%; }
+}
+@media (max-width: 575.98px) {
+  html.d2 .d2-classic pngx-mail .row > .col-2 { width: 30%; }
+  html.d2 .d2-classic pngx-mail .row > .col-3 { width: 25%; }
+}
+html.d2 .d2-classic pngx-mail .row > .d-flex.d-sm-block { align-content: center; }
+/* Saved views on a tablet: two fields per row, the name stays readable */
+@media (min-width: 768px) and (max-width: 991.98px) {
+  html.d2 .d2-classic pngx-saved-views .list-group-item .row > .col-md { flex: 1 0 45%; }
+}
+/* both columns of the settings start at the same height */
+html.d2 .d2-classic pngx-settings .row > [class*='col-xl'] > h5:first-child { margin-top: 0 !important; }
 /* Row actions of the attribute lists always in one row (correspondents has one column more than
    document types and wrapped otherwise; feedback 2026-11-17). */
 html.d2 .d2-classic td:last-child .btn-toolbar { flex-wrap: nowrap; }

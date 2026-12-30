@@ -1,6 +1,7 @@
 <!-- Port of common/confirm-button/confirm-button.component.html (button + ngbPopover "Sure? Yes").
      Host <pngx-confirm-button> in the parent markup. -->
 <script lang="ts">
+  import D2Icon from '../../common/d2/D2Icon.svelte'
   import '../../../styles/components/confirm-button.css'
   import { t } from '../../../lib/i18n'
   import { icon } from '../bootstrap-icon/icon'
@@ -41,11 +42,11 @@
 <button type="button" class="btn {buttonClasses}" onclick={onClick} {disabled} use:popover.triggerEl>
   {#if iconName}
     <pngx-bs-icon class:me-1={label} name={iconName}>{@html icon(iconName)}</pngx-bs-icon>
-  {/if}{label}</button>
+  {:else if buttonClasses.includes('danger')}<D2Icon name="trash" />{/if}{label}</button>
 {#if popover.open}
   <ngb-popover-window role="tooltip" class="popover popover-slim" id={popover.id} use:popover.windowEl><div class="popover-arrow" data-popper-arrow></div><div class="popover-body">
     <div>
-      {confirmMessage}&nbsp;<button class="btn btn-link btn-sm text-danger p-0 m-0 lh-1" type="button" onclick={onConfirm}>{t('common.yes')}</button>
+      {confirmMessage}&nbsp;<button class="btn btn-link btn-sm text-danger p-0 m-0 lh-1 pr-action" class:pr-delete={buttonClasses.includes('danger')} type="button" onclick={onConfirm}>{t('common.yes')}</button>
     </div>
   </div></ngb-popover-window>
 {/if}

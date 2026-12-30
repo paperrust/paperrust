@@ -1,9 +1,11 @@
-<!-- Port of common/page-header/page-header.component.html (title, ID badge). Host <pngx-page-header> in the parent markup. -->
+<!-- Port of common/page-header/page-header.component.html (title, ID badge). Host <pngx-page-header> in the parent markup.
+     In the PaperRust design a host shows title and actions in its own fixed bar (lib/page-bar.svelte.ts). -->
 <script lang="ts">
   import '../../../styles/components/page-header.css'
-  import type { Component, Snippet } from 'svelte'
+  import { getContext, type Component, type Snippet } from 'svelte'
   import { t } from '../../../lib/i18n'
   import { icon } from '../bootstrap-icon/icon'
+  import { PAGE_BAR, type PageBarSlot } from '../../../lib/page-bar.svelte'
   let {
     title,
     id = undefined,
@@ -13,10 +15,21 @@
     loading = false,
     children,
   }: { title: string; id?: number; subTitle?: string; info?: string; infoLink?: string; loading?: boolean; children?: Snippet } = $props()
+  const slot = getContext<PageBarSlot | undefined>(PAGE_BAR)
+  $effect.pre(() =>
+    slot?.fill({
+      get title() { return title },
+      get subTitle() { return subTitle },
+      get info() { return info },
+      get infoLink() { return infoLink },
+      get loading() { return loading },
+      get children() { return children },
+    }),
+  )
   // Load the info popover (ngbPopover) only when a page needs it – keeps the Popper popover out of the first call
   let Info = $state<Component<{ info: string; infoLink?: string }> | null>(null)
   $effect(() => {
-    if (info && !Info) import('./PageHeaderInfo.svelte').then((m) => (Info = m.default))
+    if (info && !Info && !slot) import('./PageHeaderInfo.svelte').then((m) => (Info = m.default))
   })
   let copied = $state(false)
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -29,6 +42,7 @@
   }
 </script>
 
+{#if !slot}
 <div class="row pt-3 pb-2 align-items-center">
   <div class="col-md text-truncate">
     <h3 class="d-flex align-items-center mb-2 mb-md-1 pr-lh-14">
@@ -59,3 +73,4 @@
     {@render children?.()}
   </div>
 </div>
+{/if}

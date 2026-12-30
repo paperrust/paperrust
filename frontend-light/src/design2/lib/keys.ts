@@ -5,9 +5,13 @@ export type Command =
   | 'help'
   | 'upload'
   | 'search'
+  | 'find'
   | 'next'
   | 'prev'
   | 'open'
+  | 'next-tab'
+  | 'prev-tab'
+  | 'close-tab'
   | 'toggle-select'
   | 'select-all'
   | 'escape'
@@ -40,14 +44,18 @@ export interface KeyEntry {
 }
 
 /** Commands that need a document list (handled by workspace/Workspace.svelte and the document view) */
-const WORKSPACE_COMMANDS = new Set<Command>(['next', 'prev', 'toggle-select', 'select-all', 'edit-title'])
+const WORKSPACE_COMMANDS = new Set<Command>(['next', 'prev', 'next-tab', 'prev-tab', 'close-tab', 'toggle-select', 'select-all', 'edit-title', 'find'])
 
 const ALL_KEYS: Omit<KeyEntry, 'scope'>[] = [
   { keys: ['Ctrl', 'K'], cmd: 'palette', label: msg('m.app.command_palette_search') },
   { keys: ['/'], cmd: 'search', label: msg('m.app.search_documents') },
+  { keys: ['Ctrl', 'F'], cmd: 'find', label: msg('m.workspace.find_document') },
   { keys: ['?'], cmd: 'help', label: msg('common.keyboard_shortcuts') },
   { keys: ['j'], cmd: 'next', label: msg('m.app.next_document') },
   { keys: ['k'], cmd: 'prev', label: msg('m.app.previous_document') },
+  { keys: ['l'], cmd: 'next-tab', label: msg('m.app.next_tab') },
+  { keys: ['h'], cmd: 'prev-tab', label: msg('m.app.previous_tab') },
+  { keys: ['w'], cmd: 'close-tab', label: msg('m.app.close_tab') },
   { keys: ['↑', '↓'], cmd: 'next', label: msg('m.app.move_in_list_focused') },
   { keys: ['x'], cmd: 'toggle-select', label: msg('m.app.select_document') },
   { keys: ['Ctrl', 'A'], cmd: 'select-all', label: msg('common.select_all') },
@@ -73,7 +81,7 @@ export function keysFor(inWorkspace: boolean): KeyEntry[] {
 const GO: Record<string, Command> = { o: 'go-overview', i: 'go-inbox', d: 'go-documents', a: 'go-assistant', m: 'go-manage', s: 'go-settings' }
 
 /**
- * Stateful translator (for "g then x"). `typing` = focus in input field: then only Ctrl+K and Esc.
+ * Stateful translator (for "g then x"). `typing` = focus in input field: then only Ctrl+K, Ctrl+F and Esc.
  */
 export class KeyInterpreter {
   private pendingG: number | null = null
@@ -82,6 +90,7 @@ export class KeyInterpreter {
   interpret(e: KeyLike, typing: boolean): Command | null {
     const mod = e.ctrlKey || e.metaKey
     if (mod && !e.altKey && e.key.toLowerCase() === 'k') return 'palette'
+    if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') return 'find'
     if (e.key === 'Escape') return 'escape'
     if (typing) return null
     if (mod && e.key.toLowerCase() === 'a') return 'select-all'
@@ -103,6 +112,12 @@ export class KeyInterpreter {
         return 'next'
       case 'k':
         return 'prev'
+      case 'l':
+        return 'next-tab'
+      case 'h':
+        return 'prev-tab'
+      case 'w':
+        return 'close-tab'
       case 'x':
         return 'toggle-select'
       case 'e':

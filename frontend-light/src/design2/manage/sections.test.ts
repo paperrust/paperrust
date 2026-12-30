@@ -80,6 +80,9 @@ describe('Einstellungen: Reiter', () => {
     expect(settingsTab('general')).toBe('documents')
     expect(settingsTab('notifications')).toBe('notifications')
     expect(settingsTab('account')).toBe('account')
+    expect(settingsTab('about')).toBe('about')
+    // moved to System, App.svelte redirects
+    expect(settingsTab('ai')).toBe('display')
     expect(settingsTab('unbekannt')).toBe('display')
   })
 })

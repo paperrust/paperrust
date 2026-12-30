@@ -3,6 +3,7 @@
      PaperRust (pl-pdftools §4.1): hint which version is redacted, version choice for new links and the
      version per link – a link to the main document shows version 1, not the redacted version. -->
 <script lang="ts">
+  import NewTab from '../../common/d2/NewTab.svelte'
   import '../../../styles/components/share-links-dialog.css'
   import { onMount } from 'svelte'
   import { t } from '../../../lib/i18n'
@@ -108,12 +109,12 @@
   {#if paperrustShareMode === 'local'}
     <div class="alert alert-warning small m-2" role="note">
       {t('ui.links_only_work_computer')}
-      <a class="ms-1" href={paperrustShareDocsUrl} target="_blank" rel="noopener noreferrer">{t('common.read_more')}</a>
+      <a class="ms-1" href={paperrustShareDocsUrl} target="_blank" rel="noopener noreferrer">{t('common.read_more')}<NewTab /></a>
     </div>
   {:else if paperrustShareMode === 'lan'}
     <div class="alert alert-info small m-2" role="note">
       {t('ui.sharing_in_local_network')}
-      <a class="ms-1" href={paperrustShareDocsUrl} target="_blank" rel="noopener noreferrer">{t('common.read_more')}</a>
+      <a class="ms-1" href={paperrustShareDocsUrl} target="_blank" rel="noopener noreferrer">{t('common.read_more')}<NewTab /></a>
     </div>
   {/if}
   {#if notice}
@@ -141,7 +142,7 @@
               {daysRemainingLabel(link.expiration)}
             </span>
           {/if}
-          <button type="button" class="btn btn-outline-primary" onclick={() => copy(link)}>
+          <button type="button" class="btn btn-outline-primary" title={t('common.copy')} onclick={() => copy(link)}>
               {#if copied !== link.id}
                 <pngx-bs-icon width="1.2em" height="1.2em" name="clipboard-fill">{@html icon('clipboard-fill', '1.2em', '1.2em')}</pngx-bs-icon>
               {/if}
@@ -151,11 +152,11 @@
               <span class="visually-hidden">{t('common.copy')}</span>
           </button>
           {#if canShare(link)}
-            <button type="button" class="btn btn-outline-primary" onclick={() => share(link)}>
+            <button type="button" class="btn btn-outline-primary" title={t('ui.share')} onclick={() => share(link)}>
               <pngx-bs-icon width="1.2em" height="1.2em" name="box-arrow-up">{@html icon('box-arrow-up', '1.2em', '1.2em')}</pngx-bs-icon><span class="visually-hidden">{t('ui.share')}</span>
             </button>
           {/if}
-          <button type="button" class="btn btn-outline-danger" onclick={() => del(link)}>
+          <button type="button" class="btn btn-outline-danger" title={t('common.delete')} onclick={() => del(link)}>
             <pngx-bs-icon width="1.2em" height="1.2em" name="trash">{@html icon('trash', '1.2em', '1.2em')}</pngx-bs-icon><span class="visually-hidden">{t('common.delete')}</span>
           </button>
         </div>

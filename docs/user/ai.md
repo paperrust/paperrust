@@ -18,9 +18,9 @@ Hintergrund und Entwurf: [docs/AI.md](../AI.md).
 
 ## Einschalten
 
-Am einfachsten in der Oberfläche: im PaperRust-Design unter *Einstellungen → KI* (mit
+Am einfachsten in der Oberfläche: im PaperRust-Design unter *System → KI* (mit
 **Verbindung testen**, siehe [unten](#ai-settings)), in der klassischen Oberfläche unter
-*Einstellungen → Konfiguration → KI* (im PaperRust-Design auch *Verwalten → Konfiguration → Anwendung*). Oder über Umgebungsvariablen. Ein Wert, der in der Oberfläche
+*Einstellungen → Konfiguration → KI* (im PaperRust-Design auch *System → Konfiguration → Anwendung*). Oder über Umgebungsvariablen. Ein Wert, der in der Oberfläche
 gesetzt ist, hat Vorrang vor der Umgebungsvariable.
 
 ```sh
@@ -78,7 +78,7 @@ Was anders ist: PaperRust legt nie ungefragt viele neue Tags an (nur mit *Fehlen
 Obergrenze je Lauf und Prüfung auf Doppel), jede KI-Änderung steht mit Vorher/Nachher im Verlauf und
 lässt sich rückgängig machen, und der Text eines Dokuments darf die KI nie zum Löschen, zu
 Rechteänderungen oder zum Versand bringen ([Sicherheit](#security)). Einstellungen aus paperless-ai
-oder paperless-gpt übernimmt PaperRust nicht; Sie stellen sie einmal unter *Einstellungen → KI* ein.
+oder paperless-gpt übernimmt PaperRust nicht; Sie stellen sie einmal unter *System → KI* ein.
 
 <a id="upstream-features"></a><a id="ai-features"></a>
 
@@ -93,7 +93,7 @@ Speicherpfad vor. Die Vorschläge werden nur **angezeigt** – übernommen wird 
 Vorhandene Tags, Korrespondenten usw. erkennt PaperRust am Namen (auch bei kleinen
 Schreibunterschieden).
 
-Unter *Einstellungen* (Bereich Dokumente) legen Sie fest:
+Unter *Benutzereinstellungen* (klassische Oberfläche: *Einstellungen*; Bereich Dokumente) legen Sie fest:
 
 - **Vorschläge kommen von:** *Beide*, *Nur ML* (die eingebaute Zuordnung ohne KI) oder *Nur KI*.
   Bei *Beide* werden die Ergebnisse zusammengeführt.
@@ -321,9 +321,9 @@ Protokoll und lässt sich rückgängig machen (mit Konfliktprüfung).
 
 <a id="ai-settings"></a>
 
-### Einstellungen → KI (PaperRust-Design)
+### System → KI (PaperRust-Design)
 
-Administratoren stellen alles an einer Stelle ein: *Einstellungen → KI*.
+Administratoren stellen alles an einer Stelle ein: *System → KI*.
 
 - **KI verwenden** – der Hauptschalter. Aus = keine KI-Funktion wirkt.
 - **Anbieter** – *Ollama* (eigener Rechner oder Netzwerk, Dokumente bleiben bei Ihnen) oder ein

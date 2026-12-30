@@ -12,6 +12,7 @@
   import { assistant as chat, type Msg } from './chat.svelte'
   import { idSelectionQuery } from '../lib/filters'
   import Icon from '../components/Icon.svelte'
+  import PageBar from '../components/PageBar.svelte'
 
   let q = $state(new URLSearchParams(router.query).get('q') ?? '')
   let scroller: HTMLDivElement
@@ -109,7 +110,7 @@
     <aside class="side" aria-label={t('m.assistant.conversations')}>
       <div class="d2-pane-head"><h2>{t('m.assistant.conversations')}</h2></div>
       <div class="d2-scroll list">
-        <button class="d2-btn primary new" onclick={newChat}><Icon name="plus-lg" />{t('m.assistant.new_conversation')}</button>
+        <button class="d2-btn primary new" onclick={newChat}><Icon name="plus-circle" />{t('m.assistant.new_conversation')}</button>
         {#each chat.convs as c (c.uuid)}
           <button class="conv" class:on={c.uuid === chat.conversation} title={c.title} onclick={() => openConversation(c.uuid)}><Icon name="chat-left-text" /><span>{c.title}</span></button>
         {:else}
@@ -119,12 +120,10 @@
     </aside>
   {/if}
   <section class="chat" aria-label={t('common.assistant')}>
-    <header class="d2-pane-head">
-      <h1><Icon name="stars" /> {t('common.assistant')}</h1>
+    <PageBar title={t('common.assistant')}>
       {#if mockEnabled()}<span class="d2-chip demo">{t('common.demo_data')}</span>{/if}
-      <span class="grow"></span>
-      {#if ui.mobile}<button class="d2-btn ghost sm" onclick={newChat}><Icon name="plus-lg" />{t('m.assistant.new')}</button>{/if}
-    </header>
+      {#if ui.mobile}<button class="d2-btn sm" onclick={newChat}><Icon name="plus-circle" />{t('m.assistant.new')}</button>{/if}
+    </PageBar>
     <div class="msgs d2-scroll" bind:this={scroller} aria-live="polite" aria-busy={chat.busy} id="d2-chat-log">
       {#if chat.msgs.length === 0}
         <div class="intro">
@@ -155,7 +154,7 @@
                   {#if m.streaming}<span class="caret" aria-hidden="true"></span>{/if}
                 </p>
               {:else if m.streaming}
-                <p class="progress" role="status" id="d2-ask-progress">
+                <p class="asking" role="status" id="d2-ask-progress">
                   <span class="spin" aria-hidden="true"></span>
                   {#if chat.phase === 'writing' && i === chat.msgs.length - 1}
                     <span>{aiOn ? t('m.assistant.passages_found_writing', { PH: lastCites }) : t('m.assistant.passages_found', { PH: lastCites })}</span>
@@ -227,7 +226,7 @@
     height: 100%;
     min-height: 0;
   }
-  .chat.mobile {
+  .as.mobile {
     grid-template-columns: minmax(0, 1fr);
   }
   .side {
@@ -284,14 +283,6 @@
   }
   .chat .d2-pane-head {
     background: var(--d2-surface);
-  }
-  .chat h1 {
-    display: flex;
-    align-items: center;
-    gap: var(--d2-s2);
-  }
-  .grow {
-    flex: 1;
   }
   .demo {
     background: var(--d2-warn-soft);
@@ -391,7 +382,7 @@
       opacity: 0;
     }
   }
-  .progress {
+  .asking {
     display: flex;
     flex-wrap: wrap;
     align-items: center;

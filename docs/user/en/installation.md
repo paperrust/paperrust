@@ -407,7 +407,7 @@ computer (`127.0.0.1`). Other users of the same computer and other devices have 
 The computer's administrator can still get in – as with all your files.
 
 **Access from other devices** (Settings → "Share in the local network"): set a password in your
-**profile** (user menu top right → "My profile"); the old password is not asked for. On other devices you
+**profile** (user menu bottom left → "My profile"); the old password is not asked for. On other devices you
 then sign in with your user name and this password (two-factor possible).
 
 <a id="updating"></a>

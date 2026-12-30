@@ -5,18 +5,24 @@
   import { api } from '../../api/client'
   import type { Document } from '../../api/v1'
   import { renderType } from '../api/docs'
+  import { docTabs } from '../stores/doctabs.svelte'
   import Icon from '../components/Icon.svelte'
   import { classifyPdfError } from '../lib/pdf-password'
+  import type { DocFind } from '../stores/find.svelte'
 
   // `password`: the one that opened a protected PDF (bound by the document view, which passes it on to the PDF editor)
-  let { doc, password = $bindable(undefined) }: { doc: Document; password?: string } = $props()
+  // `version`: an older version instead of the current one; `glance`: only a look (hover preview), without controls
+  let { doc, password = $bindable(undefined), version = null, glance = false, find = undefined }: { doc: Document; password?: string; version?: number | null; glance?: boolean; find?: DocFind } = $props()
+  const src = $derived(api.previewUrl(doc.id, false, version))
   const kind = $derived(renderType(doc.mime_type, !!doc.archived_file_name))
   let Pdf = $state<Component<any> | null>(null)
   let mod: any = $state(null)
   let zoom = $state<string>('page-width')
   let level = $state<string>('1')
   let pages = $state(0)
-  let page = $state(1)
+  // a glance does not touch the page the tab of the document stands on
+  const view = untrack(() => (glance ? {} : docTabs.view(doc.id))) as { page?: number }
+  let page = $state(view.page ?? 1)
   let text = $state<string | null>(null)
   let failed = $state(false)
   // protected PDF: ask for the password instead of falling back to the thumbnail (like the classic document view)
@@ -54,8 +60,8 @@
       })
   })
   $effect(() => {
-    void doc.id
-    page = 1
+    void src
+    page = view.page ?? 1
     pages = 0
     failed = false
     needsPassword = false
@@ -64,11 +70,38 @@
     entry = ''
     text = null
     if (kind === 'text')
-      fetch(api.previewUrl(doc.id), { credentials: 'same-origin' })
+      fetch(src, { credentials: 'same-origin' })
         .then((r) => r.text())
         .then((s) => (text = s))
         .catch(() => (failed = true))
   })
+
+  // find box: the viewer searches all pages and marks the matches
+  let viewer = $state<any>(null)
+  $effect(() => {
+    const f = find
+    const v = viewer
+    if (!f || !v || needsPassword || failed) return
+    f.move = (back) => v.find(f.terms, true, back)
+    return () => {
+      f.move = null
+      f.total = null
+    }
+  })
+  $effect(() => {
+    if (!find || !viewer) return
+    const terms = find.terms
+    untrack(() => {
+      find.total = null
+      find.current = 0
+      viewer.find(terms)
+    })
+  })
+  function onFound(r: { current: number; total: number; done: boolean }) {
+    if (!find?.terms.length) return
+    find.current = r.current
+    if (r.done || r.total) find.total = r.total
+  }
   const zoomIn = () => (level = String(Math.min(3, +level + 0.25)))
   const zoomOut = () => (level = String(Math.max(0.25, +level - 0.25)))
 </script>
@@ -77,9 +110,11 @@
   {#if kind === 'pdf'}
     {#if Pdf && mod && !failed}
       <pngx-pdf-viewer sh-pdf-viewer="">
-        <Pdf src={api.previewUrl(doc.id)} renderMode={mod.PdfRenderMode.All} zoomScale={zoom} zoom={level} {page} onpagechange={(p: number) => (page = p)} password={tried} onafterloadcomplete={onPdfLoaded} onloaderror={onPdfError} />
+        <Pdf bind:this={viewer} onfound={onFound} {src} renderMode={glance ? mod.PdfRenderMode.Single : mod.PdfRenderMode.All} zoomScale={zoom} zoom={level} {page} onpagechange={(p: number) => (view.page = page = p)} password={tried} onafterloadcomplete={onPdfLoaded} onloaderror={onPdfError} />
       </pngx-pdf-viewer>
-      {#if needsPassword}
+      {#if needsPassword && glance}
+        <div class="pw"><Icon name="file-earmark-lock" size="2rem" /><p>{t('m.workspace.password_protected')}</p></div>
+      {:else if needsPassword}
         <form class="pw" onsubmit={submitPassword}>
           <label class="d2-label" for="d2-preview-password">{t('detail.enter_password')}</label>
           <!-- svelte-ignore a11y_autofocus -->
@@ -88,21 +123,21 @@
           <button class="d2-btn primary sm" id="d2-preview-password-open" disabled={!entry}>{t('common.proceed')}</button>
         </form>
       {/if}
-      <div class="ctl" role="toolbar" aria-label={t('common.preview')}>
+      {#if !glance}<div class="ctl" role="toolbar" aria-label={t('common.preview')}>
         {#if pages}<span class="pg">{t('m.workspace.page', { PH: page, PH_1: pages })}</span>{/if}
-        <button class="d2-btn ghost sm icon" aria-label={t('common.zoom_out')} onclick={zoomOut}><Icon name="zoom-out" /></button>
-        <button class="d2-btn ghost sm icon" aria-label={t('common.zoom_in')} onclick={zoomIn}><Icon name="zoom-in" /></button>
-        <button class="d2-btn ghost sm" aria-pressed={zoom === 'page-fit'} onclick={() => { zoom = zoom === 'page-fit' ? 'page-width' : 'page-fit'; level = '1' }}>{zoom === 'page-fit' ? t('common.fit_width') : t('common.fit_page')}</button>
-      </div>
+        <button class="d2-btn ghost sm icon" aria-label={t('common.zoom_out')} title={t('common.zoom_out')} onclick={zoomOut}><Icon name="zoom-out" /></button>
+        <button class="d2-btn ghost sm icon" aria-label={t('common.zoom_in')} title={t('common.zoom_in')} onclick={zoomIn}><Icon name="zoom-in" /></button>
+        <button class="d2-btn sm" aria-pressed={zoom === 'page-fit'} onclick={() => { zoom = zoom === 'page-fit' ? 'page-width' : 'page-fit'; level = '1' }}>{zoom === 'page-fit' ? t('common.fit_width') : t('common.fit_page')}</button>
+      </div>{/if}
     {:else if failed}
       <div class="d2-empty"><img class="th" src={api.thumbUrl(doc.id)} alt="" /><p>{t('m.workspace.preview_could_not_loaded')}</p></div>
     {:else}
       <div class="d2-empty" aria-busy="true">{t('common.loading')}</div>
     {/if}
   {:else if kind === 'image' || kind === 'tiff'}
-    <div class="img d2-scroll"><img src={api.previewUrl(doc.id)} alt={doc.title} /></div>
+    <div class="img d2-scroll"><img {src} alt={doc.title} /></div>
   {:else if kind === 'text'}
-    <pre class="txt d2-scroll">{text ?? ''}</pre>
+    <pre class="txt d2-scroll" data-find>{text ?? ''}</pre>
   {:else}
     <div class="d2-empty"><img class="th" src={api.thumbUrl(doc.id)} alt="" /><p>{t('m.workspace.no_preview_available_file')}</p></div>
   {/if}
@@ -174,6 +209,12 @@
   .th {
     max-width: 200px;
     border: 1px solid var(--d2-border);
+  }
+  /* matches of the find box, with some of the page above the current one */
+  :global(.d2) .pv :global(.textLayer .highlight) {
+    --highlight-bg-color: rgb(255 213 0 / 0.45);
+    --highlight-selected-bg-color: rgb(255 130 0 / 0.6);
+    scroll-margin-top: 96px;
   }
   :global(.d2) .pv :global(.pngx-pdf-viewer-container) {
     padding: var(--d2-s3) 0 56px;

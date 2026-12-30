@@ -5,10 +5,11 @@
 // trash like upstream app-frame with "Delete document").
 // What someone may not do, they do not see.
 // Framework-free so that visibility can be tested without Svelte (sections.test.ts).
+import { msg } from '../../lib/i18n'
 import { withPrefix } from '../../lib/script-prefix'
 import { SYMBOL } from '../lib/icons'
 
-export type Area = 'order' | 'system'
+export type Area = 'automation' | 'attributes' | 'order' | 'system'
 /** Role mode from GET /rs/api/v2/roles; 404/error = classic (four fixed roles) */
 export type RolesMode = 'classic' | 'custom'
 
@@ -24,6 +25,10 @@ export interface SectionDef {
   perm: string | null
   /** required action (default "view"; trash like upstream app-frame: "delete" on the document) */
   permAction?: 'view' | 'add' | 'delete'
+  /** second object type that must be viewable as well */
+  alsoPerm?: string
+  /** only with AI switched on */
+  aiOnly?: boolean
   /** administrators only (is_superuser or is_staff), in addition to the permission */
   adminOnly?: boolean
   /** superusers only (in addition to the permission) */
@@ -39,12 +44,16 @@ export interface Viewer {
   /** Superuser (missing = like admin) */
   superuser?: boolean
   rolesMode: RolesMode
+  /** AI switched on (missing = off) */
+  ai?: boolean
 }
 
 /** Route of the area may be opened (independent of the role mode) */
 export function sectionAllowed(s: SectionDef, v: Viewer): boolean {
   if (s.adminOnly && !v.admin) return false
   if (s.superuserOnly && !(v.superuser ?? v.admin)) return false
+  if (s.aiOnly && !v.ai) return false
+  if (s.alsoPerm && !v.can(s.alsoPerm, 'view')) return false
   return s.perm === null || v.can(s.perm, s.permAction ?? 'view')
 }
 
@@ -57,10 +66,10 @@ export function sectionVisible(s: SectionDef, v: Viewer): boolean {
 export const visibleSections = (all: SectionDef[], v: Viewer) => all.filter((s) => sectionVisible(s, v))
 export const allowedSections = (all: SectionDef[], v: Viewer) => all.filter((s) => sectionAllowed(s, v))
 
-/** Area for the current route (exact, then prefix or also-prefixes) */
+/** Area for the current route (exact, then prefix, then also-prefixes) */
 export function sectionFor(all: SectionDef[], path: string): SectionDef | undefined {
-  const hit = (s: SectionDef, p: string) => path === p || path.startsWith(p + '/')
-  return all.find((s) => path === s.path) ?? all.find((s) => hit(s, s.path) || (s.also ?? []).some((a) => hit(s, a)))
+  const hit = (p: string) => path === p || path.startsWith(p + '/')
+  return all.find((s) => path === s.path) ?? all.find((s) => hit(s.path)) ?? all.find((s) => (s.also ?? []).some(hit))
 }
 
 /** Response of GET /rs/api/v2/roles → mode (anything except explicit "custom" = classic) */

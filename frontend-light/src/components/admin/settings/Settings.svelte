@@ -322,7 +322,7 @@
                 <pngx-input-color><InputColor bind:value={form.themeColor} /></pngx-input-color>
               </div>
               <div class="col-2">
-                <button type="button" class="btn btn-link btn-sm pt-2 ps-0" disabled={!form.themeColor} onclick={clearThemeColor}>
+                <button type="button" class="btn btn-link btn-sm pt-2 ps-0 pr-action" disabled={!form.themeColor} onclick={clearThemeColor}>
                   <pngx-bs-icon width="1em" height="1em" name="x">{@html icon('x', '1em', '1em')}</pngx-bs-icon>{t('common.reset')}
                 </button>
               </div>

@@ -5,6 +5,8 @@
 export const OPEN_DOCUMENTS_KEY = 'open-documents-service:openDocuments'
 /** Owner (user id) of OPEN_DOCUMENTS_KEY; entries without a matching owner are never loaded. */
 export const OPEN_DOCUMENTS_USER_KEY = 'open-documents-service:user'
+/** Open document tabs of the PaperRust design (id and title), same owner */
+export const DOC_TABS_KEY = 'paperrust:doc_tabs'
 export const CURRENT_VIEW_CONFIG = 'document-list-service:currentViewConfig'
 
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
@@ -34,6 +36,7 @@ export function claimOpenDocuments(userId: number | null | undefined, storage: S
     const mine = userId != null && storage.getItem(OPEN_DOCUMENTS_USER_KEY) === String(userId)
     if (!mine) {
       storage.removeItem(OPEN_DOCUMENTS_KEY)
+      storage.removeItem(DOC_TABS_KEY)
       if (userId == null) storage.removeItem(OPEN_DOCUMENTS_USER_KEY)
       else storage.setItem(OPEN_DOCUMENTS_USER_KEY, String(userId))
     }
@@ -62,6 +65,7 @@ export function readListConfig(userId: number | null | undefined, storage: Store
 export function clearAccountStorage(session: Store | null = tab(), local: Store | null = profile()) {
   try {
     session?.removeItem(OPEN_DOCUMENTS_KEY)
+    session?.removeItem(DOC_TABS_KEY)
     session?.removeItem(OPEN_DOCUMENTS_USER_KEY)
   } catch {}
   try {

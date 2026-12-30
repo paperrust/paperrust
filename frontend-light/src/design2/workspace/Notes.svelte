@@ -1,5 +1,6 @@
 <!-- Notes of a document (v1 /api/documents/{id}/notes/); plain or Markdown (upstream 3.5.1, PR #14626). -->
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { t } from '../../lib/i18n'
   import { api } from '../../api/client'
   import type { Document, DocumentNote, NoteFormat } from '../../api/v1'
@@ -8,11 +9,18 @@
   import { session } from '../../stores/settings.svelte'
   import { toastService } from '../../stores/toasts.svelte'
   import Icon from '../components/Icon.svelte'
+  import { docTabs } from '../stores/doctabs.svelte'
 
   let { doc, onchange }: { doc: Document; onchange: (notes: DocumentNote[]) => void } = $props()
-  let text = $state('')
+  // a draft survives switching to another document and back
+  const view = untrack(() => docTabs.view(doc.id))
+  let text = $state(view.note ?? '')
   let busy = $state(false)
-  let format = $state<NoteFormat>('plain')
+  let format = $state<NoteFormat>((view.noteFormat as NoteFormat) ?? 'plain')
+  $effect(() => {
+    view.note = text
+    view.noteFormat = format
+  })
   let preview = $state(false)
   const notes = $derived((doc.notes ?? []) as DocumentNote[])
   const canAdd = $derived(session.can('add', 'note'))
@@ -65,21 +73,21 @@
           <button type="button" id="d2-note-markdown" aria-pressed={format === 'markdown'} onclick={() => setFormat('markdown')}>{t('detail.note_format_markdown')}</button>
         </div>
         {#if format === 'markdown'}
-          <button type="button" class="d2-btn ghost sm" id="d2-note-preview" aria-pressed={preview} onclick={() => (preview = !preview)}>{preview ? t('common.edit') : t('common.preview')}</button>
+          <button type="button" class="d2-btn sm" id="d2-note-preview" aria-pressed={preview} onclick={() => (preview = !preview)}>{preview ? t('common.edit') : t('common.preview')}</button>
         {/if}
-        <span class="d2-muted hint">Ctrl+Enter</span><button class="d2-btn primary sm" disabled={busy || !text.trim()} id="d2-note-add">{t('common.add_note')}</button></div>
+        <span class="d2-muted hint">Ctrl+Enter</span><button class="d2-btn primary sm" disabled={busy || !text.trim()} id="d2-note-add"><Icon name="plus-circle" />{t('common.add_note')}</button></div>
     </form>
   {/if}
   <ul>
     {#each [...notes].reverse() as n (n.id)}
       <li>
         <div class="hd"><strong>{who(n)}</strong><span class="d2-muted">{fmt.format(new Date(n.created))}</span>
-          {#if canDelete}<button class="d2-btn ghost sm icon" aria-label={t('common.delete_note')} onclick={() => del(n)}><Icon name="trash" /></button>{/if}
+          {#if canDelete}<button class="d2-btn ghost sm icon danger" aria-label={t('common.delete_note')} title={t('common.delete_note')} onclick={() => del(n)}><Icon name="trash" /></button>{/if}
         </div>
         {#if noteFormat(n) === 'markdown'}
-          <div class="md">{@html renderNoteMarkdown(n.note)}</div>
+          <div class="md" data-find>{@html renderNoteMarkdown(n.note)}</div>
         {:else}
-          <p>{n.note}</p>
+          <p data-find>{n.note}</p>
         {/if}
       </li>
     {:else}

@@ -2,6 +2,7 @@
 // Shared with the classic Light UI: API client, session/stores, i18n, router (base /rs/app/m).
 import '@fontsource-variable/inter/wght.css'
 import './styles/tokens.css'
+import './styles/colors.css'
 import './styles/base.css'
 import { mount } from 'svelte'
 import App from './App.svelte'
@@ -11,10 +12,15 @@ import { fullLocale, loadLocale, resolveLocale, type Dict } from '../lib/i18n'
 import { session, SETTINGS_KEYS } from '../stores/settings.svelte'
 import { data } from '../stores/data.svelte'
 import { interceptLinks } from '../router.svelte'
-import { applyDensity, applyTheme, densityOf, themeMode } from './lib/theme'
+import { applyColors, applyDensity, applyRememberedLook, applyTheme, colorsOf, densityOf, themeMode } from './lib/theme'
 import { designOf, takeDesignParam } from '../lib/design-switch'
 import { APP_BASE } from '../router.svelte'
-import { claimOpenDocuments } from '../stores/account-storage'
+import { setIconSource } from '../components/common/bootstrap-icon/icon'
+import { classicIcon } from './lib/icons'
+import { docTabs } from './stores/doctabs.svelte'
+
+applyRememberedLook()
+setIconSource(classicIcon)
 
 /** Core dictionary of the modern UI (tools/i18n-split.mjs → i18n/core-m/) */
 const coreM = import.meta.glob<Dict>('../../i18n/core-m/[a-z][a-z]*-*.json', { import: 'default' })
@@ -44,8 +50,8 @@ async function boot() {
     throw e
   }
   session.data = ui
-  // open documents of the classic UI stored in this tab by another account are removed here as well
-  claimOpenDocuments(ui.user?.id)
+  // restores the document tabs; open documents stored in this browser tab by another account (both UIs) are removed
+  docTabs.bind(ui.user?.id)
   // Desktop tray/links with ?design=…: store the choice per user (docs/DESIGN2.md §6)
   const wanted = takeDesignParam()
   if (wanted === 'classic') {
@@ -58,6 +64,7 @@ async function boot() {
   document.documentElement.lang = loc
   document.documentElement.classList.add('d2')
   applyTheme(themeMode(session.get(SETTINGS_KEYS.DARK_MODE_USE_SYSTEM), session.get(SETTINGS_KEYS.DARK_MODE_ENABLED)))
+  applyColors(colorsOf(session.settings))
   applyDensity(densityOf(session.settings))
   const root = document.getElementById('d2-root') as HTMLElement
   interceptLinks(root)

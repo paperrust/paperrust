@@ -1,5 +1,6 @@
 <!-- Port of manage/mail/processed-mail-dialog/processed-mail-dialog.component.html (size xl). -->
 <script lang="ts">
+  import NewTab from '../../../common/d2/NewTab.svelte'
   import '../../../../styles/components/processed-mail-dialog.css'
   import { t, tRich, locale } from '../../../../lib/i18n'
   import { icon } from '../../../common/bootstrap-icon/icon'
@@ -69,7 +70,7 @@
   </button>
   {#if info.open}
     <ngb-popover-window role="tooltip" class="popover" id={info.id} use:info.windowEl><div class="popover-arrow" data-popper-arrow></div><div class="popover-body">
-      <a href="rs/docs/mail.md" target="_blank" referrerpolicy={'noopener noreferrer' as any}>{t('common.read_more')}</a>
+      <a href="rs/docs/mail.md" target="_blank" referrerpolicy={'noopener noreferrer' as any}>{t('common.read_more')}<NewTab /></a>
       <pngx-bs-icon class="ms-1" width=".8em" height=".8em" name="box-arrow-up-right">{@html icon('box-arrow-up-right', '.8em', '.8em')}</pngx-bs-icon>
     </div></ngb-popover-window>
   {/if}

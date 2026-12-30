@@ -154,11 +154,11 @@
         </div>
         {#if parts.length}<div class="small"><span class="text-muted">{t('dialog.storage_path.example')}</span> <code>{examplePath(parts)}</code></div>{/if}
         {#if dlg.error?.path}<div class="invalid-feedback d-block">{dlg.error.path}</div>{/if}
-        <button type="button" class="btn btn-link btn-sm px-0 mt-1" onclick={() => (advanced = true)}>{t('dialog.storage_path.edit_template')}</button>
+        <button type="button" class="btn btn-link btn-sm px-0 mt-1 pr-action" onclick={() => (advanced = true)}>{t('dialog.storage_path.edit_template')}</button>
       </div>
     {:else}
       <pngx-input-textarea><InputTextarea title={t('common.path')} bind:value={dlg.form.path} error={dlg.error?.path} hint={t("dialog.storage_path.see_target_blank_href")} monospace={true} /></pngx-input-textarea>
-      {#if parsed !== null}<button type="button" class="btn btn-link btn-sm px-0 mb-2" onclick={() => (advanced = false)}>{t('dialog.storage_path.use_builder')}</button>{/if}
+      {#if parsed !== null}<button type="button" class="btn btn-link btn-sm px-0 mb-2 pr-action" onclick={() => (advanced = false)}>{t('dialog.storage_path.use_builder')}</button>{/if}
     {/if}
 
     <div class="accordion">

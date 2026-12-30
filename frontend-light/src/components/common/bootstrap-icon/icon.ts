@@ -6,8 +6,14 @@
 import { icons } from './icons.generated'
 import { extraIconState, loadExtraIcons } from './icon-extra.svelte'
 
+/** The PaperRust design shows its own icons in the classic components (design2/main.ts); '' = take the one from here */
+let source: ((name: string) => string) | undefined
+export function setIconSource(f: typeof source) {
+  source = f
+}
+
 export function icon(name: string, width?: string | number, height?: string | number): string {
-  let svg = icons[name]
+  let svg = source?.(name) || icons[name]
   if (!svg) {
     // reactive dependency: re-evaluate after lazy loading
     void extraIconState.version

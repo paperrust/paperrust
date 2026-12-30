@@ -1,6 +1,7 @@
 <!-- Port of common/confirm-dialog/confirm-dialog.component.html (without delay progress bar).
      Return via modal.close('confirm' | 'alternative'), cancel = dismiss. -->
 <script lang="ts">
+  import D2Icon from '../../common/d2/D2Icon.svelte'
   import { t } from '../../../lib/i18n'
   import type { ModalRef } from '../../../lib/modal.svelte'
   let {
@@ -59,7 +60,7 @@
       </button>
   <button type="button" class="btn {btnClass}" onclick={confirm} disabled={!buttonsEnabled}>
     <span>
-      {btnCaption}
+      {#if btnClass === 'btn-danger'}<D2Icon name="trash" />{/if}{btnCaption}
       <span class="visually-hidden">0 seconds</span>
     </span>
   </button>

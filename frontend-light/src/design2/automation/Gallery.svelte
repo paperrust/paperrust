@@ -164,7 +164,7 @@
         {#if sugg?.some((s) => s.covered_by_workflow)}
           <label class="au-check au-mt2"><input type="checkbox" bind:checked={showCovered} />{t('m.auto.show_covered')}</label>
         {/if}
-        <div class="au-mt2"><button type="button" class="d2-btn ghost sm" onclick={() => loadSuggestions(true)}><Icon name="arrow-clockwise" />{t('m.auto.refresh')}</button></div>
+        <div class="au-mt2"><button type="button" class="d2-btn sm" onclick={() => loadSuggestions(true)}><Icon name="arrow-clockwise" />{t('m.auto.refresh')}</button></div>
       </section>
     {/if}
   </div>

@@ -24,7 +24,10 @@ What PaperRust takes from paperless-ngx (v3.4.2, git submodule `upstream/`, unmo
 - parts of the user documentation (docs/user/), adapted.
 
 The light web UI (frontend-light/) uses its own stylesheets, not those of paperless-ngx. It uses
-Bootstrap and Bootstrap Icons (MIT) as npm packages.
+Bootstrap and Bootstrap Icons (MIT) as npm packages. The icons of the PaperRust design are from Lucide
+(https://lucide.dev, npm package lucide-static 1.96.0, ISC License, (c) 2026 Lucide Icons and
+Contributors; some of them derived from Feather, MIT License, (c) 2013-present Cole Bemis). The license
+text is in frontend-light/public/licenses/lucide.txt and, in the built UI, in licenses/lucide.txt.
 
 PaperRust is an independent project. It is not affiliated with, endorsed by or supported by the
 paperless-ngx project or its authors. "Rust" is a trademark of the Rust Foundation; PaperRust is

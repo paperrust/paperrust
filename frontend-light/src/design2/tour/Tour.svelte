@@ -1,7 +1,7 @@
 <!-- Tour (tour.svelte.ts): highlights the element of the step (rest dimmed) and shows a card next to it with
      next/back/finish. Keyboard: → / Enter next, ← back, Esc finishes. -->
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import { t } from '../../lib/i18n'
   import { router } from '../../router.svelte'
   import { STEPS, tour, visible } from './state.svelte'
@@ -15,12 +15,11 @@
 
   async function measure() {
     const s = STEPS[tour.index]
-    if (!s?.anchor) {
+    // step without a (visible) element: card in the middle, once its text is in place
+    if (!s?.anchor || !(await visible(s.anchor))) {
       rect = null
-      return
-    }
-    if (!(await visible(s.anchor))) {
-      rect = null
+      await tick()
+      place()
       return
     }
     const el = document.querySelector<HTMLElement>(s.anchor)
@@ -88,12 +87,12 @@
   {:else}
     <div class="dim"></div>
   {/if}
-  <div class="card" bind:this={card} style:top="{pos.top}px" style:left="{pos.left}px">
+  <div class="box" bind:this={card} style:top="{pos.top}px" style:left="{pos.left}px">
     <p class="count">{t('m.tour.step', { PH: tour.index + 1, PH_1: total })}</p>
     <h2 id="d2-tour-title">{t(`m.tour.${step.k}_title`)}</h2>
     <p id="d2-tour-text">{t(`m.tour.${step.k}_text`)}</p>
     <div class="actions">
-      <button class="d2-btn ghost sm" onclick={() => tour.end(false)} id="d2-tour-end">{t('m.tour.end')}</button>
+      <button class="d2-btn sm" onclick={() => tour.end(false)} id="d2-tour-end">{t('m.tour.end')}</button>
       <span class="grow"></span>
       {#if tour.index > 0}<button class="d2-btn sm" onclick={() => tour.step(-1)} id="d2-tour-prev">{t('m.tour.back')}</button>{/if}
       <button class="d2-btn primary sm" onclick={() => tour.step(1)} id="d2-tour-next">{tour.index === total - 1 ? t('m.tour.done') : t('m.tour.next')}</button>
@@ -120,7 +119,7 @@
     transition: all 0.2s ease;
     pointer-events: none;
   }
-  .card {
+  .box {
     position: fixed;
     width: min(340px, calc(100vw - 16px));
     background: var(--d2-surface);

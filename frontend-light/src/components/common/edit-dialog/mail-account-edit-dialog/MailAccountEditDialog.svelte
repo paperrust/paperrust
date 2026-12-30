@@ -1,5 +1,6 @@
 <!-- Port of common/edit-dialog/mail-account-edit-dialog/mail-account-edit-dialog.component.html (size xl). -->
 <script lang="ts">
+  import D2Icon from '../../../common/d2/D2Icon.svelte'
   import '../../../../styles/components/mail-account-edit-dialog.css'
   import '../../../../styles/parts/alert.css'
   import { t } from '../../../../lib/i18n'
@@ -82,7 +83,7 @@
       {#if testActive}
         <div class="spinner-border spinner-border-sm me-2" role="status"></div>
         <span class="visually-hidden mr-1">{t('common.loading')}</span>
-      {/if}
+      {:else}<D2Icon name="play" />{/if}
       {t('dialog.mail_account.test')}
     </button>
     <button type="button" class="btn btn-outline-secondary" onclick={() => dlg.cancel()} disabled={dlg.networkActive}>{t('common.cancel')}</button>

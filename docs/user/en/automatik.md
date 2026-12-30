@@ -166,7 +166,7 @@ folder, filters), what is imported (attachments, the whole email) and which work
 - **New mail flow** creates a rule. Its questions are *Which emails?*, *What is imported?*, *Values
   for the document* and *What happens to the email afterwards?*.
 - **Add a workflow for this rule** creates a workflow with the *Email arrives* trigger.
-- You set up mail **accounts** under *Manage → Mail* (**Manage accounts**). Details on accounts and
+- You set up mail **accounts** under *System → Mail* (**Manage accounts**). Details on accounts and
   rules: [Mail](mail.md).
 - If you delete a rule, its workflows are kept; but they no longer start with this rule.
 

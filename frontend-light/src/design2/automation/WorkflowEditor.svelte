@@ -461,8 +461,8 @@
     </button>
     {#if canChange && count > 1}
       <span class="tools">
-        <button type="button" class="d2-btn ghost icon sm" aria-label={t('m.auto.move_up')} disabled={i === 0} onclick={() => move(branch, i, i - 1)}><Icon name="arrow-up" /></button>
-        <button type="button" class="d2-btn ghost icon sm" aria-label={t('m.auto.move_down')} disabled={i === count - 1} onclick={() => move(branch, i, i + 1)}><Icon name="arrow-down" /></button>
+        <button type="button" class="d2-btn ghost icon sm" aria-label={t('m.auto.move_up')} title={t('m.auto.move_up')} disabled={i === 0} onclick={() => move(branch, i, i - 1)}><Icon name="arrow-up" /></button>
+        <button type="button" class="d2-btn ghost icon sm" aria-label={t('m.auto.move_down')} title={t('m.auto.move_down')} disabled={i === count - 1} onclick={() => move(branch, i, i + 1)}><Icon name="arrow-down" /></button>
       </span>
     {/if}
   </div>
@@ -477,13 +477,13 @@
       <button type="button" class="au-switch" role="switch" id="au-enabled" aria-checked={draft.workflow.enabled} aria-label={t('m.auto.active')} title={t('m.auto.active')} disabled={!canChange} onclick={() => draft && (draft.workflow.enabled = !draft.workflow.enabled)}></button>
       <span class="au-save-state" aria-live="polite">{saving ? t('m.auto.saving') : dirty ? t('m.auto.unsaved') : t('m.auto.all_saved')}</span>
       <button type="button" class="d2-btn" id="au-open-dryrun" onclick={() => (side = 'dryrun')}><Icon name="play" />{t('m.auto.dryrun')}</button>
-      {#if draft.workflow.id != null}<button type="button" class="d2-btn ghost" id="au-open-runs" onclick={() => (side = 'runs')}><Icon name="clock-history" />{t('m.auto.history')}</button>{/if}
+      {#if draft.workflow.id != null}<button type="button" class="d2-btn" id="au-open-runs" onclick={() => (side = 'runs')}><Icon name="clock-history" />{t('m.auto.history')}</button>{/if}
       <div class="au-adder">
-        <button type="button" class="d2-btn ghost icon" aria-label={t('m.auto.more')} aria-haspopup="menu" aria-expanded={moreOpen} onclick={() => (moreOpen = !moreOpen)}><Icon name="three-dots" /></button>
+        <button type="button" class="d2-btn ghost icon" aria-label={t('m.auto.more')} title={t('m.auto.more')} aria-haspopup="menu" aria-expanded={moreOpen} onclick={() => (moreOpen = !moreOpen)}><Icon name="three-dots" /></button>
         {#if moreOpen}
           <Menu label={t('m.auto.more')} onclose={() => (moreOpen = false)}>
             {#if canAdd && draft.workflow.id != null}<button type="button" class="d2-menu-item" role="menuitem" id="au-duplicate" onclick={duplicate}><Icon name="copy" />{t('m.auto.duplicate')}</button>{/if}
-            {#if canDelete && draft.workflow.id != null}<button type="button" class="d2-menu-item" role="menuitem" id="au-delete" onclick={() => ((moreOpen = false), (confirm = 'delete'))}><Icon name="trash" />{t('common.delete')}</button>{/if}
+            {#if canDelete && draft.workflow.id != null}<button type="button" class="d2-menu-item danger" role="menuitem" id="au-delete" onclick={() => ((moreOpen = false), (confirm = 'delete'))}><Icon name="trash" />{t('common.delete')}</button>{/if}
             {#if draft.workflow.id == null}<span class="d2-menu-label">{t('m.auto.save_first')}</span>{/if}
           </Menu>
         {/if}
@@ -556,7 +556,7 @@
           {/if}
           {#if canChange}
             <div class="au-add-row">
-              <button type="button" class="d2-btn sm ghost" id="au-add-trigger" onclick={addTrigger}><Icon name="plus-lg" />{t('m.auto.add_trigger')}</button>
+              <button type="button" class="d2-btn sm" id="au-add-trigger" onclick={addTrigger}><Icon name="plus-circle" />{t('m.auto.add_trigger')}</button>
             </div>
           {/if}
 
@@ -568,7 +568,7 @@
           {#if !draft.workflow.actions.length}<p class="au-hint">{t('m.auto.no_actions')}</p>{/if}
           {#if errs.actions[-1]}<p class="au-err">{errs.actions[-1].join(' ')}</p>{/if}
           {#if canChange}
-            <div class="au-add-row"><button type="button" class="d2-btn sm" id="au-add-action-card" onclick={() => addAction('other')}>{t('m.auto.add_action')}</button></div>
+            <div class="au-add-row"><button type="button" class="d2-btn sm" id="au-add-action-card" onclick={() => addAction('other')}><Icon name="plus-circle" />{t('m.auto.add_action')}</button></div>
           {/if}
 
           <div class="au-link" aria-hidden="true"></div>
@@ -582,7 +582,7 @@
             <p class="au-hint">{t('m.auto.else_empty')}</p>
           {/if}
           {#if canChange}
-            <div class="au-add-row"><button type="button" class="d2-btn sm ghost" id="au-add-else-card" onclick={() => addAction('other', 'else')}><Icon name="plus-lg" />{t('m.auto.add_else_action')}</button></div>
+            <div class="au-add-row"><button type="button" class="d2-btn sm" id="au-add-else-card" onclick={() => addAction('other', 'else')}><Icon name="plus-circle" />{t('m.auto.add_else_action')}</button></div>
           {/if}
         </div>
       {/if}
@@ -618,7 +618,7 @@
     {/if}
     {#snippet footer()}
       {#if canChange && !((tg.card === 'action' || tg.card === 'else') && !sheetAction)}
-        <button type="button" class="d2-btn ghost au-push" id="au-sheet-remove" onclick={() => removeTarget(tg)}><Icon name="trash" />{tg.card === 'conditions' ? t('m.auto.clear_conditions') : t('m.auto.remove')}</button>
+        <button type="button" class="d2-btn danger au-push" id="au-sheet-remove" onclick={() => removeTarget(tg)}><Icon name="trash" />{tg.card === 'conditions' ? t('m.auto.clear_conditions') : t('m.auto.remove')}</button>
       {/if}
       <button type="button" class="d2-btn primary" id="au-sheet-done" onclick={() => (sheet = null)}>{t('m.auto.done')}</button>
     {/snippet}
@@ -632,7 +632,7 @@
   <RunsSheet workflowId={draft.workflow.id} onclose={() => (side = null)} />
 {/if}
 {#if confirm === 'discard'}
-  <ConfirmDialog title={t('m.auto.discard_title')} confirmLabel={t('m.auto.discard')} danger onconfirm={() => {
+  <ConfirmDialog title={t('m.auto.discard_title')} confirmLabel={t('m.auto.discard')} onconfirm={() => {
     confirm = null
     saved = draft ? fingerprint(draft) : ''
     mailSaved = JSON.stringify(mailRule)

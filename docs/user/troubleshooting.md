@@ -3,7 +3,8 @@
 [English](en/troubleshooting.md) · [Übersicht](README.md)
 
 Erste Anlaufstelle ist immer das Protokoll von PaperRust (stderr bzw. Dienst-Log; Ausführlichkeit
-über `PAPERRUST_LOG`, z. B. `PAPERRUST_LOG=debug`) und die Seite *Einstellungen → Systemstatus* bzw.
+über `PAPERRUST_LOG`, z. B. `PAPERRUST_LOG=debug`) und die Seite *Einstellungen → Systemstatus*
+(PaperRust-Design: *Benutzereinstellungen → Dokumente → Systemstatus*) bzw.
 *Aufgaben* in der Oberfläche.
 
 <a id="start"></a>

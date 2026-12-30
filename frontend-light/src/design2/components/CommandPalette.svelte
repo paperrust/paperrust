@@ -10,6 +10,7 @@
   import { session, SETTINGS_KEYS } from '../../stores/settings.svelte'
   import { ui } from '../stores/ui.svelte'
   import { askPath, fuzzyScore, rank, textActions, type Entry } from '../lib/palette'
+  import { listMode } from '../stores/listmode.svelte'
   import { QUICK_FILTERS, queryFromState, setText } from '../lib/filters'
   import Icon from './Icon.svelte'
   import { flashSetting, searchSettings, staticEntries, systemEntries, type SettingEntry } from '../lib/settings-index'
@@ -49,13 +50,13 @@
     { id: 'go-wf', group: t('m.ui.go'), label: t('common.workflows'), keywords: 'automatik automation workflow regeln', icon: 'diagram-3', run: nav('automation/workflows') },
     { id: 'go-mailflows', group: t('m.ui.go'), label: t('m.auto.mail_title'), keywords: 'automatik automation mail e-mail regel abruf imap', icon: 'envelope', run: nav('automation/mail') },
     ...(aiOnNav && session.can('view', 'document') ? [{ id: 'go-review', group: t('m.ui.go'), label: t('m.ai.review_title'), keywords: 'ki ai vorschläge prüfen review', icon: 'stars', run: nav('automation/review') }] : []),
-    ...(session.can('add', 'workflow') ? [{ id: 'new-wf', group: t('common.actions'), label: t('m.auto.new_workflow'), keywords: 'automatik automation workflow anlegen erstellen vorlage', icon: 'plus-lg', run: nav('automation/workflows?new=1') }] : []),
+    ...(session.can('add', 'workflow') ? [{ id: 'new-wf', group: t('common.actions'), label: t('m.auto.new_workflow'), keywords: 'automatik automation workflow anlegen erstellen vorlage', icon: 'plus-circle', run: nav('automation/workflows?new=1') }] : []),
     { id: 'go-mail', group: t('m.ui.go'), label: t('common.mail'), icon: 'envelope', run: nav('mail') },
     { id: 'go-trash', group: t('m.ui.go'), label: t('common.trash'), icon: 'trash', run: nav('trash') },
-    { id: 'go-settings', group: t('m.ui.go'), label: t('common.settings'), icon: 'gear', hint: 'g s', run: nav('settings') },
+    { id: 'go-settings', group: t('m.ui.go'), label: t('m.settings.title'), icon: 'gear', hint: 'g s', run: nav('settings') },
     ...data.sidebarViews.map((v) => ({ id: 'view-' + v.id, group: t('common.views'), label: v.name, icon: 'bookmark', run: nav('view/' + v.id) })),
     ...QUICK_FILTERS.map((f) => ({ id: 'q-' + f.id, group: t('m.ui.quick_filters'), label: t(f.label), icon: f.icon, run: nav('documents' + queryFromState({ rules: f.rules(today), sortField: 'created', sortReverse: true })) })),
-    { id: 'upload', group: t('common.actions'), label: t('common.upload_documents'), keywords: 'hochladen', icon: 'cloud-arrow-up', hint: 'u', run: () => (close(), document.getElementById('d2-upload-input')?.click()) },
+    { id: 'upload', group: t('common.actions'), label: t('common.upload_documents'), keywords: 'hochladen', icon: 'cloud-arrow-up', hint: 'u', run: () => (close(), (ui.uploadOpen = true)) },
     { id: 'theme', group: t('common.actions'), label: t('common.switch_light_dark'), keywords: 'theme dark hell dunkel', icon: 'circle-half', hint: 't', run: () => (close(), ui.cycleTheme()) },
     { id: 'help', group: t('common.actions'), label: t('common.keyboard_shortcuts'), icon: 'keyboard', hint: '?', run: () => (close(), (ui.helpOpen = true)) },
     { id: 'classic', group: t('common.actions'), label: t('m.ui.switch_classic_interface'), keywords: 'design klassisch', icon: 'layout-three-columns', run: () => import('../../lib/design-apply').then((m) => m.applyDesign('classic')) },
@@ -80,7 +81,7 @@
   const fulltext = $derived<Item[]>(
     actions
       .filter((a) => a.kind === 'fulltext')
-      .map((a) => ({ id: 'fulltext', group: t('common.documents_2'), label: t('m.ui.search_documents', { PH: a.query }), icon: 'search', run: nav('documents' + queryFromState({ rules: setText([], a.query), sortField: 'created', sortReverse: true })) })),
+      .map((a) => ({ id: 'fulltext', group: t('common.documents_2'), label: t('m.ui.search_documents', { PH: a.query }), icon: 'search', run: nav('documents' + queryFromState({ rules: setText([], a.query, listMode.searchNotes), sortField: 'created', sortReverse: true })) })),
   )
   const askLine = $derived<Item[]>(
     actions.filter((a) => a.kind === 'ask').map((a) => ({ id: 'ask', group: t('common.assistant'), label: t('m.ui.ask_question', { PH: a.query }), icon: 'stars', run: nav(askPath(a.query)) })),

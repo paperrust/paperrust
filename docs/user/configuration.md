@@ -48,7 +48,7 @@ PaperRust sucht jeden Wert in dieser Reihenfolge und nimmt den ersten Treffer:
 4. Eingebauter Standardwert.
 
 Eine Ausnahme gibt es: Die Optionen der Seite *Einstellungen → Konfiguration* (im PaperRust-Design
-*Verwalten → Konfiguration → Anwendung*; OCR, Barcodes, KI,
+*System → Konfiguration → Anwendung*; OCR, Barcodes, KI,
 Titel und Logo; Tabelle `paperless_applicationconfiguration`) gehen der Umgebung vor, sobald sie in
 der Datenbank einen Wert haben. Das verhält sich genauso wie bei paperless-ngx.
 
@@ -56,7 +56,7 @@ der Datenbank einen Wert haben. Das verhält sich genauso wie bei paperless-ngx.
 
 ## Einstellungen in der Oberfläche
 
-Unter **Einstellungen → System** (`/rs/app/settings/system`; im PaperRust-Design *Verwalten →
+Unter **Einstellungen → System** (`/rs/app/settings/system`; im PaperRust-Design *System →
 Konfiguration → Server*) stellt man systemweite Dinge ein:
 E-Mail-Versand, Anmeldung und SSO, Zeitpläne, Einlesen, OCR, KI, Protokolle, Zeitzone und vieles
 mehr. Den Reiter sehen Superuser. Wer nur das Recht für die Seite *Konfiguration* hat, sieht nur
@@ -340,7 +340,7 @@ Was die Funktionen tun, steht unter [KI](ai.md). Alles ist zunächst aus.
 | <a id="paperrust_ai_trigger_tag_cron"></a>`PAPERRUST_AI_TRIGGER_TAG_CRON` | `*/5 * * * *` | Wann nach diesem Tag gesucht wird (`disable` = nie). |
 | <a id="paperrust_ai_auto_create_missing"></a>`PAPERRUST_AI_AUTO_CREATE_MISSING` | `no` | Der Automatik erlauben, fehlende Objekte anzulegen. |
 | <a id="paperrust_ai_run_max_documents_per_hour"></a>`PAPERRUST_AI_RUN_MAX_DOCUMENTS_PER_HOUR` | `100` | Dokumente je Benutzer und Stunde über `POST /api/x-ai/run/`. |
-| <a id="PAPERRUST_AI_CUSTOM_FIELDS_ENABLED"></a><a id="paperrust_ai_custom_fields_enabled"></a>`PAPERRUST_AI_CUSTOM_FIELDS_ENABLED` | `no` | Benutzerfelder (Betrag, Rechnungsnummer …) von der KI ausfüllen lassen; welche Felder, wählt man unter *Einstellungen → KI*. |
+| <a id="PAPERRUST_AI_CUSTOM_FIELDS_ENABLED"></a><a id="paperrust_ai_custom_fields_enabled"></a>`PAPERRUST_AI_CUSTOM_FIELDS_ENABLED` | `no` | Benutzerfelder (Betrag, Rechnungsnummer …) von der KI ausfüllen lassen; welche Felder, wählt man unter *System → KI*. |
 | <a id="PAPERRUST_AI_VISION_ENABLED"></a><a id="paperrust_ai_vision_enabled"></a>`PAPERRUST_AI_VISION_ENABLED` | `no` | KI-Texterkennung mit einem Bildmodell verfügbar machen. |
 | <a id="PAPERRUST_AI_VISION_MODEL"></a><a id="paperrust_ai_vision_model"></a>`PAPERRUST_AI_VISION_MODEL` | leer (= Textmodell) | Name des Bildmodells, z. B. `qwen2.5vl` oder `gpt-4o-mini`. |
 | <a id="PAPERRUST_AI_VISION_WHEN"></a><a id="paperrust_ai_vision_when"></a>`PAPERRUST_AI_VISION_WHEN` | `difficult` | Alt (bis 0.1.3), gilt nur ohne `PAPERRUST_AI_VISION_MODE`: `off`, `difficult` (= ganze Seite, wenn unsicher) oder `always`. |

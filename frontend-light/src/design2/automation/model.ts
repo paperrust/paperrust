@@ -517,7 +517,7 @@ export const TEMPLATES: TemplateDef[] = [
   { key: 'passwords', icon: 'shield-check' },
   { key: 'tax', icon: 'folder' },
   { key: 'notify', icon: 'envelope', email: true },
-  { key: 'blank', icon: 'plus-lg' },
+  { key: 'blank', icon: 'plus-circle' },
 ]
 
 export const visibleTemplates = (o: { aiOn: boolean; emailOn: boolean }) => TEMPLATES.filter((t) => (!t.ai || o.aiOn) && (!t.email || o.emailOn))

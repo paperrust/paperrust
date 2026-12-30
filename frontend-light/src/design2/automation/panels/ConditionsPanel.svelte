@@ -111,7 +111,7 @@
 {#snippet head(k: CondKey)}
   <div class="au-headline">
     <h3>{t(COND_LABEL[k])}</h3>
-    <button type="button" class="d2-btn ghost sm" id="{pid}-{k}-remove" onclick={() => remove(k)}><Icon name="x-lg" />{t('m.auto.remove')}</button>
+    <button type="button" class="d2-btn sm danger" id="{pid}-{k}-remove" onclick={() => remove(k)}><Icon name="trash" />{t('m.auto.remove')}</button>
   </div>
 {/snippet}
 {#snippet objBlock(k: 'correspondent' | 'document_type' | 'storage_path')}
@@ -191,7 +191,7 @@
       <span class="lab">{t('m.auto.add_condition')}</span>
       <div class="au-chips" id="{pid}-chips">
         {#each commonFree as k (k)}
-          <button type="button" class="d2-chip" id="{pid}-add-{k}" onclick={() => add(k)}><Icon name="plus-lg" />{t(COND_LABEL[k])}</button>
+          <button type="button" class="d2-chip" id="{pid}-add-{k}" onclick={() => add(k)}><Icon name="plus-circle" />{t(COND_LABEL[k])}</button>
         {/each}
       </div>
     </div>

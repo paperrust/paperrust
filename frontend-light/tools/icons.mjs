@@ -9,6 +9,10 @@
 // every icon('…') outside `{@html …}` (there the text is adopted immediately). All remaining icons
 // are in icons-extra.generated.ts; icon() loads them on demand (main.ts additionally when idle) and
 // the markup redraws.
+//
+// PaperRust design (src/design2): Lucide instead of Bootstrap Icons, also in the classic components it reuses. The names in
+// the code stay those of bootstrap-icons, tools/lucide-map.json says which Lucide icon is drawn for each of them.
+// Result: src/design2/lib/lucide.generated.ts. Every icon of both UIs must be in that list (or in BRANDS).
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -94,3 +98,34 @@ fs.writeFileSync(
   `// ERZEUGT von tools/icons.mjs – nicht bearbeiten. ${extra.length} Symbole (bootstrap-icons), bei Bedarf nachgeladen.\nexport const extraIcons: Record<string, string> = {\n${extra.map(line).join('\n')}\n}\n`,
 )
 console.log(`[icons] ${names.length} + ${extra.length} Symbole → ${path.relative(ROOT, OUT)}, ${path.relative(ROOT, OUT_EXTRA)}`)
+
+// PaperRust design: name → drawing of the Lucide icon (only the inside of the <svg>, the frame is in lib/icons.ts)
+/** Brands are not in Lucide: these stay as they are */
+const BRANDS = ['google', 'microsoft']
+const LUCIDE = path.join(ROOT, 'node_modules/lucide-static/icons')
+const OUT_LUCIDE = path.join(SRC, 'design2/lib/lucide.generated.ts')
+const map = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools/lucide-map.json'), 'utf8'))
+const wanted = new Set(used)
+for (const f of walk(SRC)) for (const m of fs.readFileSync(f, 'utf8').matchAll(/bootstrap-icons\/icons\/([a-z0-9-]+)\.svg/g)) wanted.add(m[1])
+const unmapped = [...wanted].filter((n) => !map[n] && !BRANDS.includes(n))
+const unknown = Object.values(map).filter((n) => !fs.existsSync(path.join(LUCIDE, `${n}.svg`)))
+if (unmapped.length || unknown.length) {
+  if (unmapped.length) console.error(`[icons] missing in tools/lucide-map.json: ${unmapped.join(', ')}`)
+  if (unknown.length) console.error(`[icons] not in lucide-static: ${unknown.join(', ')}`)
+  process.exit(1)
+}
+const drawing = (n) =>
+  fs
+    .readFileSync(path.join(LUCIDE, `${n}.svg`), 'utf8')
+    .replace(/^[\s\S]*?<svg[^>]*>/, '')
+    .replace(/<\/svg>\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .replace(/ ?\/> ?/g, '/>')
+    .trim()
+fs.writeFileSync(
+  OUT_LUCIDE,
+  `// ERZEUGT von tools/icons.mjs – nicht bearbeiten. ${Object.keys(map).length} Symbole (Lucide, ISC, siehe frontend-light/public/licenses/lucide.txt).\nexport const lucide: Record<string, string> = {\n${Object.keys(map)
+    .map((n) => `  ${JSON.stringify(n)}: ${JSON.stringify(drawing(map[n]))},`)
+    .join('\n')}\n}\n`,
+)
+console.log(`[icons] ${Object.keys(map).length} Symbole (Lucide) → ${path.relative(ROOT, OUT_LUCIDE)}`)

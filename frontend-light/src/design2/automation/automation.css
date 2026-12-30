@@ -2,95 +2,9 @@
    Colors: rust (accent) only for controls; status green = ok, red = error (--d2-ok/--d2-danger). */
 .au-host {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   height: 100%;
   min-height: 0;
-}
-.au-host.mobile {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr);
-}
-.au-sub {
-  padding: var(--d2-s3) var(--d2-s2);
-  border-right: 1px solid var(--d2-border);
-  background: var(--d2-bg);
-}
-.au-host.mobile .au-sub {
-  padding: 0 var(--d2-s3);
-  border-right: 0;
-  border-bottom: 1px solid var(--d2-border);
-}
-.au-sub h2 {
-  margin: var(--d2-s3) var(--d2-s2) var(--d2-s1);
-  color: var(--d2-text-3);
-  font-size: var(--d2-fs-xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-.au-sub ul {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-.au-sub li a {
-  display: flex;
-  align-items: center;
-  gap: var(--d2-s2);
-  height: var(--d2-item-h);
-  padding: 0 var(--d2-s2);
-  border-radius: var(--d2-r1);
-  color: var(--d2-text-2);
-  font-weight: 500;
-  text-decoration: none;
-}
-.au-sub li a:hover {
-  background: var(--d2-surface-2);
-}
-.au-sub li a.on {
-  background: var(--d2-accent-soft);
-  color: var(--d2-accent-text);
-  font-weight: 600;
-}
-.au-sub .lbl {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.au-sub .cnt {
-  color: var(--d2-text-3);
-  font-size: var(--d2-fs-xs);
-}
-.au-subtabs {
-  display: flex;
-  gap: 2px;
-  overflow-x: auto;
-}
-.au-subtabs a {
-  position: relative;
-  display: flex;
-  align-items: center;
-  height: 44px;
-  padding: 0 var(--d2-s3);
-  color: var(--d2-text-2);
-  font-weight: 500;
-  text-decoration: none;
-  white-space: nowrap;
-}
-.au-subtabs a.on {
-  color: var(--d2-text);
-  font-weight: 600;
-}
-.au-subtabs a.on::after {
-  content: '';
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: 0;
-  height: 2px;
-  background: var(--d2-accent);
 }
 .au-pane {
   min-width: 0;
@@ -113,20 +27,6 @@
   flex-direction: column;
   min-height: 0;
   height: 100%;
-}
-.au-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--d2-s2);
-  padding: var(--d2-s3) var(--d2-s4);
-  border-bottom: 1px solid var(--d2-border);
-}
-.au-head h1 {
-  margin: 0 auto 0 0;
-  font-size: var(--d2-fs-xl);
-  font-weight: 600;
-  line-height: 1.25;
 }
 .au-body {
   flex: 1;
@@ -391,13 +291,13 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--d2-s2);
-  padding: var(--d2-s2) var(--d2-s4);
+  padding: var(--d2-s2) var(--d2-s4) 7px; /* 48px with the line, like the title bar of the other pages */
   border-bottom: 1px solid var(--d2-border);
 }
 .au-name {
   flex: 1 1 220px;
   min-width: 0;
-  height: 36px;
+  height: var(--d2-control-h);
   padding: 0 var(--d2-s2);
   border: 1px solid transparent;
   border-radius: var(--d2-r1);

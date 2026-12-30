@@ -1,0 +1,417 @@
+/* PaperRust design – the color sets a user can choose from (User Settings → Display → Colors, docs/DESIGN2.md §2).
+   <html data-colors="…"> selects one (lib/theme.ts); the same attribute on another element shows its colors only there
+   (preview in the settings). Every set defines the same tokens, light and dark: a set that lacks one would show the
+   value of another set. Checked together with the contrasts by tools/contrast-design2.test.mjs.
+   Colors that are the same in every set (accent, status, charts) are in tokens.css. */
+
+/* Dark ink (default) */
+:root,
+[data-colors='ink'] {
+  --d2-bg: #f5f7f9;
+  --d2-surface: #ffffff;
+  --d2-surface-2: #eff2f5;
+  --d2-surface-3: #e2e7ec;
+  --d2-border: #d9dfe5;
+  --d2-border-strong: #abb4be;
+  --d2-text: #1a1e23;
+  --d2-text-2: #4c545d;
+  --d2-text-3: #5f6872;
+  --d2-frame: #1c2634;
+  --d2-frame-hover: #2c394b;
+  --d2-frame-border: #354457;
+  --d2-frame-edge: #1c2634;
+  --d2-frame-border-strong: #62748b;
+  --d2-frame-field: #2a3748;
+  --d2-frame-text: #f0f4f8;
+  --d2-frame-text-2: #c9d3df;
+  --d2-frame-text-3: #a0aebf;
+  --d2-frame-brand: #f08a55;
+  --d2-frame-accent: #c74a12;
+  --d2-frame-accent-hover: #b7410e;
+  --d2-frame-on: #54301f;
+  --d2-frame-on-text: #ffbd9c;
+  --d2-frame-info: #6aa9f2;
+  --d2-frame-ok: #5cc98a;
+  --d2-frame-danger: #f2685c;
+}
+:root[data-theme='dark'],
+[data-theme='dark'] [data-colors='ink'] {
+  --d2-bg: #12161c;
+  --d2-surface: #191e25;
+  --d2-surface-2: #232932;
+  --d2-surface-3: #2e3641;
+  --d2-border: #333b46;
+  --d2-border-strong: #556070;
+  --d2-text: #edf0f3;
+  --d2-text-2: #bfc6ce;
+  --d2-text-3: #97a1ab;
+  --d2-frame: #0a0f17;
+  --d2-frame-hover: #1c2634;
+  --d2-frame-border: #263243;
+  --d2-frame-edge: #263243;
+  --d2-frame-border-strong: #54657b;
+  --d2-frame-field: #17202c;
+  --d2-frame-text: #f0f4f8;
+  --d2-frame-text-2: #c0cbd8;
+  --d2-frame-text-3: #97a6b8;
+  --d2-frame-brand: #f08a55;
+  --d2-frame-accent: #c74a12;
+  --d2-frame-accent-hover: #b7410e;
+  --d2-frame-on: #4a2a1b;
+  --d2-frame-on-text: #ffb692;
+  --d2-frame-info: #6aa9f2;
+  --d2-frame-ok: #5cc98a;
+  --d2-frame-danger: #f2685c;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme='auto'],
+  [data-theme='auto'] [data-colors='ink'] {
+    --d2-bg: #12161c;
+    --d2-surface: #191e25;
+    --d2-surface-2: #232932;
+    --d2-surface-3: #2e3641;
+    --d2-border: #333b46;
+    --d2-border-strong: #556070;
+    --d2-text: #edf0f3;
+    --d2-text-2: #bfc6ce;
+    --d2-text-3: #97a1ab;
+    --d2-frame: #0a0f17;
+    --d2-frame-hover: #1c2634;
+    --d2-frame-border: #263243;
+    --d2-frame-edge: #263243;
+    --d2-frame-border-strong: #54657b;
+    --d2-frame-field: #17202c;
+    --d2-frame-text: #f0f4f8;
+    --d2-frame-text-2: #c0cbd8;
+    --d2-frame-text-3: #97a6b8;
+    --d2-frame-brand: #f08a55;
+    --d2-frame-accent: #c74a12;
+    --d2-frame-accent-hover: #b7410e;
+    --d2-frame-on: #4a2a1b;
+    --d2-frame-on-text: #ffb692;
+    --d2-frame-info: #6aa9f2;
+    --d2-frame-ok: #5cc98a;
+    --d2-frame-danger: #f2685c;
+  }
+}
+
+/* Warm paper */
+[data-colors='sand'] {
+  --d2-bg: #fcfaf7;
+  --d2-surface: #ffffff;
+  --d2-surface-2: #f5f1ea;
+  --d2-surface-3: #ebe5db;
+  --d2-border: #e3dcd0;
+  --d2-border-strong: #bcb1a1;
+  --d2-text: #1e1c1a;
+  --d2-text-2: #57504a;
+  --d2-text-3: #6b6359;
+  --d2-frame: #e6dccd;
+  --d2-frame-hover: #d9ccb9;
+  --d2-frame-border: #d0c2ad;
+  --d2-frame-edge: #d0c2ad;
+  --d2-frame-border-strong: #bcb1a1;
+  --d2-frame-field: #ffffff;
+  --d2-frame-text: #241e17;
+  --d2-frame-text-2: #4b4237;
+  --d2-frame-text-3: #5c5243;
+  --d2-frame-brand: #b7410e;
+  --d2-frame-accent: #b7410e;
+  --d2-frame-accent-hover: #9c370b;
+  --d2-frame-on: #fcf6ee;
+  --d2-frame-on-text: #9a360b;
+  --d2-frame-info: #1d5fa8;
+  --d2-frame-ok: #1e7a46;
+  --d2-frame-danger: #b42318;
+}
+[data-theme='dark'][data-colors='sand'],
+[data-theme='dark'] [data-colors='sand'] {
+  --d2-bg: #14120f;
+  --d2-surface: #1d1a16;
+  --d2-surface-2: #27231d;
+  --d2-surface-3: #332e26;
+  --d2-border: #3a342b;
+  --d2-border-strong: #5a554e;
+  --d2-text: #f2efeb;
+  --d2-text-2: #c9c3bb;
+  --d2-text-3: #a39c93;
+  --d2-frame: #2a241c;
+  --d2-frame-hover: #3a3227;
+  --d2-frame-border: #443b2e;
+  --d2-frame-edge: #443b2e;
+  --d2-frame-border-strong: #6e614d;
+  --d2-frame-field: #191611;
+  --d2-frame-text: #f4efe9;
+  --d2-frame-text-2: #d6ccbc;
+  --d2-frame-text-3: #b5a994;
+  --d2-frame-brand: #f08a55;
+  --d2-frame-accent: #c74a12;
+  --d2-frame-accent-hover: #b7410e;
+  --d2-frame-on: #55301c;
+  --d2-frame-on-text: #ffb692;
+  --d2-frame-info: #6aa9f2;
+  --d2-frame-ok: #5cc98a;
+  --d2-frame-danger: #f2685c;
+}
+@media (prefers-color-scheme: dark) {
+  [data-theme='auto'][data-colors='sand'],
+  [data-theme='auto'] [data-colors='sand'] {
+    --d2-bg: #14120f;
+    --d2-surface: #1d1a16;
+    --d2-surface-2: #27231d;
+    --d2-surface-3: #332e26;
+    --d2-border: #3a342b;
+    --d2-border-strong: #5a554e;
+    --d2-text: #f2efeb;
+    --d2-text-2: #c9c3bb;
+    --d2-text-3: #a39c93;
+    --d2-frame: #2a241c;
+    --d2-frame-hover: #3a3227;
+    --d2-frame-border: #443b2e;
+    --d2-frame-edge: #443b2e;
+    --d2-frame-border-strong: #6e614d;
+    --d2-frame-field: #191611;
+    --d2-frame-text: #f4efe9;
+    --d2-frame-text-2: #d6ccbc;
+    --d2-frame-text-3: #b5a994;
+    --d2-frame-brand: #f08a55;
+    --d2-frame-accent: #c74a12;
+    --d2-frame-accent-hover: #b7410e;
+    --d2-frame-on: #55301c;
+    --d2-frame-on-text: #ffb692;
+    --d2-frame-info: #6aa9f2;
+    --d2-frame-ok: #5cc98a;
+    --d2-frame-danger: #f2685c;
+  }
+}
+
+/* Espresso */
+[data-colors='espresso'] {
+  --d2-bg: #f7f4f0;
+  --d2-surface: #ffffff;
+  --d2-surface-2: #f3efea;
+  --d2-surface-3: #e9e3dc;
+  --d2-border: #e0d9d1;
+  --d2-border-strong: #bab0a6;
+  --d2-text: #1e1c1a;
+  --d2-text-2: #57524c;
+  --d2-text-3: #6b655e;
+  --d2-frame: #2f241e;
+  --d2-frame-hover: #43352d;
+  --d2-frame-border: #4a3b32;
+  --d2-frame-edge: #2f241e;
+  --d2-frame-border-strong: #7d6a5d;
+  --d2-frame-field: #40332b;
+  --d2-frame-text: #f4efe9;
+  --d2-frame-text-2: #dacfc5;
+  --d2-frame-text-3: #b8a89b;
+  --d2-frame-brand: #f08a55;
+  --d2-frame-accent: #c74a12;
+  --d2-frame-accent-hover: #b7410e;
+  --d2-frame-on: #5c301c;
+  --d2-frame-on-text: #ffbd9c;
+  --d2-frame-info: #6aa9f2;
+  --d2-frame-ok: #5cc98a;
+  --d2-frame-danger: #f2685c;
+}
+[data-theme='dark'][data-colors='espresso'],
+[data-theme='dark'] [data-colors='espresso'] {
+  --d2-bg: #151210;
+  --d2-surface: #1e1a17;
+  --d2-surface-2: #28231f;
+  --d2-surface-3: #342d28;
+  --d2-border: #3a332d;
+  --d2-border-strong: #5a554e;
+  --d2-text: #f2efeb;
+  --d2-text-2: #c9c3bb;
+  --d2-text-3: #a39c93;
+  --d2-frame: #2a1e18;
+  --d2-frame-hover: #3c2d25;
+  --d2-frame-border: #45352c;
+  --d2-frame-edge: #45352c;
+  --d2-frame-border-strong: #70594c;
+  --d2-frame-field: #1a1310;
+  --d2-frame-text: #f4efe9;
+  --d2-frame-text-2: #dacfc5;
+  --d2-frame-text-3: #b8a89b;
+  --d2-frame-brand: #f08a55;
+  --d2-frame-accent: #c74a12;
+  --d2-frame-accent-hover: #b7410e;
+  --d2-frame-on: #5c301c;
+  --d2-frame-on-text: #ffbd9c;
+  --d2-frame-info: #6aa9f2;
+  --d2-frame-ok: #5cc98a;
+  --d2-frame-danger: #f2685c;
+}
+@media (prefers-color-scheme: dark) {
+  [data-theme='auto'][data-colors='espresso'],
+  [data-theme='auto'] [data-colors='espresso'] {
+    --d2-bg: #151210;
+    --d2-surface: #1e1a17;
+    --d2-surface-2: #28231f;
+    --d2-surface-3: #342d28;
+    --d2-border: #3a332d;
+    --d2-border-strong: #5a554e;
+    --d2-text: #f2efeb;
+    --d2-text-2: #c9c3bb;
+    --d2-text-3: #a39c93;
+    --d2-frame: #2a1e18;
+    --d2-frame-hover: #3c2d25;
+    --d2-frame-border: #45352c;
+    --d2-frame-edge: #45352c;
+    --d2-frame-border-strong: #70594c;
+    --d2-frame-field: #1a1310;
+    --d2-frame-text: #f4efe9;
+    --d2-frame-text-2: #dacfc5;
+    --d2-frame-text-3: #b8a89b;
+    --d2-frame-brand: #f08a55;
+    --d2-frame-accent: #c74a12;
+    --d2-frame-accent-hover: #b7410e;
+    --d2-frame-on: #5c301c;
+    --d2-frame-on-text: #ffbd9c;
+    --d2-frame-info: #6aa9f2;
+    --d2-frame-ok: #5cc98a;
+    --d2-frame-danger: #f2685c;
+  }
+}
+
+/* Cool slate */
+[data-colors='slate'] {
+  --d2-bg: #f8fafb;
+  --d2-surface: #ffffff;
+  --d2-surface-2: #eff2f5;
+  --d2-surface-3: #e2e7ec;
+  --d2-border: #d9dfe5;
+  --d2-border-strong: #abb4be;
+  --d2-text: #1a1e23;
+  --d2-text-2: #4c545d;
+  --d2-text-3: #5f6872;
+  --d2-frame: #dbe2e9;
+  --d2-frame-hover: #cbd4de;
+  --d2-frame-border: #c0cad5;
+  --d2-frame-edge: #c0cad5;
+  --d2-frame-border-strong: #abb4be;
+  --d2-frame-field: #ffffff;
+  --d2-frame-text: #18202a;
+  --d2-frame-text-2: #3c4753;
+  --d2-frame-text-3: #4c5762;
+  --d2-frame-brand: #b7410e;
+  --d2-frame-accent: #b7410e;
+  --d2-frame-accent-hover: #9c370b;
+  --d2-frame-on: #fdf3ed;
+  --d2-frame-on-text: #a0380b;
+  --d2-frame-info: #1d5fa8;
+  --d2-frame-ok: #1e7a46;
+  --d2-frame-danger: #b42318;
+}
+[data-theme='dark'][data-colors='slate'],
+[data-theme='dark'] [data-colors='slate'] {
+  --d2-bg: #111417;
+  --d2-surface: #191d21;
+  --d2-surface-2: #22272c;
+  --d2-surface-3: #2d333a;
+  --d2-border: #323940;
+  --d2-border-strong: #545e68;
+  --d2-text: #edf0f3;
+  --d2-text-2: #bfc6ce;
+  --d2-text-3: #97a1ab;
+  --d2-frame: #232b33;
+  --d2-frame-hover: #323c47;
+  --d2-frame-border: #3b4651;
+  --d2-frame-edge: #3b4651;
+  --d2-frame-border-strong: #64717e;
+  --d2-frame-field: #151a1f;
+  --d2-frame-text: #eef2f6;
+  --d2-frame-text-2: #c8d1da;
+  --d2-frame-text-3: #a3afbb;
+  --d2-frame-brand: #f08a55;
+  --d2-frame-accent: #c74a12;
+  --d2-frame-accent-hover: #b7410e;
+  --d2-frame-on: #50301f;
+  --d2-frame-on-text: #ffb692;
+  --d2-frame-info: #6aa9f2;
+  --d2-frame-ok: #5cc98a;
+  --d2-frame-danger: #f2685c;
+}
+@media (prefers-color-scheme: dark) {
+  [data-theme='auto'][data-colors='slate'],
+  [data-theme='auto'] [data-colors='slate'] {
+    --d2-bg: #111417;
+    --d2-surface: #191d21;
+    --d2-surface-2: #22272c;
+    --d2-surface-3: #2d333a;
+    --d2-border: #323940;
+    --d2-border-strong: #545e68;
+    --d2-text: #edf0f3;
+    --d2-text-2: #bfc6ce;
+    --d2-text-3: #97a1ab;
+    --d2-frame: #232b33;
+    --d2-frame-hover: #323c47;
+    --d2-frame-border: #3b4651;
+    --d2-frame-edge: #3b4651;
+    --d2-frame-border-strong: #64717e;
+    --d2-frame-field: #151a1f;
+    --d2-frame-text: #eef2f6;
+    --d2-frame-text-2: #c8d1da;
+    --d2-frame-text-3: #a3afbb;
+    --d2-frame-brand: #f08a55;
+    --d2-frame-accent: #c74a12;
+    --d2-frame-accent-hover: #b7410e;
+    --d2-frame-on: #50301f;
+    --d2-frame-on-text: #ffb692;
+    --d2-frame-info: #6aa9f2;
+    --d2-frame-ok: #5cc98a;
+    --d2-frame-danger: #f2685c;
+  }
+}
+
+/* Sidebar and top bar: everything inside uses the colors of the frame … */
+.d2-frame {
+  --d2-text: var(--d2-frame-text);
+  --d2-text-2: var(--d2-frame-text-2);
+  --d2-text-3: var(--d2-frame-text-3);
+  --d2-surface: var(--d2-frame-field);
+  --d2-surface-2: var(--d2-frame);
+  --d2-border: var(--d2-frame-border);
+  --d2-border-strong: var(--d2-frame-border-strong);
+  --d2-accent: var(--d2-frame-accent);
+  --d2-accent-hover: var(--d2-frame-accent-hover);
+  --d2-accent-soft: var(--d2-frame-on);
+  --d2-accent-text: var(--d2-frame-on-text);
+  --d2-info: var(--d2-frame-info);
+  --d2-ok: var(--d2-frame-ok);
+  --d2-danger: var(--d2-frame-danger);
+}
+/* … except the menus that open from there, they lie on the page */
+:root {
+  --d2-page-text: var(--d2-text);
+  --d2-page-text-2: var(--d2-text-2);
+  --d2-page-text-3: var(--d2-text-3);
+  --d2-page-surface: var(--d2-surface);
+  --d2-page-surface-2: var(--d2-surface-2);
+  --d2-page-border: var(--d2-border);
+  --d2-page-border-strong: var(--d2-border-strong);
+  --d2-page-accent: var(--d2-accent);
+  --d2-page-accent-hover: var(--d2-accent-hover);
+  --d2-page-accent-soft: var(--d2-accent-soft);
+  --d2-page-accent-text: var(--d2-accent-text);
+  --d2-page-info: var(--d2-info);
+  --d2-page-ok: var(--d2-ok);
+  --d2-page-danger: var(--d2-danger);
+}
+.d2-frame .d2-menu {
+  --d2-text: var(--d2-page-text);
+  --d2-text-2: var(--d2-page-text-2);
+  --d2-text-3: var(--d2-page-text-3);
+  --d2-surface: var(--d2-page-surface);
+  --d2-surface-2: var(--d2-page-surface-2);
+  --d2-border: var(--d2-page-border);
+  --d2-border-strong: var(--d2-page-border-strong);
+  --d2-accent: var(--d2-page-accent);
+  --d2-accent-hover: var(--d2-page-accent-hover);
+  --d2-accent-soft: var(--d2-page-accent-soft);
+  --d2-accent-text: var(--d2-page-accent-text);
+  --d2-info: var(--d2-page-info);
+  --d2-ok: var(--d2-page-ok);
+  --d2-danger: var(--d2-page-danger);
+}

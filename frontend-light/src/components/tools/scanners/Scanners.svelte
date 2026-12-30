@@ -3,6 +3,8 @@
      Bottom: devices for SMTP reception (create token – shown only once –, revoke, delete).
      API: /api/x-scan/… (crates/pl-scan/src/api.rs). -->
 <script lang="ts">
+  import D2Icon from '../../common/d2/D2Icon.svelte'
+  import NewTab from '../../common/d2/NewTab.svelte'
   import { withPrefix } from '../../../lib/script-prefix'
   import { onMount } from 'svelte'
   import { t } from '../../../lib/i18n'
@@ -189,7 +191,7 @@
       <pngx-bs-icon name="printer" class="me-1">{@html icon('printer')}</pngx-bs-icon>{t('scan.title')}
     </a>
     <a class="btn btn-sm btn-outline-secondary" href={DOCS} target="_blank" rel="noopener noreferrer">
-      <pngx-bs-icon name="question-circle" class="me-1">{@html icon('question-circle')}</pngx-bs-icon>{t('common.documentation')}
+      <pngx-bs-icon name="question-circle" class="me-1">{@html icon('question-circle')}</pngx-bs-icon>{t('common.documentation')}<NewTab />
     </a>
   </PageHeader>
 </pngx-page-header>
@@ -230,7 +232,7 @@
       {/each}
     </ul>
   {:else}
-    <div class="alert alert-light border small">{t('scanners.no_scanners_yet')}</div>
+    <div class="alert alert-light border small pr-empty"><D2Icon name="hdd-stack" class="" />{t('scanners.no_scanners_yet')}</div>
   {/if}
 
   <div class="card mb-4">
@@ -256,8 +258,8 @@
                 {#if f.known}
                   <span class="badge text-bg-secondary">{t('scanners.already_added')}</span>
                 {:else}
-                  <button class="btn btn-sm btn-primary" type="button" disabled={adding !== null} onclick={() => add(f.base_url, f.name)}>
-                    {#if adding === f.base_url}<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>{/if}{t('scanners.add')}
+                  <button class="btn btn-sm btn-primary pr-neutral" type="button" disabled={adding !== null} onclick={() => add(f.base_url, f.name)}>
+                    {#if adding === f.base_url}<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>{:else}<D2Icon name="plus-circle" />{/if}{t('scanners.add')}
                   </button>
                 {/if}
               </li>
@@ -277,7 +279,7 @@
         </div>
         <div class="col-sm-3">
           <button class="btn btn-sm btn-primary w-100" type="submit" disabled={adding !== null || !manualUrl.trim()}>
-            {#if adding === manualUrl.trim()}<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>{/if}{t('scanners.add_by_address')}
+            {#if adding === manualUrl.trim()}<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>{:else}<D2Icon name="plus-circle" />{/if}{t('scanners.add_by_address')}
           </button>
         </div>
       </form>
@@ -372,7 +374,7 @@
       </div>
       <div class="col-md-2">
         <button class="btn btn-sm btn-primary w-100" type="submit" disabled={creating || !devName.trim() || devOwner === null}>
-          {#if creating}<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>{/if}{t('scanners.create_token')}
+          {#if creating}<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>{:else}<D2Icon name="plus-circle" />{/if}{t('scanners.create_token')}
         </button>
       </div>
       {#if devError}<div class="col-12"><div class="alert alert-danger small mb-0">{devError}</div></div>{/if}

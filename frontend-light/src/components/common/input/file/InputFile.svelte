@@ -1,6 +1,7 @@
 <!-- Port of common/input/file/file.component.html. Host <pngx-input-file> in the parent markup. Upload reports
      onupload(file); the value is the stored file name/path. -->
 <script lang="ts">
+  import D2Icon from '../../../common/d2/D2Icon.svelte'
   import { t } from '../../../../lib/i18n'
   import { icon } from '../../bootstrap-icon/icon'
   import { newInputId } from '../input-id'
@@ -60,12 +61,12 @@
         </div>
         <div class="input-group" class:col-md-9={horizontal} class:is-invalid={error}>
           <input bind:this={fileInput} type="file" class="form-control" id={inputId} onchange={onFile} {disabled}>
-          <button class="btn btn-outline-primary py-0" type="button" onclick={uploadClicked} disabled={disabled || !file}>{t('common.upload')}</button>
+          <button class="btn btn-outline-primary py-0" type="button" onclick={uploadClicked} disabled={disabled || !file}><D2Icon name="cloud-arrow-up" />{t('common.upload')}</button>
         </div>
         {#if filename}
             <div class="form-text d-flex align-items-center">
               <span class="text-muted">{filename}</span>
-              <button type="button" class="btn btn-link btn-sm text-danger ms-2" onclick={clear}>
+              <button type="button" class="btn btn-link btn-sm text-danger ms-2 pr-action pr-delete" onclick={clear}>
                 <pngx-bs-icon name="x">{@html icon('x')}</pngx-bs-icon><small>{t('input.remove')}</small>
               </button>
             </div>

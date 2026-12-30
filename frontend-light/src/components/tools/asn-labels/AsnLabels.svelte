@@ -2,6 +2,8 @@
      in App.svelte. API: /rs/api/v2/asn/… (crates/pl-api-v2/src/asn.rs). Preview = SVG from the server (same draw list
      as the PDF), above it a grid to click already used labels. -->
 <script lang="ts">
+  import D2Icon from '../../common/d2/D2Icon.svelte'
+  import NewTab from '../../common/d2/NewTab.svelte'
   import { withPrefix } from '../../../lib/script-prefix'
   import { onMount } from 'svelte'
   import { t, locale } from '../../../lib/i18n'
@@ -373,7 +375,7 @@
 <pngx-page-header>
   <PageHeader title={t('common.asn_labels')} subTitle={t('tools.print_barcode_labels_archive')}>
     <a class="btn btn-sm btn-outline-secondary" href={DOCS} target="_blank" rel="noopener noreferrer">
-      <pngx-bs-icon name="question-circle" class="me-1">{@html icon('question-circle')}</pngx-bs-icon>{t('common.documentation')}
+      <pngx-bs-icon name="question-circle" class="me-1">{@html icon('question-circle')}</pngx-bs-icon>{t('common.documentation')}<NewTab />
     </a>
   </PageHeader>
 </pngx-page-header>
@@ -518,7 +520,7 @@
               <div class="form-text">
                 {t('tools.next_free', { PH: suggested })}
                 {#if form.start !== suggested}
-                  <button type="button" class="btn btn-link btn-sm p-0 align-baseline" onclick={() => (form.start = suggested)}>{t('tools.use')}</button>
+                  <button type="button" class="btn btn-link btn-sm p-0 align-baseline pr-action" onclick={() => (form.start = suggested)}>{t('tools.use')}</button>
                 {/if}
               </div>
             {/if}
@@ -552,7 +554,7 @@
             {t('tools.click_labels_in_preview', { PH: form.skip.length })}
           </div>
           {#if form.skip.length}
-            <button type="button" class="btn btn-link btn-sm p-0" onclick={() => (form.skip = [])}>{t('tools.clear_marks')}</button>
+            <button type="button" class="btn btn-link btn-sm p-0 pr-action" onclick={() => (form.skip = [])}>{t('tools.clear_marks')}</button>
           {/if}
           {#if fieldError('skip')}<div class="invalid-feedback d-block">{fieldError('skip')}</div>{/if}
         </div>
@@ -681,7 +683,7 @@
                 <div>{t('tools.overlaps_labels_printed', { PH: fmtDate(r.created), PH_1: r.first_asn, PH_2: r.last_asn })}</div>
               {/each}
               {#if config && suggested !== null}
-                <button type="button" class="btn btn-link btn-sm p-0" onclick={() => (form.start = suggested)}>{t('tools.start_next_free_number', { PH: suggested })}</button>
+                <button type="button" class="btn btn-link btn-sm p-0 pr-action" onclick={() => (form.start = suggested)}>{t('tools.start_next_free_number', { PH: suggested })}</button>
               {/if}
             </div>
           {/if}
@@ -690,7 +692,7 @@
           <div class="alert alert-danger small">
             <p class="mb-2">{t('tools.some_numbers_already_used', { PH: conflict.collisions.documents_total, PH_1: conflict.collisions.printed.length })}</p>
             {#if conflict.collisions.documents_hidden}<p class="mb-2">{t('tools.numbers_in_range_hidden')}</p>{/if}
-            <button type="button" class="btn btn-sm btn-danger me-2" disabled={busy} onclick={() => conflict && download(!conflict.record, true)}>{t('tools.print_anyway')}</button>
+            <button type="button" class="btn btn-sm btn-danger me-2 pr-main-action" disabled={busy} onclick={() => conflict && download(!conflict.record, true)}><D2Icon name="printer" />{t('tools.print_anyway')}</button>
             <button type="button" class="btn btn-sm btn-outline-secondary" onclick={() => (conflict = null)}>{t('common.cancel')}</button>
           </div>
         {/if}

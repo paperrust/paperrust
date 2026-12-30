@@ -15,9 +15,9 @@
       <div class="au-entry">
         <input class="d2-input" aria-label={t('m.auto.entry_key')} placeholder={t('m.auto.entry_key')} bind:value={row[0]} oninput={emit} />
         <input class="d2-input" aria-label={t('m.auto.entry_value')} placeholder={t('m.auto.entry_value')} bind:value={row[1]} oninput={emit} />
-        <button type="button" class="d2-btn ghost icon" aria-label={t('m.auto.remove')} onclick={() => (rows.splice(i, 1), emit())}><Icon name="x-lg" /></button>
+        <button type="button" class="d2-btn ghost icon" aria-label={t('m.auto.remove')} title={t('m.auto.remove')} onclick={() => (rows.splice(i, 1), emit())}><Icon name="x-lg" /></button>
       </div>
     {/each}
-    <div><button type="button" class="d2-btn sm" id="{id}-add" onclick={() => (rows.push(['', '']), emit())}><Icon name="plus-lg" />{t('m.auto.entry_add')}</button></div>
+    <div><button type="button" class="d2-btn sm" id="{id}-add" onclick={() => (rows.push(['', '']), emit())}><Icon name="plus-circle" />{t('m.auto.entry_add')}</button></div>
   </div>
 </div>

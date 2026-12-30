@@ -108,11 +108,11 @@
         {:else}
           <span></span>
         {/if}
-        <button type="button" class="d2-btn ghost icon" aria-label={t('m.auto.remove')} onclick={() => (simple?.atoms.splice(i, 1), emit())}><Icon name="x-lg" /></button>
+        <button type="button" class="d2-btn ghost icon" aria-label={t('m.auto.remove')} title={t('m.auto.remove')} onclick={() => (simple?.atoms.splice(i, 1), emit())}><Icon name="x-lg" /></button>
       </div>
     {/each}
     {#if data.customFields.length}
-      <div><button type="button" class="d2-btn sm" id="{id}-add" onclick={add}><Icon name="plus-lg" />{t('m.auto.cf_add')}</button></div>
+      <div><button type="button" class="d2-btn sm" id="{id}-add" onclick={add}><Icon name="plus-circle" />{t('m.auto.cf_add')}</button></div>
     {:else}
       <p class="au-hint">{t('m.auto.cf_no_fields')}</p>
     {/if}

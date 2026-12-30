@@ -417,7 +417,7 @@ müssen sich normal anmelden. Der Administrator des Computers kann – wie bei a
 trotzdem zugreifen.
 
 **Zugriff von anderen Geräten** (Einstellungen → „Im lokalen Netzwerk freigeben“): Setzen Sie dafür
-im **Profil** (Benutzermenü oben rechts → „Mein Profil“) ein Passwort; das alte Passwort wird dabei nicht
+im **Profil** (Benutzermenü unten links → „Mein Profil“) ein Passwort; das alte Passwort wird dabei nicht
 abgefragt. Auf anderen Geräten melden Sie sich dann mit Benutzername und diesem Passwort an
 (Zwei-Faktor möglich).
 

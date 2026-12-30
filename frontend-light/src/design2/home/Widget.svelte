@@ -18,7 +18,7 @@
     <h2 id="d2-w-{id}-h"><Icon name={icon} />{title}</h2>
     <span class="grow"></span>
     {#if tools}{@render tools()}{/if}
-    {#if href && linkLabel}<a class="d2-btn ghost sm" {href}>{linkLabel}</a>{/if}
+    {#if href && linkLabel}<a class="d2-btn sm" {href}>{linkLabel}</a>{/if}
   </header>
   <div class="wb">{@render children()}</div>
 </section>

@@ -1,4 +1,4 @@
-// Settings → AI (PaperRust design): mapping form ↔ settings registry (/rs/api/v2/settings, docs/SETTINGS.md
+// System → AI (PaperRust design): mapping form ↔ settings registry (/rs/api/v2/settings, docs/SETTINGS.md
 // §1.15). Pure functions (Vitest: model.test.ts). The API key is never displayed; empty = unchanged.
 import type { SettingItem } from '../../../components/admin/settings/system/api'
 

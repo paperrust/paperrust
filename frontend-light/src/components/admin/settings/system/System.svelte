@@ -2,6 +2,7 @@
      /rs/api/v2/settings. Host <pngx-settings-system> in App.svelte, route settings/system[/<group>].
      Own UI without Angular counterpart; Bootstrap building blocks like the other settings tabs. -->
 <script lang="ts">
+  import D2Icon from '../../../common/d2/D2Icon.svelte'
   import { withPrefix } from '../../../../lib/script-prefix'
   import { untrack } from 'svelte'
   import { LLM_LANGUAGE_CHOICES } from '../../config/config-options'
@@ -303,9 +304,9 @@
     {/if}
 
     <div class="btn-group btn-group-sm mb-3" role="group">
-      <button type="button" class="btn" class:btn-primary={view === 'settings'} class:btn-outline-primary={view !== 'settings'} onclick={() => show('settings')}>{t('common.settings')}</button>
-      <button type="button" class="btn" class:btn-primary={view === 'origin'} class:btn-outline-primary={view !== 'origin'} onclick={() => show('origin')}>{t('admin.settings.origin_migration')}</button>
-      <button type="button" class="btn" class:btn-primary={view === 'history'} class:btn-outline-primary={view !== 'history'} onclick={() => show('history')}>{t('common.history')}</button>
+      <button type="button" class="btn" class:btn-primary={view === 'settings'} class:btn-outline-primary={view !== 'settings'} aria-pressed={view === 'settings'} onclick={() => show('settings')}>{t('common.settings')}</button>
+      <button type="button" class="btn" class:btn-primary={view === 'origin'} class:btn-outline-primary={view !== 'origin'} aria-pressed={view === 'origin'} onclick={() => show('origin')}>{t('admin.settings.origin_migration')}</button>
+      <button type="button" class="btn" class:btn-primary={view === 'history'} class:btn-outline-primary={view !== 'history'} aria-pressed={view === 'history'} onclick={() => show('history')}>{t('common.history')}</button>
     </div>
 
     {#if view === 'settings'}
@@ -442,7 +443,7 @@
           </table>
         </div>
         <button type="button" class="btn btn-sm btn-outline-primary me-2" disabled={!checked.items.some((i) => i.verdict === 'adoptable')} onclick={adoptChecked}>{t('admin.settings.move_all_database')}</button>
-        <button type="button" class="btn btn-sm btn-outline-primary" onclick={() => sapi.saveText('docker-compose.env', checked!.slim_env)}>{t('admin.settings.download_slim_configuration')}</button>
+        <button type="button" class="btn btn-sm btn-outline-primary" onclick={() => sapi.saveText('docker-compose.env', checked!.slim_env)}><D2Icon name="download" />{t('admin.settings.download_slim_configuration')}</button>
       {/if}
       <h6 class="mt-4">{t('admin.settings.import_settings')}</h6>
       <div class="d-flex flex-wrap gap-2 mb-2">

@@ -1,6 +1,7 @@
 <!-- Port of common/edit-dialog/custom-field-edit-dialog/custom-field-edit-dialog.component.html
      (selection options in pages of 8, like SELECT_OPTION_PAGE_SIZE). -->
 <script lang="ts">
+  import D2Icon from '../../../common/d2/D2Icon.svelte'
   import { tick } from 'svelte'
   import { t } from '../../../../lib/i18n'
   import { icon } from '../../bootstrap-icon/icon'
@@ -71,7 +72,7 @@
     {/if}
     <div>
       {#if dlg.form.data_type === 'select'}
-        <button type="button" class="btn btn-sm btn-primary my-2" onclick={addSelectOption}>
+        <button type="button" class="btn btn-sm btn-primary my-2 pr-neutral pr-icon-first" onclick={addSelectOption}>
           <span>{t('dialog.custom_field.add_option')}</span><pngx-bs-icon class="ms-1" name="plus-circle">{@html icon('plus-circle')}</pngx-bs-icon>
         </button>
         <div>
@@ -79,7 +80,7 @@
             <div class="input-group input-group-sm my-2">
               <input bind:this={optionInputs[i]} type="text" class="form-control" bind:value={option.label} autocomplete="off">
               <input type="hidden" value={option.id}>
-              <button type="button" class="btn btn-outline-danger" onclick={() => removeSelectOption(i)}>{t('common.delete')}</button>
+              <button type="button" class="btn btn-outline-danger" onclick={() => removeSelectOption(i)}><D2Icon name="trash" />{t('common.delete')}</button>
             </div>
           {/each}
         </div>

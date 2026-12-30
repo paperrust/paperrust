@@ -13,24 +13,28 @@ import {
   FILTER_HAS_DOCUMENT_TYPE_ANY,
   FILTER_HAS_STORAGE_PATH_ANY,
   FILTER_HAS_TAGS_ALL,
+  FILTER_HAS_TAGS_ANY,
   FILTER_ID_IN,
   FILTER_IS_IN_INBOX,
   FILTER_SIMPLE_TEXT,
   FILTER_STORAGE_PATH,
   FILTER_TITLE_CONTENT,
 } from '../../lib/filter-rule-type'
+import { EXTRA_RULES, getNotesText, setNotesText } from './filter-extra'
 import { filterRulesFromQueryParams, paramsFromViewState, paramsToURLSearchParams, paramsToViewState } from '../../lib/query-params'
 
 export type ObjKind = 'tags' | 'correspondent' | 'document_type' | 'storage_path'
 
-/** Rule type "has one of" or "not assigned" per object kind. `noneValue`: value of the not-assigned rule
+/** Rule type "has one of" (tags: has all of, `alt` = has one of) or "not assigned" per object kind. `noneValue`: value of the not-assigned rule
  *  (default null = isnull; tags: is_tagged=0 like the former quick filter "Without tags") */
-export const OBJ_RULES: Record<ObjKind, { any: number; none: number | null; noneValue?: string }> = {
-  tags: { any: FILTER_HAS_TAGS_ALL, none: FILTER_HAS_ANY_TAG, noneValue: 'false' },
+export const OBJ_RULES: Record<ObjKind, { any: number; alt?: number; none: number | null; noneValue?: string }> = {
+  tags: { any: FILTER_HAS_TAGS_ALL, alt: FILTER_HAS_TAGS_ANY, none: FILTER_HAS_ANY_TAG, noneValue: 'false' },
   correspondent: { any: FILTER_HAS_CORRESPONDENT_ANY, none: FILTER_CORRESPONDENT },
   document_type: { any: FILTER_HAS_DOCUMENT_TYPE_ANY, none: FILTER_DOCUMENT_TYPE },
   storage_path: { any: FILTER_HAS_STORAGE_PATH_ANY, none: FILTER_STORAGE_PATH },
 }
+
+const isObjRule = (kind: ObjKind, x: FilterRule) => x.rule_type === OBJ_RULES[kind].any || (OBJ_RULES[kind].alt !== undefined && x.rule_type === OBJ_RULES[kind].alt)
 
 const TEXT_RULES = [FILTER_SIMPLE_TEXT, FILTER_TITLE_CONTENT]
 
@@ -54,11 +58,16 @@ export function queryFromState(s: ListState): string {
 }
 
 export function getText(rules: FilterRule[]): string {
-  return rules.find((r) => TEXT_RULES.includes(r.rule_type))?.value ?? ''
+  return rules.find((r) => TEXT_RULES.includes(r.rule_type))?.value || getNotesText(rules)
 }
 
-export function setText(rules: FilterRule[], text: string): FilterRule[] {
-  const rest = rules.filter((r) => !TEXT_RULES.includes(r.rule_type))
+/** `notes`: search the notes, too (a search query instead of the simple search) */
+export function setText(rules: FilterRule[], text: string, notes = false): FilterRule[] {
+  const rest = setNotesText(rules.filter((r) => !TEXT_RULES.includes(r.rule_type)), '')
+  if (notes) {
+    const own = setNotesText(rest, text)
+    if (getNotesText(own)) return own
+  }
   return text.trim() ? [...rest, { rule_type: FILTER_SIMPLE_TEXT, value: text.trim() }] : rest
 }
 
@@ -78,10 +87,9 @@ export function noneRule(kind: ObjKind): FilterRule | null {
 
 /** selected IDs (number) and "not assigned" (null) of an object kind */
 export function getObjects(rules: FilterRule[], kind: ObjKind): (number | null)[] {
-  const r = OBJ_RULES[kind]
   const out: (number | null)[] = []
   for (const x of rules) {
-    if (x.rule_type === r.any && x.value != null) out.push(+x.value)
+    if (isObjRule(kind, x) && x.value != null) out.push(+x.value)
     else if (isNoneRule(kind, x)) out.push(null)
   }
   return out
@@ -102,8 +110,7 @@ export function toggleObject(rules: FilterRule[], kind: ObjKind, id: number | nu
 }
 
 export function clearObjects(rules: FilterRule[], kind: ObjKind): FilterRule[] {
-  const r = OBJ_RULES[kind]
-  return rules.filter((x) => x.rule_type !== r.any && !isNoneRule(kind, x))
+  return rules.filter((x) => !isObjRule(kind, x) && !isNoneRule(kind, x))
 }
 
 export function getDate(rules: FilterRule[], which: 'from' | 'to'): string {
@@ -136,6 +143,7 @@ export function idSelectionQuery(ids: number[], sortField = 'created', sortRever
 
 const HANDLED = new Set([
   FILTER_ID_IN,
+  ...EXTRA_RULES,
   ...TEXT_RULES,
   FILTER_CREATED_FROM,
   FILTER_CREATED_TO,

@@ -273,7 +273,7 @@ classifier retrains its pickle.
 ## Differences you may notice after switching
 
 - **Interface:** PaperRust's own design is the default; the classic interface in the style of
-  paperless-ngx can be chosen under *Settings → Display*. 10 instead of more than 30 languages.
+  paperless-ngx can be chosen under *User Settings → Display*. 10 instead of more than 30 languages.
 - **Office documents and mails:** text without Tika; PaperRust makes the PDF rendition (Gotenberg
   does this in paperless-ngx) itself with `paperrust-pdftool`. Office metadata is sparser than with
   Tika.

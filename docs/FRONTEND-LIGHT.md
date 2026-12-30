@@ -63,7 +63,7 @@ Zusatzbibliotheken (klein halten, je Bibliothek Begründung im PR):
   `upstream/src-ui/src/app/utils/popper-options.ts`.
 - `bootstrap-icons` (gleiche Version 1.13.x): dieselbe Registrierliste wie Angular
   (`components/common/bootstrap-icon/icons.ts`, Inline-SVG je Symbol) – nur registrierte Symbole landen
-  im Bundle, gleiche Darstellung wie `<pngx-bs-icon>`.
+  im Bundle, gleiche Darstellung wie `<pngx-bs-icon>`. Das PaperRust-Design zeigt stattdessen Lucide (docs/DESIGN2.md §2).
 - pdf.js (`pdfjs-dist`, gleiche Version wie upstream) lazy; gleiche Ansicht wie `common/pdf-viewer`.
 - Kein Router-Framework: eigener History-Router (~1 KB), Basis `/rs/app/`, gleiche Pfade wie Angular
   (`/dashboard`, `/documents`, `/documents/:id/:section`, `/view/:id`, `/attributes/:section`,

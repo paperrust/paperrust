@@ -9,6 +9,7 @@
   import { toastService } from '../../stores/toasts.svelte'
   import SideSheet from '../components/SideSheet.svelte'
   import Icon from '../components/Icon.svelte'
+  import NewTab from '../components/NewTab.svelte'
   import ConfirmDialog from './ConfirmDialog.svelte'
   import { applyWorkflow, dryRun, errorOf, type DryChange, type DryDoc, type DryRun, type SaveBody } from './api'
   import { codeKey, dateTime, TRIGGER_KEY } from './model'
@@ -192,7 +193,7 @@
                 {:else}
                   <p class="au-hint au-diff-note">{d.result === 'skipped' ? t('m.auto.dry.nothing_skipped') : t('m.auto.dry.nothing_changes')}</p>
                 {/if}
-                <p class="au-diff-note"><a href={router.href(`documents/${d.id}`)} target="_blank" rel="noopener">{t('common.open_document')} <Icon name="box-arrow-up-right" /></a>{#if d.added} · <span class="au-hint">{t('common.added')}: {dateTime(d.added, loc)}</span>{/if}</p>
+                <p class="au-diff-note"><a href={router.href(`documents/${d.id}`)} target="_blank" rel="noopener">{t('common.open_document')}<NewTab /></a>{#if d.added} · <span class="au-hint">{t('common.added')}: {dateTime(d.added, loc)}</span>{/if}</p>
               {/if}
             </li>
           {/each}

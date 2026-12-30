@@ -6,7 +6,7 @@ PaperRust verwaltet Ihre Dokumente: Papier einscannen oder Dateien ablegen, Pape
 Text, ordnet Korrespondent, Dokumenttyp und Tags zu und macht alles durchsuchbar. Die REST-API ist
 dieselbe wie bei paperless-ngx, Apps für paperless-ngx passen also weiterhin. Die Oberfläche ist
 eigen (PaperRust-Design); wer die gewohnte Ansicht von paperless-ngx möchte, wählt unter
-*Einstellungen → Darstellung* die klassische Oberfläche.
+*Benutzereinstellungen → Darstellung* die klassische Oberfläche.
 
 <a id="choose"></a>
 
@@ -34,8 +34,8 @@ eigen (PaperRust-Design); wer die gewohnte Ansicht von paperless-ngx möchte, w�
    - **Umstieg von paperless-ngx:** mit den bisherigen Benutzern und Passwörtern anmelden.
    - **Desktop-App mit einem Server verbunden:** mit Ihrem Konto dieses Servers anmelden; Konten
      verwaltet der Server.
-2. Der **Rundgang** (Benutzermenü → *Rundgang starten*) zeigt die wichtigsten Stellen. Unter
-   *Einstellungen* wählen Sie Sprache, Datumsformat und Darstellung.
+2. Der **Rundgang** (Wegweiser oben) zeigt die wichtigsten Stellen. Unter
+   *Benutzereinstellungen* wählen Sie Sprache, Datumsformat und Darstellung.
 3. Die wichtigsten Ordnungsbegriffe anlegen ([Begriffe](usage.md#terms-and-definitions)):
    - **Korrespondenten** – von wem ein Dokument stammt (Bank, Versicherung …),
    - **Dokumenttypen** – was es ist (Rechnung, Vertrag …),
@@ -51,7 +51,7 @@ eigen (PaperRust-Design); wer die gewohnte Ansicht von paperless-ngx möchte, w�
 
 - **Hochladen** per Ziehen in die Oberfläche,
 - **Eingangsordner**: Dateien in `PAPERRUST_CONSUMPTION_DIR` legen (z. B. als Ziel des Scanners),
-- **E-Mail**: Konten unter *Verwalten → E-Mail*, Regeln unter *Automatik → E-Mail-Abruf* ([Mail](mail.md)),
+- **E-Mail**: Konten unter *System → E-Mail*, Regeln unter *Automatik → E-Mail-Abruf* ([Mail](mail.md)),
 - **API / Apps**: `POST /api/documents/post_document/` ([API](api.md#file-uploads)).
 
 Der Fortschritt erscheint oben rechts; fertige Dokumente landen mit dem Posteingangs-Tag in der Liste.

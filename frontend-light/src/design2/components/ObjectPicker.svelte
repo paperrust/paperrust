@@ -1,6 +1,7 @@
 <!-- Selection from objects (tags, correspondents, …) with search; single or multiple, optionally "not assigned".
      Usable as a filter (chip button) and as a form field (field button). -->
 <script lang="ts">
+  import type { Snippet } from 'svelte'
   import { t } from '../../lib/i18n'
   import { rank } from '../lib/palette'
   import Icon from './Icon.svelte'
@@ -25,6 +26,10 @@
     id = undefined,
     onchange,
     oncreate = undefined,
+    excluded = [],
+    onexclude = undefined,
+    onclear = () => onchange([], null),
+    head = undefined,
   }: {
     options: Opt[]
     selected: (number | null)[]
@@ -40,6 +45,13 @@
     onchange: (next: (number | null)[], toggled: number | null) => void
     /** "Create new" in the menu (with the search text as name); missing = no entry */
     oncreate?: (name: string) => void
+    /** Filter: objects that must not be set; with `onexclude` every entry gets a button for it */
+    excluded?: number[]
+    onexclude?: (id: number) => void
+    /** "Clear" (without: an empty selection) */
+    onclear?: () => void
+    /** above the entries */
+    head?: Snippet
   } = $props()
 
   let open = $state(false)
@@ -54,7 +66,8 @@
     ),
   )
   const rows = $derived<{ oid: number | null; label: string; color?: string }[]>([...(allowNone && !q ? [{ oid: null, label: none }] : []), ...list.map((x) => ({ oid: x.oid, label: x.label, color: x.color }))])
-  const names = $derived(selected.map((s) => (s === null ? none : (options.find((o) => o.id === s)?.name ?? `#${s}`))))
+  const nameOf = (x: number) => options.find((o) => o.id === x)?.name ?? `#${x}`
+  const names = $derived([...selected.map((s) => (s === null ? none : nameOf(s))), ...excluded.map((x) => t('m.workspace.not_named', { PH: nameOf(x) }))])
   const summary = $derived(names.length === 0 ? placeholder : names.length <= 2 ? names.join(', ') : `${names[0]} +${names.length - 1}`)
 
   function pick(oid: number | null) {
@@ -90,7 +103,7 @@
   <button
     type="button"
     class={variant === 'chip' ? 'chipbtn' : 'd2-input fieldbtn'}
-    class:on={variant === 'chip' && selected.length > 0}
+    class:on={variant === 'chip' && names.length > 0}
     aria-haspopup="listbox"
     aria-expanded={open}
     aria-label={`${label}: ${summary || t('m.ui.none')}`}
@@ -109,14 +122,20 @@
     <Menu onclose={() => (open = false)} {label} align="left" width="280px">
       <!-- svelte-ignore a11y_autofocus -->
       <input class="d2-input" type="search" bind:value={q} placeholder={t('common.filter')} aria-label={t('m.ui.filter', { PH: label })} onkeydown={onkey} autofocus />
+      {@render head?.()}
       <ul role="listbox" aria-multiselectable={multi} aria-label={label}>
         {#each rows as r, i (r.oid ?? 'none')}
-          <li role="option" aria-selected={selected.includes(r.oid)} class:hi={i === hi}>
+          <li role="option" aria-selected={selected.includes(r.oid)} class:hi={i === hi} class:not={r.oid !== null && excluded.includes(r.oid)}>
             <button type="button" class="d2-menu-item" onclick={() => pick(r.oid)} onpointermove={() => (hi = i)}>
               <span class="box" class:checked={selected.includes(r.oid)} class:radio={!multi} aria-hidden="true">{#if selected.includes(r.oid)}<Icon name="check-lg" />{/if}</span>
               {#if r.color}<span class="sw" style:background={r.color}></span>{/if}
               <span class="nm" class:none={r.oid === null}>{r.label}</span>
             </button>
+            {#if onexclude && r.oid !== null}
+              {@const oid = r.oid}
+              {@const off = excluded.includes(oid)}
+              <button type="button" class="d2-btn ghost sm icon ex" class:on={off} aria-pressed={off} title={t('m.workspace.exclude', { PH: r.label })} aria-label={t('m.workspace.exclude', { PH: r.label })} onclick={() => onexclude(oid)}><Icon name="dash-circle" /></button>
+            {/if}
           </li>
         {:else}
           <li class="d2-muted empty">{t('m.ui.no_results')}</li>
@@ -124,11 +143,11 @@
       </ul>
       {#if oncreate}
         <div class="d2-menu-sep"></div>
-        <button type="button" class="d2-menu-item" data-create onclick={() => { const n = q.trim(); open = false; oncreate(n) }}><Icon name="plus-lg" />{q.trim() ? t('m.ui.create_named', { PH: q.trim() }) : t('m.ui.create_new')}</button>
+        <button type="button" class="d2-menu-item" data-create onclick={() => { const n = q.trim(); open = false; oncreate(n) }}><Icon name="plus-circle" />{q.trim() ? t('m.ui.create_named', { PH: q.trim() }) : t('m.ui.create_new')}</button>
       {/if}
-      {#if selected.length}
+      {#if names.length}
         <div class="d2-menu-sep"></div>
-        <button type="button" class="d2-menu-item" onclick={() => { onchange([], null); open = false }}><Icon name="x-circle" />{t('common.clear')}</button>
+        <button type="button" class="d2-menu-item" onclick={() => { onclear(); open = false }}><Icon name="x-circle" />{t('common.clear')}</button>
       {/if}
     </Menu>
   {/if}
@@ -153,6 +172,15 @@
     font-size: var(--d2-fs-sm);
     font-weight: 500;
     cursor: pointer;
+  }
+  @container filterbar (max-width: 460px) {
+    .chipbtn {
+      padding: 0 8px;
+      gap: 4px;
+    }
+    .chipbtn > :global(.d2-ico:first-child) {
+      display: none;
+    }
   }
   .chipbtn:hover {
     background: var(--d2-surface-2);
@@ -226,6 +254,25 @@
   .nm.none {
     font-style: italic;
     color: var(--d2-text-2);
+  }
+  li:has(.ex) {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  li:has(.ex) .d2-menu-item {
+    min-width: 0;
+  }
+  .ex {
+    flex: none;
+    color: var(--d2-text-3);
+  }
+  .ex.on {
+    color: var(--d2-danger);
+    background: var(--d2-danger-soft);
+  }
+  .not .nm {
+    text-decoration: line-through;
   }
   .empty {
     padding: var(--d2-s2);

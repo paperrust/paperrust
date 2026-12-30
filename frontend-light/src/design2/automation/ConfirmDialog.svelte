@@ -1,6 +1,7 @@
 <!-- Confirmation before consequential steps (delete, apply retroactively, discard): small dialog with focus trap,
      Esc = cancel. No browser dialog. -->
 <script lang="ts">
+  import Icon from '../components/Icon.svelte'
   import { onMount, type Snippet } from 'svelte'
   import { t } from '../../lib/i18n'
   let {
@@ -44,7 +45,7 @@
   {#if children}<div class="txt">{@render children()}</div>{/if}
   <div class="btns">
     <button type="button" class="d2-btn cancel" onclick={oncancel} disabled={busy}>{t('common.cancel')}</button>
-    <button type="button" class="d2-btn" class:primary={!danger} class:danger onclick={onconfirm} disabled={busy}>{confirmLabel}</button>
+    <button type="button" class="d2-btn primary" class:danger onclick={onconfirm} disabled={busy}>{#if danger}<Icon name="trash" />{/if}{confirmLabel}</button>
   </div>
 </div>
 

@@ -102,7 +102,7 @@
     <a class="d2-btn ghost icon" href={router.href('automation/mail')} aria-label={t('m.auto.back')} title={t('m.auto.back')}><Icon name="arrow-left" /></a>
     <h1 class="au-title">{isNew ? t('m.auto.mail.new_flow') : (rule?.name ?? '')}</h1>
     <span class="au-save-state" aria-live="polite">{saving ? t('m.auto.saving') : dirty ? t('m.auto.unsaved') : isNew ? '' : t('m.auto.all_saved')}</span>
-    {#if !isNew && session.can('delete', 'mailrule')}<button type="button" class="d2-btn ghost" id="au-mail-delete" onclick={() => (confirmDelete = true)}><Icon name="trash" />{t('common.delete')}</button>{/if}
+    {#if !isNew && session.can('delete', 'mailrule')}<button type="button" class="d2-btn danger" id="au-mail-delete" onclick={() => (confirmDelete = true)}><Icon name="trash" />{t('common.delete')}</button>{/if}
     {#if canChange}<button type="button" class="d2-btn primary" id="au-mail-save" disabled={saving || (!dirty && !isNew)} onclick={save}>{t('common.save')}</button>{/if}
   </div>
   <div class="au-editor-body d2-scroll">
@@ -137,7 +137,7 @@
             <p class="au-hint">{t('m.auto.mail.no_workflows_hint')}</p>
           {/if}
           {#if session.can('add', 'workflow')}
-            <div class="au-add-row"><button type="button" class="d2-btn" id="au-mail-add-workflow" disabled={dirty} onclick={addWorkflow}><Icon name="plus-lg" />{t('m.auto.mail.add_workflow')}</button></div>
+            <div class="au-add-row"><button type="button" class="d2-btn" id="au-mail-add-workflow" disabled={dirty} onclick={addWorkflow}><Icon name="plus-circle" />{t('m.auto.mail.add_workflow')}</button></div>
             {#if dirty}<p class="au-hint">{t('m.auto.mail.save_rule_first')}</p>{/if}
           {/if}
         {/if}

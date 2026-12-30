@@ -1,17 +1,9 @@
-/* PaperRust design – design tokens (docs/DESIGN2.md §2). Single source for colors, typography, spacing.
-   Contrasts (≥ 4.5:1 for text) are checked by tools/contrast-design2.test.mjs against exactly this file.
+/* PaperRust design – design tokens (docs/DESIGN2.md §2). Source for typography, spacing and the colors that are always the
+   same; page, sidebar and top bar have the colors of the chosen set (colors.css).
+   Contrasts (≥ 4.5:1 for text) are checked by tools/contrast-design2.test.mjs against exactly these two files.
    Light = :root, dark = [data-theme="dark"] or system with [data-theme="auto"]. */
 :root {
   /* Colors – light */
-  --d2-bg: #f6f5f3;
-  --d2-surface: #ffffff;
-  --d2-surface-2: #f1efec;
-  --d2-surface-3: #e8e5e1;
-  --d2-border: #dedad5;
-  --d2-border-strong: #b9b3ab;
-  --d2-text: #1e1c1a;
-  --d2-text-2: #57524c;
-  --d2-text-3: #6b655e;
   --d2-accent: #b7410e;
   --d2-accent-hover: #9c370b;
   --d2-accent-text: #a63b0d;
@@ -25,6 +17,12 @@
   --d2-danger-soft: #fdecea;
   --d2-info: #1d5fa8;
   --d2-info-soft: #e7f0fa;
+  /* Chart parts in fixed order (told apart also with color blindness); always with a legend, never as text color */
+  --d2-chart-1: #257de0;
+  --d2-chart-2: #f47230;
+  --d2-chart-3: #00b894;
+  --d2-chart-4: #f2a600;
+  --d2-chart-5: #ee7fac;
   --d2-overlay: rgba(20, 18, 16, 0.45);
   --d2-shadow-1: 0 1px 2px rgba(30, 28, 26, 0.06), 0 1px 3px rgba(30, 28, 26, 0.08);
   --d2-shadow-2: 0 8px 24px rgba(30, 28, 26, 0.14), 0 2px 6px rgba(30, 28, 26, 0.08);
@@ -53,7 +51,7 @@
 
   /* Grid of the UI (fixed dimensions, nothing shifts) */
   --d2-header-h: 52px;
-  --d2-nav-w: 232px;
+  --d2-nav-w: 200px; /* Default; the user can drag it (lib/navrail.ts NAV_WIDTH) */
   --d2-rail-w: 64px;
   --d2-tabbar-h: 56px;
   --d2-list-w: 380px;
@@ -82,15 +80,6 @@
 
 @media (prefers-color-scheme: dark) {
   :root[data-theme='auto'] {
-    --d2-bg: #141311;
-    --d2-surface: #1c1b19;
-    --d2-surface-2: #252320;
-    --d2-surface-3: #302d29;
-    --d2-border: #36332e;
-    --d2-border-strong: #5a554e;
-    --d2-text: #f2efeb;
-    --d2-text-2: #c9c3bb;
-    --d2-text-3: #a39c93;
     --d2-accent: #b7410e;
     --d2-accent-hover: #cc4c15;
     --d2-accent-text: #f08a5d;
@@ -104,6 +93,11 @@
     --d2-danger-soft: #3d1a17;
     --d2-info: #7fb2ef;
     --d2-info-soft: #172a40;
+    --d2-chart-1: #338ced;
+    --d2-chart-2: #e76624;
+    --d2-chart-3: #00a888;
+    --d2-chart-4: #d28e05;
+    --d2-chart-5: #e24d8b;
     --d2-overlay: rgba(0, 0, 0, 0.6);
     --d2-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
     --d2-shadow-2: 0 8px 24px rgba(0, 0, 0, 0.5);
@@ -112,15 +106,6 @@
 }
 
 :root[data-theme='dark'] {
-  --d2-bg: #141311;
-  --d2-surface: #1c1b19;
-  --d2-surface-2: #252320;
-  --d2-surface-3: #302d29;
-  --d2-border: #36332e;
-  --d2-border-strong: #5a554e;
-  --d2-text: #f2efeb;
-  --d2-text-2: #c9c3bb;
-  --d2-text-3: #a39c93;
   --d2-accent: #b7410e;
   --d2-accent-hover: #cc4c15;
   --d2-accent-text: #f08a5d;
@@ -134,6 +119,11 @@
   --d2-danger-soft: #3d1a17;
   --d2-info: #7fb2ef;
   --d2-info-soft: #172a40;
+  --d2-chart-1: #338ced;
+  --d2-chart-2: #e76624;
+  --d2-chart-3: #00a888;
+  --d2-chart-4: #d28e05;
+  --d2-chart-5: #e24d8b;
   --d2-overlay: rgba(0, 0, 0, 0.6);
   --d2-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
   --d2-shadow-2: 0 8px 24px rgba(0, 0, 0, 0.5);

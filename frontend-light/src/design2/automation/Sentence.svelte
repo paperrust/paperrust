@@ -51,7 +51,7 @@
   {#if s.else}<p id="au-sentence-else">{@render line(s.else)}</p>{/if}
   <div class="au-sentence-tools">
     <div class="au-adder">
-      <button type="button" class="d2-btn sm" id="au-add-condition" aria-haspopup="menu" aria-expanded={menu === 'cond'} disabled={!conditions.length} onclick={() => (menu = menu === 'cond' ? null : 'cond')}>{t('m.auto.add_condition')}</button>
+      <button type="button" class="d2-btn sm" id="au-add-condition" aria-haspopup="menu" aria-expanded={menu === 'cond'} disabled={!conditions.length} onclick={() => (menu = menu === 'cond' ? null : 'cond')}><Icon name="plus-circle" />{t('m.auto.add_condition')}</button>
       {#if menu === 'cond'}
         <Menu label={t('m.auto.add_condition')} align="left" onclose={() => (menu = null)}>
           {#each conditions as c (c.key)}
@@ -61,7 +61,7 @@
       {/if}
     </div>
     <div class="au-adder">
-      <button type="button" class="d2-btn sm" id="au-add-action" aria-haspopup="menu" aria-expanded={menu === 'act'} onclick={() => (menu = menu === 'act' ? null : 'act')}>{t('m.auto.add_action')}</button>
+      <button type="button" class="d2-btn sm" id="au-add-action" aria-haspopup="menu" aria-expanded={menu === 'act'} onclick={() => (menu = menu === 'act' ? null : 'act')}><Icon name="plus-circle" />{t('m.auto.add_action')}</button>
       {#if menu === 'act'}
         <Menu label={t('m.auto.add_action')} align="left" onclose={() => (menu = null)}>
           {#each quickActions as a (a.key)}
@@ -71,7 +71,7 @@
       {/if}
     </div>
     {#if canElse && !summary.else_actions.length}
-      <button type="button" class="d2-btn sm ghost" id="au-add-else" onclick={onaddelse}><Icon name="signpost-split" />{t('m.auto.add_else')}</button>
+      <button type="button" class="d2-btn sm" id="au-add-else" onclick={onaddelse}><Icon name="plus-circle" />{t('m.auto.add_else')}</button>
     {/if}
   </div>
 </div>

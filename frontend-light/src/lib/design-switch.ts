@@ -11,7 +11,7 @@ export function designOf(settings: Record<string, any>): Design {
 }
 
 /** Routes only in the modern UI → next classic page */
-const MODERN_ONLY: Record<string, string> = { inbox: 'documents?is_in_inbox=true', assistant: 'dashboard' }
+const MODERN_ONLY: Record<string, string> = { inbox: 'documents?is_in_inbox=true', assistant: 'dashboard', ai: 'config' }
 
 /**
  * Target URL when switching. Both UIs use the same routes (Angular paths), the modern one only under

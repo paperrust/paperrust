@@ -55,6 +55,30 @@ export async function openPdfEditor(d: Document, done: (deletedOriginal: boolean
   )
 }
 
+/** Remove the password of a protected PDF (`password` = the one entered in the preview) */
+export async function openRemovePassword(d: Document, password: string, done: (deletedOriginal: boolean) => void) {
+  const ref = await open(() => import('../../components/common/confirm-dialog/password-removal-confirm-dialog/PasswordRemovalConfirmDialog.svelte'), {
+    onconfirm: async (setEnabled: SetEnabled, o: { updateDocument: boolean; includeMetadata: boolean; deleteOriginal: boolean }) => {
+      setEnabled(false)
+      try {
+        await api.removePasswordDocuments([d.id], {
+          password,
+          update_document: o.updateDocument,
+          include_metadata: o.includeMetadata,
+          delete_original: o.deleteOriginal,
+          source_mode: 'explicit_selection',
+        })
+        toastService.showInfo(t('dialog.password_removal.started', { PH: d.title }))
+        ref.close()
+        done(!o.updateDocument && o.deleteOriginal)
+      } catch (e) {
+        setEnabled(true)
+        toastService.showError(t('dialog.password_removal.error'), e)
+      }
+    },
+  })
+}
+
 /** Redact (new version) */
 export function openRedact(d: Document) {
   return open(() => import('../../components/document-detail/pdf-tools/RedactDialog.svelte'), { documentId: d.id, src: api.previewUrl(d.id, true) }, { backdrop: 'static', size: 'xl' })

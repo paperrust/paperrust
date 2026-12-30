@@ -3,6 +3,8 @@
      Bottom: encrypted backups (target, last success, size, errors, runs, back up now).
      API: /api/x-guard/… (crates/pl-guard/src/api.rs). -->
 <script lang="ts">
+  import D2Icon from '../../common/d2/D2Icon.svelte'
+  import NewTab from '../../common/d2/NewTab.svelte'
   import { withPrefix } from '../../../lib/script-prefix'
   import { onMount } from 'svelte'
   import { t } from '../../../lib/i18n'
@@ -106,7 +108,7 @@
       <pngx-bs-icon name="arrow-clockwise" class="me-1">{@html icon('arrow-clockwise')}</pngx-bs-icon>{t('protection.reload')}
     </button>
     <a class="btn btn-sm btn-outline-secondary" href={DOCS} target="_blank" rel="noopener noreferrer">
-      <pngx-bs-icon name="question-circle" class="me-1">{@html icon('question-circle')}</pngx-bs-icon>{t('common.documentation')}
+      <pngx-bs-icon name="question-circle" class="me-1">{@html icon('question-circle')}</pngx-bs-icon>{t('common.documentation')}<NewTab />
     </a>
   </PageHeader>
 </pngx-page-header>
@@ -182,7 +184,7 @@
       {/each}
     </ul>
   {:else}
-    <div class="alert alert-light border small mb-4">{t('protection.no_events')}</div>
+    <div class="alert alert-light border small mb-4 pr-empty"><D2Icon name="shield-check" class="" />{t('protection.no_events')}</div>
   {/if}
 
   <!-- Backups -->

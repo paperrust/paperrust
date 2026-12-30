@@ -86,33 +86,33 @@
 </script>
 
 <nav class="ft" aria-label={t('m.folders.title')} id="d2-folder-tree">
-  <div class="head">
+  <header class="d2-pane-head head">
     <h2>{t('m.folders.title')}</h2>
     {#if folders.canOrganize}
       <button class="d2-btn ghost sm icon" onclick={startNew} title={sel ? t('m.folders.new_subfolder') : t('m.folders.new_folder')} aria-label={sel ? t('m.folders.new_subfolder') : t('m.folders.new_folder')} id="d2-folder-new"><Icon name="folder-plus" /></button>
       <button class="d2-btn ghost sm icon" onclick={startRename} disabled={!sel?.user_can_change} title={t('m.folders.rename')} aria-label={t('m.folders.rename')} id="d2-folder-rename"><Icon name="pencil" /></button>
-      <button class="d2-btn ghost sm icon" onclick={() => ((contents = 'parent'), (confirmDelete = true))} disabled={!sel?.user_can_delete} title={t('m.folders.delete')} aria-label={t('m.folders.delete')} id="d2-folder-delete"><Icon name="trash" /></button>
+      <button class="d2-btn ghost sm icon danger" onclick={() => ((contents = 'parent'), (confirmDelete = true))} disabled={!sel?.user_can_delete} title={t('m.folders.delete')} aria-label={t('m.folders.delete')} id="d2-folder-delete"><Icon name="trash" /></button>
     {/if}
-  </div>
+  </header>
   {#if editing}
     <form class="edit" onsubmit={save}>
       <input class="d2-input" bind:this={nameInput} bind:value={name} maxlength="128" aria-label={t('m.folders.name')} placeholder={editing === 'new' ? (sel ? t('m.folders.new_subfolder') : t('m.folders.new_folder')) : t('m.folders.name')} id="d2-folder-name"
         onkeydown={(e) => e.key === 'Escape' && (e.stopPropagation(), (editing = null))} />
       <button class="d2-btn primary sm" type="submit" disabled={busy || !name.trim()}>{t('common.save')}</button>
-      <button class="d2-btn ghost sm" type="button" onclick={() => (editing = null)}>{t('common.cancel')}</button>
+      <button class="d2-btn sm" type="button" onclick={() => (editing = null)}>{t('common.cancel')}</button>
     </form>
   {/if}
   <ul class="d2-scroll" role="tree">
     <li role="treeitem" aria-selected={current === 'unsorted'}>
-      <a class="row" class:active={current === 'unsorted'} class:drop={folders.dropOver === 'unsorted'} href={router.href(folderRoute('unsorted'))} id="d2-folder-unsorted"
+      <a class="line" class:active={current === 'unsorted'} class:drop={folders.dropOver === 'unsorted'} href={router.href(folderRoute('unsorted'))} id="d2-folder-unsorted"
         ondragover={(e) => dragOver(e, 'unsorted')} ondragleave={(e) => dragLeave(e, 'unsorted')} ondrop={(e) => drop(e, 'unsorted')}>
-        <span class="tw"></span><Icon name="inbox" /><span class="nm">{t('m.folders.unsorted')}</span>
+        <span class="tw"></span><Icon name="inbox" size="1rem" /><span class="nm">{t('m.folders.unsorted')}</span>
         {#if folders.unsorted !== null}<span class="cnt">{folders.unsorted}</span>{/if}
       </a>
     </li>
     {#each rows as r (r.folder.id)}
       <li role="treeitem" aria-selected={current === r.folder.id} aria-expanded={r.hasChildren ? !folders.collapsed.has(r.folder.id) : undefined}>
-        <div class="row" class:active={current === r.folder.id} class:drop={folders.dropOver === r.folder.id} class:dragging={folders.drag?.kind === 'folder' && folders.drag.id === r.folder.id}
+        <div class="line" class:active={current === r.folder.id} class:drop={folders.dropOver === r.folder.id} class:dragging={folders.drag?.kind === 'folder' && folders.drag.id === r.folder.id}
           style:padding-left={`${0.25 + r.depth * 1}rem`} data-folder={r.folder.id}
           draggable={canDragFolders && r.folder.user_can_change ? 'true' : undefined}
           ondragstart={(e) => canDragFolders && startFolderDrag(e, r.folder.id, r.folder.name)} ondragend={endDrag}
@@ -124,7 +124,7 @@
             </button>
           {:else}<span class="tw"></span>{/if}
           <a class="lnk" href={router.href(folderRoute(r.folder.id))}>
-            <Icon name={current === r.folder.id ? 'folder2-open' : 'folder'} /><span class="nm">{r.folder.name}</span>
+            <Icon name={current === r.folder.id ? 'folder2-open' : 'folder'} size="1rem" /><span class="nm">{r.folder.name}</span>
             {#if r.folder.document_count !== undefined}<span class="cnt">{r.folder.document_count}</span>{/if}
           </a>
         </div>
@@ -146,7 +146,7 @@
     </fieldset>
     {#snippet footer()}
       <button class="d2-btn" onclick={() => (confirmDelete = false)}>{t('common.cancel')}</button>
-      <button class="d2-btn primary" id="d2-folder-delete-confirm" disabled={busy} onclick={remove}>{t('common.delete')}</button>
+      <button class="d2-btn danger primary" id="d2-folder-delete-confirm" disabled={busy} onclick={remove}><Icon name="trash" />{t('common.delete')}</button>
     {/snippet}
   </SideSheet>
 {/if}
@@ -159,22 +159,19 @@
     border-right: 1px solid var(--d2-border);
     background: var(--d2-bg);
   }
+  /* same bar as the document list next to it */
   .head {
-    display: flex;
-    align-items: center;
     gap: 2px;
-    padding: var(--d2-s3) var(--d2-s2) var(--d2-s2) var(--d2-s3);
+    padding-right: var(--d2-s2);
+    background: var(--d2-surface);
   }
   .head h2 {
     flex: 1;
-    margin: 0;
-    font-size: var(--d2-fs-sm);
-    font-weight: 600;
   }
   .edit {
     display: flex;
     gap: 4px;
-    padding: 0 var(--d2-s2) var(--d2-s2);
+    padding: var(--d2-s2) var(--d2-s2) 0;
   }
   .edit input {
     flex: 1;
@@ -183,11 +180,11 @@
   ul {
     list-style: none;
     margin: 0;
-    padding: 0 var(--d2-s2) var(--d2-s2);
+    padding: var(--d2-s2);
     flex: 1;
     min-height: 0;
   }
-  .row {
+  .line {
     display: flex;
     align-items: center;
     gap: 4px;
@@ -197,22 +194,22 @@
     min-height: 30px;
     padding-right: var(--d2-s2);
   }
-  a.row {
+  a.line {
     padding-left: 0.25rem;
   }
-  .row:hover {
+  .line:hover {
     background: var(--d2-surface-2);
   }
-  .row.active {
+  .line.active {
     background: var(--d2-accent-soft);
     color: var(--d2-accent-text, var(--d2-text));
   }
   /* drop highlight while dragging documents/folders over a row */
-  .row.drop {
+  .line.drop {
     background: var(--d2-accent-soft);
     box-shadow: inset 0 0 0 2px var(--d2-accent);
   }
-  .row.dragging {
+  .line.dragging {
     opacity: 0.5;
   }
   .lnk {
@@ -224,8 +221,8 @@
     color: inherit;
     text-decoration: none;
   }
-  a.row :global(svg) {
-    margin-right: 2px;
+  .line :global(.nm) {
+    margin-left: 2px;
   }
   .tw {
     width: 1.1rem;

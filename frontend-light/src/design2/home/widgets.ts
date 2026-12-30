@@ -3,16 +3,19 @@
 
 export const HOME_KEY = 'paperrust.home.widgets'
 
-export type WidgetId = 'ask' | 'deadlines' | 'inbox' | 'recent' | 'views' | 'year' | 'stats' | 'upload' | 'ai'
+export type WidgetId = 'ask' | 'deadlines' | 'inbox' | 'recent' | 'views' | 'year' | 'stats' | 'filetypes' | 'upload' | 'ai'
+/** Display of "Documents by file type"; not stored = bars */
+export type ChartKind = 'bar' | 'donut'
 export interface WidgetEntry {
   id: WidgetId
   on: boolean
+  chart?: ChartKind
 }
 
 /** All components in default order */
-export const WIDGET_IDS: WidgetId[] = ['ask', 'inbox', 'deadlines', 'recent', 'views', 'year', 'stats', 'upload', 'ai']
+export const WIDGET_IDS: WidgetId[] = ['ask', 'inbox', 'deadlines', 'recent', 'views', 'year', 'stats', 'filetypes', 'upload', 'ai']
 /** Default for new users (+ "Question to the archive" and "AI suggestions" when AI is on) */
-const DEFAULT_ON: WidgetId[] = ['inbox', 'deadlines', 'recent', 'views']
+const DEFAULT_ON: WidgetId[] = ['inbox', 'deadlines', 'recent', 'views', 'filetypes']
 /** Components across the full width */
 export const WIDE: WidgetId[] = ['ask', 'year']
 
@@ -33,7 +36,9 @@ export function normalizeWidgets(raw: unknown, aiOn: boolean): WidgetEntry[] {
   for (const x of raw) {
     const id = typeof x === 'string' ? x : x && typeof x === 'object' ? (x as any).id : null
     if (!isId(id) || out.some((e) => e.id === id)) continue
-    out.push({ id, on: typeof x === 'string' ? true : (x as any).on !== false })
+    const e: WidgetEntry = { id, on: typeof x === 'string' ? true : (x as any).on !== false }
+    if (id === 'filetypes' && (x as any).chart === 'donut') e.chart = 'donut'
+    out.push(e)
   }
   for (const id of WIDGET_IDS) if (!out.some((e) => e.id === id)) out.push({ id, on: false })
   return out
@@ -60,13 +65,47 @@ export function moveWidgetTo(list: WidgetEntry[], from: number, to: number): Wid
   return out
 }
 
+/** Drop on the home page: put `id` directly before/after `target` in the full list (hidden entries keep their place) */
+export function moveWidgetBeside(list: WidgetEntry[], id: WidgetId, target: WidgetId, after: boolean): WidgetEntry[] {
+  const e = list.find((x) => x.id === id)
+  if (!e || id === target || !list.some((x) => x.id === target)) return list
+  const out = list.filter((x) => x.id !== id)
+  out.splice(out.findIndex((x) => x.id === target) + (after ? 1 : 0), 0, e)
+  return out
+}
+
+export interface CellBox {
+  id: WidgetId
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
+/**
+ * Drop position for a point anywhere on the home page, also in gaps and empty space: the closest row, in it the
+ * closest component. Below everything → at the end. Full-width components: upper/lower half, otherwise left/right.
+ */
+export function dropTarget(boxes: CellBox[], x: number, y: number, gridWidth: number): { id: WidgetId; after: boolean } | null {
+  if (!boxes.length) return null
+  if (y > Math.max(...boxes.map((b) => b.bottom))) return { id: boxes[boxes.length - 1].id, after: true }
+  const dist = (v: number, a: number, b: number) => Math.max(a - v, v - b, 0)
+  const near = [...boxes].sort((a, b) => dist(y, a.top, a.bottom) - dist(y, b.top, b.bottom) || dist(x, a.left, a.right) - dist(x, b.left, b.right))[0]
+  const full = near.right - near.left > gridWidth * 0.9
+  return { id: near.id, after: full ? y > (near.top + near.bottom) / 2 : x > (near.left + near.right) / 2 }
+}
+
 export function toggleWidget(list: WidgetEntry[], id: WidgetId, on: boolean): WidgetEntry[] {
   return list.map((e) => (e.id === id ? { ...e, on } : e))
 }
 
-/** Storage form (only id/on, order) */
+export const chartOf = (list: WidgetEntry[], id: WidgetId): ChartKind => list.find((e) => e.id === id)?.chart ?? 'bar'
+export function setChart(list: WidgetEntry[], id: WidgetId, chart: ChartKind): WidgetEntry[] {
+  return list.map((e) => (e.id === id ? { ...e, chart } : e))
+}
+
+/** Storage form (only id/on and a chart that is not the default, order) */
 export function serializeWidgets(list: WidgetEntry[]): WidgetEntry[] {
-  return list.map(({ id, on }) => ({ id, on }))
+  return list.map(({ id, on, chart }) => (chart === 'donut' ? { id, on, chart } : { id, on }))
 }
 
 /** Saved views with "On the home page" (same keys as the classic dashboard) */

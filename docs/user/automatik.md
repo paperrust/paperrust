@@ -166,7 +166,7 @@ Der Reiter **E-Mail-Abruf** zeigt je E-Mail-Regel einen **Ablauf**: welche E-Mai
 - **Neuer E-Mail-Ablauf** legt eine Regel an. Die Fragen heißen *Welche E-Mails?*, *Was wird
   übernommen?*, *Werte für das Dokument* und *Was passiert danach mit der E-Mail?*.
 - **Workflow für diese Regel hinzufügen** legt einen Workflow mit dem Auslöser *E-Mail kommt an* an.
-- E-Mail-**Konten** richten Sie unter *Verwalten → E-Mail* ein (**Konten verwalten**). Einzelheiten
+- E-Mail-**Konten** richten Sie unter *System → E-Mail* ein (**Konten verwalten**). Einzelheiten
   zu Konten und Regeln: [Mail](mail.md).
 - Löschen Sie eine Regel, bleiben ihre Workflows erhalten; sie starten aber nicht mehr bei dieser Regel.
 

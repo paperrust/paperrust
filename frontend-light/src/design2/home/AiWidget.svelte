@@ -18,7 +18,7 @@
     {#if n > 0}
       <p class="big">{n}</p>
       <p>{t('m.ai.widget_open', { PH: n })}</p>
-      <a class="d2-btn primary sm" href={router.href('automation/review')}><Icon name="check2" />{t('m.ai.widget_check')}</a>
+      <a class="d2-btn primary sm" href={router.href('automation/review')}>{t('m.ai.widget_check')}</a>
     {:else}
       <p class="d2-muted"><Icon name="check-circle" /> {t('m.ai.nothing_open')}</p>
     {/if}

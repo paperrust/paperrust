@@ -1,4 +1,4 @@
-<!-- Short messages at the bottom right (shared toastService of the Light UI). -->
+<!-- Short messages, bottom right in the stack of App.svelte (shared toastService of the Light UI). -->
 <script lang="ts">
   import { t } from '../../lib/i18n'
   import { toastService, type Toast } from '../../stores/toasts.svelte'
@@ -22,34 +22,26 @@
 
 <div class="toasts" role="status" aria-live="polite">
   {#each toastService.popups as p (p.id)}
-    <div class="toast {p.level ?? 'info'}">
+    <div class="popup {p.level ?? 'info'}">
       <Icon name={p.level === 'error' ? 'exclamation-triangle' : p.level === 'success' ? 'check-circle' : 'info-circle'} size="1.1rem" />
       <div class="txt">
         <p>{p.content}</p>
         {#if p.error}<p class="err">{typeof p.error === 'string' ? p.error : (p.error?.message ?? JSON.stringify(p.error?.body ?? p.error)).slice(0, 300)}</p>{/if}
         {#if p.action && p.actionName}<button class="d2-btn sm" onclick={() => { p.action?.(); close(p) }}>{p.actionName}</button>{/if}
       </div>
-      <button class="d2-btn ghost sm icon" aria-label={t('common.close')} onclick={() => close(p)}><Icon name="x-lg" /></button>
+      <button class="d2-btn ghost sm icon" aria-label={t('common.close')} title={t('common.close')} onclick={() => close(p)}><Icon name="x-lg" /></button>
     </div>
   {/each}
 </div>
 
 <style>
   .toasts {
-    position: fixed;
-    right: var(--d2-s4);
-    bottom: var(--d2-s4);
-    z-index: 80;
+    flex: none;
     display: flex;
     flex-direction: column;
     gap: var(--d2-s2);
-    width: min(380px, calc(100vw - 32px));
-    pointer-events: none;
   }
-  :global(.mobile) ~ .toasts {
-    bottom: calc(var(--d2-tabbar-h) + 8px);
-  }
-  .toast {
+  .popup {
     display: flex;
     align-items: flex-start;
     gap: var(--d2-s2);
@@ -61,10 +53,10 @@
     box-shadow: var(--d2-shadow-2);
     pointer-events: auto;
   }
-  .toast.success {
+  .popup.success {
     border-left-color: var(--d2-ok);
   }
-  .toast.error {
+  .popup.error {
     border-left-color: var(--d2-danger);
   }
   .txt {

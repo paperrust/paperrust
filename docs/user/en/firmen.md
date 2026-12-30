@@ -19,7 +19,7 @@ what they are allowed to see. This page sums up what is available for this **tod
   ([Configuration](configuration.md)).
 - **Several processes** (web server and worker separate) work with `PAPERRUST_CACHE=postgres`
   ([Configuration](configuration.md#message-broker)).
-- **Settings** are set by an administrator in the interface (*Manage → Configuration → Server*);
+- **Settings** are set by an administrator in the interface (*System → Configuration → Server*);
   only the database and `SECRET_KEY` need to be in the environment
   ([Settings in the UI](configuration.md#settings-ui)).
 

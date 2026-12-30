@@ -27,7 +27,7 @@
     <div class="up">
       <Icon name="file-earmark-arrow-up" size="2rem" />
       <input type="file" multiple class="d2-sr" tabindex="-1" aria-hidden="true" bind:this={input} {onchange} id="d2-w-upload-input" />
-      <button class="d2-btn" onclick={() => input?.click()}><Icon name="file-earmark-arrow-up" />{t('m.home.choose_files')}</button>
+      <button class="d2-btn" onclick={() => input?.click()}><Icon name="cloud-arrow-up" />{t('m.home.choose_files')}</button>
       <p class="d2-muted">{t('dashboard.drop_files_anywhere')}</p>
       {#if aiStatus.vision}
         <label class="ai" title={t('ui.ai_ocr_hint')}><input type="checkbox" id="d2-w-upload-ai-ocr" bind:checked={consumerStatus.aiOcr} />{t('ui.use_ai_ocr')}</label>

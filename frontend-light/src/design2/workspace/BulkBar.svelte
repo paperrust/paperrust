@@ -7,6 +7,7 @@
   import { router } from '../../router.svelte'
   import { toastService } from '../../stores/toasts.svelte'
   import { ws } from '../stores/workspace.svelte'
+  import { docTabs } from '../stores/doctabs.svelte'
   import { bulkDownload, bulkEdit, type BulkMethod } from '../api/docs'
   import ObjectPicker from '../components/ObjectPicker.svelte'
   import Icon from '../components/Icon.svelte'
@@ -101,6 +102,7 @@
     try {
       await bulkEdit(ids, method, parameters)
       toastService.showSuccess(done)
+      if (method === 'delete') docTabs.remove(ids)
       if (method === 'delete' && list === ws.contextKey) {
         ws.removeLocal(ids)
         if (ws.ctx.activeId && !ws.docs.some((d) => d.id === ws.ctx.activeId)) ws.open(null, true)
@@ -172,9 +174,9 @@
 <div class="bulk" role="toolbar" aria-label={t('m.workspace.bulk_actions')} id="d2-bulkbar">
   <strong>{t('m.workspace.selected', { PH: n })}</strong>
   {#if ws.total && n < ws.total}
-    <button class="d2-btn ghost sm" onclick={() => ws.selectAll()}>{t('m.workspace.select_all', { PH: ws.total })}</button>
+    <button class="d2-btn sm" onclick={() => ws.selectAll()}>{t('m.workspace.select_all', { PH: ws.total })}</button>
   {/if}
-  <button class="d2-btn ghost sm" onclick={() => ws.clearSelection()}>{t('common.clear_selection')}</button>
+  <button class="d2-btn sm" onclick={() => ws.clearSelection()}>{t('common.clear_selection')}</button>
   <span class="grow"></span>
   {#if canEdit}
     <ObjectPicker variant="chip" label={t('m.workspace.add_tag')} icon="tag" options={opts(data.tags)} selected={[]} disabled={busy} id="d2-bulk-tag"
@@ -287,7 +289,7 @@
     <p>{t('common.move_selected_document_s', { PH: n })}</p>
     {#snippet footer()}
       <button class="d2-btn" onclick={() => (confirmDelete = false)}>{t('common.cancel')}</button>
-      <button class="d2-btn primary" id="d2-bulk-delete-confirm" onclick={() => { confirmDelete = false; run('delete', {}, t('m.workspace.document_s_moved_trash', { PH: n })) }}>{t('common.delete')}</button>
+      <button class="d2-btn danger primary" id="d2-bulk-delete-confirm" onclick={() => { confirmDelete = false; run('delete', {}, t('m.workspace.document_s_moved_trash', { PH: n })) }}><Icon name="trash" />{t('common.delete')}</button>
     {/snippet}
   </SideSheet>
 {/if}

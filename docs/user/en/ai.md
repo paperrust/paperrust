@@ -16,9 +16,9 @@ stays in place; AI only comes on top. Background and design (German): [docs/AI.m
 
 ## Enabling
 
-The easiest way is the interface: in the PaperRust design under *Settings → AI* (with
+The easiest way is the interface: in the PaperRust design under *System → AI* (with
 **Test connection**, see [below](#ai-settings)), in the classic interface under
-*Settings → Configuration → AI* (in the PaperRust design also *Manage → Configuration → Application*).
+*Settings → Configuration → AI* (in the PaperRust design also *System → Configuration → Application*).
 Or use environment variables. A value set in the interface takes precedence over the environment
 variable.
 
@@ -78,7 +78,7 @@ tags, correspondents and types*, with a limit per run and a check for duplicates
 listed in the history with before/after and can be undone. And the text of a document can never make
 the AI delete something, change permissions or send something ([Security](#security)). PaperRust
 does not take over settings from paperless-ai or paperless-gpt; you set them once under
-*Settings → AI*.
+*System → AI*.
 
 <a id="upstream-features"></a><a id="ai-features"></a>
 
@@ -92,7 +92,7 @@ On the document page the AI proposes a title, a date, tags, a correspondent, a d
 storage path. Suggestions are only **shown** – nothing changes until you click them. PaperRust recognises
 existing tags, correspondents and so on by name (small spelling differences included).
 
-In *Settings* (documents section) you choose:
+In *User Settings* (classic interface: *Settings*; documents section) you choose:
 
 - **Suggestions come from:** *Both*, *ML only* (the built-in matching without AI) or *AI only*. With
   *Both* the results are merged.
@@ -314,9 +314,9 @@ be undone (with conflict check).
 
 <a id="ai-settings"></a>
 
-### Settings → AI (PaperRust design)
+### System → AI (PaperRust design)
 
-Administrators configure everything in one place: *Settings → AI*.
+Administrators configure everything in one place: *System → AI*.
 
 - **Use AI** – the main switch. Off = no AI feature has any effect.
 - **Provider** – *Ollama* (own computer or network, documents stay with you) or an *OpenAI-compatible

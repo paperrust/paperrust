@@ -13,10 +13,16 @@
   import BulkBar from './BulkBar.svelte'
   import DocList from './DocList.svelte'
   import DocDetail from './DocDetail.svelte'
+  import DocTabs from './DocTabs.svelte'
+  import { docTabs } from '../stores/doctabs.svelte'
   import Icon from '../components/Icon.svelte'
   import { classicDialogs } from './classic-dialogs.svelte'
   import FolderTree from './FolderTree.svelte'
   import DocTiles from './DocTiles.svelte'
+  import DocTable from './DocTable.svelte'
+  import ColumnsMenu from './ColumnsMenu.svelte'
+  import HoverPreview from './HoverPreview.svelte'
+  import { listMode, type ListMode } from '../stores/listmode.svelte'
   import { folders } from '../stores/folders.svelte'
   import { folderPath, folderRoute } from '../api/folders'
   import { consumerStatus } from '../../stores/uploads.svelte'
@@ -33,9 +39,26 @@
   const inFolders = $derived(ws.ctx.kind === 'folder')
   const crumbs = $derived(inFolders && typeof ws.ctx.folder === 'number' ? folderPath(folders.items, ws.ctx.folder) : [])
   const tiles = $derived(inFolders && folders.view === 'tiles')
+  // table: whole width, and so is a document opened from it: the first tab leads back to the table. Not on the phone (too narrow).
+  const table = $derived(!ui.mobile && !tiles && listMode.mode === 'table')
+  function setMode(m: ListMode | 'tiles') {
+    if (inFolders) folders.setView(m === 'tiles' ? 'tiles' : 'list')
+    if (m !== 'tiles' && m !== listMode.mode) listMode.setMode(m)
+    if (m === 'table' && ws.ctx.activeId) ws.show(null)
+  }
+  const MODES = $derived([
+    { m: 'list', icon: 'view-list', label: t('m.folders.view_list'), on: !tiles && !table },
+    !ui.mobile && { m: 'table', icon: 'table', label: t('manage.views.table'), on: table },
+    inFolders && { m: 'tiles', icon: 'grid-3x3-gap', label: t('m.folders.view_tiles'), on: tiles },
+  ].filter(Boolean) as { m: ListMode | 'tiles'; icon: string; label: string; on: boolean }[])
+  /** a document covers the table; the table stays in place behind it (position, focus) */
+  const covered = $derived(table && !!ws.ctx.activeId)
+  const home = $derived(table ? { label: crumbs.at(-1)?.name ?? (inFolders ? t('m.folders.unsorted') : heading), icon: 'table' } : undefined)
   const showList = $derived(!ui.mobile || !ws.ctx.activeId)
-  // tiles without an open document: no empty preview pane, the tiles take the width
-  const showDetail = $derived(ui.mobile ? !!ws.ctx.activeId : !tiles || !!ws.ctx.activeId)
+  // tiles, or folder tree and list on a tablet, without an open document: no empty preview pane, the list takes the width
+  const showDetail = $derived(!!ws.ctx.activeId || !(ui.mobile || tiles || table || (inFolders && ui.narrow)))
+  // tablet: an open document takes the place of the folder tree
+  const showTree = $derived(inFolders && showList && !(ui.narrow && !!ws.ctx.activeId))
 
   // uploads while a (changeable) folder is open go into that folder (upload field `folder`, PaperRust only)
   $effect(() => {
@@ -60,7 +83,7 @@
     const cur = ws.ctx.activeId ? ws.docs.findIndex((x) => x.id === ws.ctx.activeId) : ws.focusIndex - (d > 0 ? 1 : 0)
     const n = Math.max(0, Math.min(ws.docs.length - 1, cur + d))
     ws.focusIndex = n
-    ws.open(ws.docs[n].id, true)
+    ws.browse(ws.docs[n].id)
     if (n >= ws.docs.length - 5) ws.loadMore()
     queueMicrotask(() => document.querySelector(`#d2-doclist [data-i="${n}"]`)?.scrollIntoView({ block: 'nearest' }))
   }
@@ -73,12 +96,21 @@
         case 'prev':
           move(-1)
           return true
+        case 'next-tab':
+        case 'prev-tab':
+          ws.stepTab(c === 'next-tab' ? 1 : -1)
+          return true
+        case 'close-tab':
+          if (ws.ctx.activeId) ws.close(ws.ctx.activeId)
+          return true
         case 'toggle-select': {
+          if (covered) return false
           const id = ws.ctx.activeId ?? ws.docs[ws.focusIndex]?.id
           if (id) ws.toggle(id)
           return true
         }
         case 'select-all':
+          if (covered) return false
           ws.selectAll()
           return true
         case 'escape':
@@ -86,9 +118,14 @@
             ws.clearSelection()
             return true
           }
+          if (covered) {
+            ws.show(null)
+            return true
+          }
           return false
         case 'search':
-          document.getElementById('d2-filter-text')?.focus()
+          if (covered) ws.show(null)
+          setTimeout(() => document.getElementById('d2-filter-text')?.focus(), 0)
           return true
       }
       return false
@@ -96,12 +133,14 @@
   )
 </script>
 
-<div class="ws" class:mobile={ui.mobile} class:folders={inFolders && showList} class:wide={tiles && !showDetail}>
-  {#if inFolders && showList}
+<div class="ws" class:mobile={ui.mobile} class:folders={showTree} class:wide={!showDetail || covered}>
+  {#if showTree}
     <FolderTree current={ws.ctx.folder ?? 'unsorted'} />
   {/if}
   {#if showList}
-    <section class="d2-pane listpane" aria-label={t('m.workspace.document_list')}>
+    <section class="d2-pane listpane" style:display={covered ? 'none' : undefined} aria-label={t('m.workspace.document_list')}>
+      <!-- no document pane (phone, tiles, folders on a tablet): the open documents stay within reach above the list -->
+      {#if !showDetail && docTabs.tabs.length}<DocTabs {home} />{/if}
       <header class="d2-pane-head">
         {#if inFolders}
           <h1 class="crumbs">
@@ -119,20 +158,23 @@
           <h1>{heading}</h1>
         {/if}
         <span class="d2-muted count" aria-live="polite">{ws.total !== null ? t('common.documents', { PH: ws.total }) : ''}</span>
-        {#if inFolders}
+        {#if table && !showDetail}<ColumnsMenu />{/if}
+        {#if MODES.length > 1}
           <div class="viewmode" role="group" aria-label={t('m.folders.view_mode')}>
-            <button class="d2-btn ghost sm icon" class:on={!tiles} aria-pressed={!tiles} title={t('m.folders.view_list')} aria-label={t('m.folders.view_list')} id="d2-folder-view-list" onclick={() => folders.setView('list')}><Icon name="view-list" /></button>
-            <button class="d2-btn ghost sm icon" class:on={tiles} aria-pressed={tiles} title={t('m.folders.view_tiles')} aria-label={t('m.folders.view_tiles')} id="d2-folder-view-tiles" onclick={() => folders.setView('tiles')}><Icon name="grid-3x3-gap" /></button>
+            {#each MODES as x (x.m)}
+              <button class="d2-btn ghost sm icon" class:on={x.on} aria-pressed={x.on} title={x.label} aria-label={x.label} id="d2-folder-view-{x.m}" onclick={() => setMode(x.m)}><Icon name={x.icon} /></button>
+            {/each}
           </div>
         {/if}
       </header>
       <FilterBar />
       {#if ws.selected.length}<BulkBar />{/if}
-      {#if tiles}<DocTiles />{:else}<DocList />{/if}
+      {#if tiles}<DocTiles />{:else if table}<DocTable />{:else}<DocList />{/if}
     </section>
   {/if}
   {#if showDetail}
     <div class="detailpane">
+      {#if docTabs.tabs.length > (ui.mobile ? 1 : 0)}<DocTabs {home} />{/if}
       {#if ws.ctx.activeId}
         {#key ws.ctx.activeId}<DocDetail id={ws.ctx.activeId} />{/key}
       {:else}
@@ -145,6 +187,7 @@
     </div>
   {/if}
 </div>
+<HoverPreview />
 {#if classicDialogs.host}
   {@const Host = classicDialogs.host}
   <Host />
@@ -158,6 +201,9 @@
     min-height: 0;
   }
   .ws.mobile {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ws.wide {
     grid-template-columns: minmax(0, 1fr);
   }
   .ws.folders {
@@ -217,9 +263,15 @@
     white-space: nowrap;
   }
   .detailpane {
+    display: flex;
+    flex-direction: column;
     min-width: 0;
     min-height: 0;
     background: var(--d2-surface);
+  }
+  .detailpane > :global(:not(.doctabs)) {
+    flex: 1;
+    min-height: 0;
   }
   .hint {
     background: var(--d2-bg);

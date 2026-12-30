@@ -11,7 +11,10 @@ describe('ManageHost', () => {
   it('jeder Bereich hat einen Anzeige-Zweig', () => {
     const hosts = [...src.matchAll(/\bv\('([a-z-]+)'/g)].map((m) => m[1])
     expect(hosts.length).toBeGreaterThan(10)
-    const missing = hosts.filter((h) => !src.includes(`view.host === '${h}'`) && !/(users-admin|roles-admin)/.test(h))
+    // own components (third argument true) have the common branch `view.native`
+    const native = [...src.matchAll(/\bv\('([a-z-]+)', \w+, true\)/g)].map((m) => m[1])
+    expect(native).toContain('users-admin')
+    const missing = hosts.filter((h) => !src.includes(`view.host === '${h}'`) && !native.includes(h))
     expect(missing).toEqual([])
   })
 })

@@ -81,7 +81,7 @@
   const undo = () => act(() => undoReview(review.id), t('m.ai.undone'))
 </script>
 
-<article class="card" aria-labelledby="d2-air-{review.id}">
+<article class="box" aria-labelledby="d2-air-{review.id}">
   <a class="thumb" href={router.href('documents/' + review.document)} tabindex="-1" aria-hidden="true">
     <img src={api.thumbUrl(review.document)} alt="" loading="lazy" />
   </a>
@@ -144,13 +144,13 @@
       <footer class="ft">
         {#if reviewIsOpen(review) && open.length}
           {#if sureOpen.length && sureOpen.length < open.length}
-            <button class="d2-btn primary sm" disabled={busy} onclick={() => take(sureOpen)}><Icon name="check2" />{t('m.ai.apply_sure', { PH: sureOpen.length })}</button>
+            <button class="d2-btn primary sm" disabled={busy} onclick={() => take(sureOpen)}>{t('m.ai.apply_sure', { PH: sureOpen.length })}</button>
           {/if}
-          <button class="d2-btn sm" class:primary={!sureOpen.length || sureOpen.length === open.length} disabled={busy} onclick={() => take(open)}><Icon name="check-lg" />{t('m.ai.apply_all')}</button>
-          <button class="d2-btn ghost sm" disabled={busy} onclick={rejectAll}><Icon name="x-lg" />{t('m.ai.dismiss_all')}</button>
+          <button class="d2-btn sm" class:primary={!sureOpen.length || sureOpen.length === open.length} disabled={busy} onclick={() => take(open)}>{t('m.ai.apply_all')}</button>
+          <button class="d2-btn sm" disabled={busy} onclick={rejectAll}>{t('m.ai.dismiss_all')}</button>
         {/if}
         {#if canUndo(review)}
-          <button class="d2-btn ghost sm" disabled={busy} onclick={undo}><Icon name="arrow-counterclockwise" />{t('m.ai.undo')}</button>
+          <button class="d2-btn sm" disabled={busy} onclick={undo}><Icon name="arrow-counterclockwise" />{t('m.ai.undo')}</button>
         {/if}
       </footer>
     {/if}
@@ -158,7 +158,7 @@
 </article>
 
 <style>
-  .card {
+  .box {
     display: grid;
     grid-template-columns: 96px minmax(0, 1fr);
     gap: var(--d2-s3);
@@ -286,7 +286,7 @@
     gap: var(--d2-s2);
   }
   @media (max-width: 640px) {
-    .card {
+    .box {
       grid-template-columns: minmax(0, 1fr);
     }
     .thumb {

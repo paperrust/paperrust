@@ -12,7 +12,7 @@ Die Ordneransicht gibt es nur in PaperRust (nicht in paperless-ngx) und nur im P
 <a id="einschalten"></a>
 ## Einschalten
 
-Die Ansicht ist zunächst aus. Einschalten unter **Einstellungen → Darstellung → Ordneransicht** (gilt je
+Die Ansicht ist zunächst aus. Einschalten unter **Benutzereinstellungen → Darstellung → Ordneransicht** (gilt je
 Benutzer). Danach erscheint in der Navigation der Punkt **Ordner**. Ausschalten blendet alles wieder aus; die
 Ordner und Zuordnungen bleiben erhalten.
 

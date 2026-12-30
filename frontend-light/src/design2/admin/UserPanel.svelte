@@ -315,7 +315,7 @@
         <p class="ad-hint" data-testid="delete-user-handover">{t('admin.users.delete_user_handover')}</p>
         <div class="ad-line">
           <button type="button" class="d2-btn" onclick={() => (confirmDelete = false)} disabled={busy}>{t('common.cancel')}</button>
-          <button type="button" class="d2-btn ad-danger-solid" onclick={doDelete} disabled={busy}>{t('common.delete')}</button>
+          <button type="button" class="d2-btn danger primary" onclick={doDelete} disabled={busy}><Icon name="trash" />{t('common.delete')}</button>
         </div>
       </div>
     {:else if confirmTfa}
@@ -323,7 +323,7 @@
         <p id="ad-u-tfa-q">{t('m.admin.tfa_reset_q')}</p>
         <div class="ad-line">
           <button type="button" class="d2-btn" onclick={() => (confirmTfa = false)} disabled={busy}>{t('common.cancel')}</button>
-          <button type="button" class="d2-btn ad-danger-solid" onclick={resetTfa} disabled={busy}>{t('m.admin.tfa_reset')}</button>
+          <button type="button" class="d2-btn primary" onclick={resetTfa} disabled={busy}>{t('m.admin.tfa_reset')}</button>
         </div>
       </div>
     {/if}
@@ -332,7 +332,7 @@
   {#snippet footer()}
     {#if error}<p class="ad-err ad-full" role="alert">{error}</p>{/if}
     {#if !isNew && canDelete && !isSelf}
-      <button type="button" class="d2-btn ghost danger" onclick={() => (confirmDelete = true)} disabled={busy}><Icon name="trash" />{t('common.delete')}</button>
+      <button type="button" class="d2-btn danger" onclick={() => (confirmDelete = true)} disabled={busy}><Icon name="trash" />{t('common.delete')}</button>
     {/if}
     <span class="ad-grow"></span>
     <button type="button" class="d2-btn" onclick={() => panel.requestClose()} disabled={busy}>{t('common.cancel')}</button>

@@ -199,7 +199,7 @@
         <p id="ad-g-del-q">{t('m.admin.delete_group_q', { PH: group.name })}</p>
         <div class="ad-line">
           <button type="button" class="d2-btn" onclick={() => (confirmDelete = false)} disabled={busy}>{t('common.cancel')}</button>
-          <button type="button" class="d2-btn ad-danger-solid" onclick={doDelete} disabled={busy}>{t('common.delete')}</button>
+          <button type="button" class="d2-btn danger primary" onclick={doDelete} disabled={busy}><Icon name="trash" />{t('common.delete')}</button>
         </div>
       </div>
     {/if}
@@ -208,7 +208,7 @@
   {#snippet footer()}
     {#if error}<p class="ad-err ad-full" role="alert">{error}</p>{/if}
     {#if !isNew && canDelete}
-      <button type="button" class="d2-btn ghost danger" onclick={() => (confirmDelete = true)} disabled={busy}><Icon name="trash" />{t('common.delete')}</button>
+      <button type="button" class="d2-btn danger" onclick={() => (confirmDelete = true)} disabled={busy}><Icon name="trash" />{t('common.delete')}</button>
     {/if}
     <span class="ad-grow"></span>
     <button type="button" class="d2-btn" onclick={() => panel.requestClose()} disabled={busy}>{t('common.cancel')}</button>

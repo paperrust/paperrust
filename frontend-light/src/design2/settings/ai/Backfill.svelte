@@ -1,4 +1,4 @@
-<!-- "Reprocess existing archive" (Settings → AI): selection via filter, preview "how many", start in mode
+<!-- "Reprocess existing archive" (System → AI): selection via filter, preview "how many", start in mode
      suggest/apply, progress, abort, resume after restart. API: /api/x-ai/jobs/ (superuser).
      Apply only if the server allows automatic applying (PAPERRUST_AI_AUTO_MODE=apply). -->
 <script lang="ts">
@@ -104,11 +104,11 @@
     </div>
     {#if autoMode !== 'apply'}<p class="d2-muted small">{t('m.ai_settings.apply_needs_mode')}</p>{/if}
   </fieldset>
-  <div class="row">
-    <button class="d2-btn sm" disabled={busy} onclick={estimate}><Icon name="search" />{t('m.ai_settings.how_many')}</button>
+  <div class="line">
+    <button class="d2-btn sm" disabled={busy} onclick={estimate}>{t('m.ai_settings.how_many')}</button>
     {#if count}
       <span>{t('m.ai_settings.count_result', { PH: Math.min(count.count, count.limit), PH_1: minutes(Math.min(count.count, count.limit), count.per_minute) })}</span>
-      <button class="d2-btn primary sm" disabled={busy || running || count.count === 0} onclick={start} id="d2-ai-bf-start"><Icon name="stars" />{t('m.ai_settings.start')}</button>
+      <button class="d2-btn primary sm" disabled={busy || running || count.count === 0} onclick={start} id="d2-ai-bf-start"><Icon name="play" />{t('m.ai_settings.start')}</button>
     {/if}
   </div>
 
@@ -122,10 +122,10 @@
             <span class="d2-muted small">{j.created ? new Date(j.created).toLocaleString() : ''} · {j.mode === 'apply' ? t('m.ai_settings.mode_apply') : t('m.ai_settings.mode_suggest')}</span>
             <span class="grow"></span>
             {#if j.status === 'queued' || j.status === 'running'}
-              <button class="d2-btn ghost sm" disabled={j.cancel_requested} onclick={() => act(() => cancelJob(j.id))}><Icon name="x-lg" />{t('m.ai_settings.stop')}</button>
+              <button class="d2-btn sm" disabled={j.cancel_requested} onclick={() => act(() => cancelJob(j.id))}><Icon name="x-circle" />{t('m.ai_settings.stop')}</button>
             {:else if j.status === 'interrupted'}
-              <button class="d2-btn ghost sm" disabled={running} onclick={() => act(() => resumeJob(j.id))}><Icon name="arrow-clockwise" />{t('m.ai_settings.resume')}</button>
-              <button class="d2-btn ghost sm" onclick={() => act(() => cancelJob(j.id))}><Icon name="x-lg" />{t('m.ai_settings.stop')}</button>
+              <button class="d2-btn sm" disabled={running} onclick={() => act(() => resumeJob(j.id))}><Icon name="play" />{t('m.ai_settings.resume')}</button>
+              <button class="d2-btn sm" onclick={() => act(() => cancelJob(j.id))}><Icon name="x-circle" />{t('m.ai_settings.stop')}</button>
             {/if}
           </div>
           <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax={j.total} aria-valuenow={j.processed} aria-label={t('m.ai_settings.progress')}><span style:width="{pct(j)}%"></span></div>
@@ -160,7 +160,7 @@
   .num {
     max-width: 140px;
   }
-  .row {
+  .line {
     display: flex;
     flex-wrap: wrap;
     gap: var(--d2-s2);

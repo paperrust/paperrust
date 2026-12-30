@@ -283,7 +283,7 @@ anderen Prüfsummen); der Klassifikator von paperless-ngx trainiert sein Pickle 
 ## Unterschiede, die man nach dem Umstieg bemerken kann
 
 - **Oberfläche:** eigenes PaperRust-Design als Standard; die klassische Oberfläche im Stil von
-  paperless-ngx ist unter *Einstellungen → Darstellung* wählbar. 10 statt über 30 Sprachen.
+  paperless-ngx ist unter *Benutzereinstellungen → Darstellung* wählbar. 10 statt über 30 Sprachen.
 - **Office-Dokumente und Mails:** Text ohne Tika; das PDF-Abbild (bei paperless-ngx von Gotenberg)
   macht PaperRust selbst mit `paperrust-pdftool`. Office-Metadaten sind spärlicher als bei Tika.
 - **Texterkennung:** Tesseract/PDFium statt OCRmyPDF; Säubern (`PAPERLESS_OCR_CLEAN`) und

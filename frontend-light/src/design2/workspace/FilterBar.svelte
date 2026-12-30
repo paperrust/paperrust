@@ -9,8 +9,15 @@
   import { router } from '../../router.svelte'
   import { ui } from '../stores/ui.svelte'
   import { ws } from '../stores/workspace.svelte'
-  import { OBJ_RULES, clearIdSelection, clearObjects, getDate, getIdSelection, getObjects, getText, noneRule, setDate, setText, type ObjKind } from '../lib/filters'
-  import { OWNER_MODES, activeFilterCount, getFieldFilter, getOwnerMode, remainingRules, setFields, setOwnerMode, type OwnerMode } from '../lib/filterbar'
+  import { OBJ_RULES, clearIdSelection, clearObjects, getIdSelection, getObjects, getText, noneRule, setText, type ObjKind } from '../lib/filters'
+  import { OWNER_MODES, activeFilterCount, getFieldQuery, getOwnerMode, queryFieldIds, remainingRules, setFieldQuery, setOwnerMode, type OwnerMode } from '../lib/filterbar'
+  import { RELATIVE_DATES, clearMoreLike, getDateFilter, getExcluded, getMoreLike, getTagMode, moreCount, setExcluded, setTagMode, tagRule, type DateKind, type TagMode } from '../lib/filter-extra'
+  import { docTitles } from '../stores/doc-titles.svelte'
+  import { listMode } from '../stores/listmode.svelte'
+  import { fullLocale } from '../../lib/i18n'
+  import DateFilter from './DateFilter.svelte'
+  import MoreFilters from './MoreFilters.svelte'
+  import { getNotesText } from '../lib/filter-extra'
   import { askPath } from '../lib/palette'
   import ObjectPicker from '../components/ObjectPicker.svelte'
   import Icon from '../components/Icon.svelte'
@@ -25,10 +32,22 @@
       if (document.activeElement?.id !== 'd2-filter-text') text = getText(ws.state.rules)
     }
   })
+  // notes, too: the search of the list decides, without one the last choice of the user
+  const notesOn = $derived(session.get(SETTINGS_KEYS.NOTES_ENABLED) && session.can('view', 'note'))
+  let notesChoice = $state<boolean | null>(null)
+  const withNotes = $derived(getText(ws.state.rules) ? !!getNotesText(ws.state.rules) : !!notesOn && (notesChoice ?? listMode.searchNotes))
+  const searchLabel = $derived(withNotes ? t('m.workspace.search_title_content_notes') : t('m.workspace.search_title_content'))
+  function toggleNotes() {
+    const on = !withNotes
+    if (timer) clearTimeout(timer)
+    notesChoice = on
+    listMode.setSearchNotes(on)
+    if (text.trim()) ws.apply({ rules: setText(ws.state.rules, text, on) })
+  }
   let timer: ReturnType<typeof setTimeout> | null = null
   function onText() {
     if (timer) clearTimeout(timer)
-    timer = setTimeout(() => ws.apply({ rules: setText(ws.state.rules, text) }), 350)
+    timer = setTimeout(() => ws.apply({ rules: setText(ws.state.rules, text, withNotes) }), 350)
   }
 
   const opts = (m: Map<number, { id: number; name: string; color?: string }>) => [...m.values()].map((o) => ({ id: o.id, name: o.name, color: o.color })).sort((a, b) => a.name.localeCompare(b.name))
@@ -38,32 +57,75 @@
     { kind: 'document_type', label: t('common.document_type'), icon: 'file-earmark-text', src: () => data.documentTypes, none: true },
     { kind: 'storage_path', label: t('common.storage_path'), icon: 'folder', src: () => data.storagePaths, none: true },
   ]
-  function setObjects(kind: ObjKind, next: (number | null)[]) {
-    let rules = clearObjects(ws.state.rules, kind)
+  // tags: all of them or any of them; the rules only tell once a tag is chosen
+  let tagMode = $state<TagMode>(getTagMode(ws.state.rules))
+  $effect(() => {
+    if (getObjects(ws.state.rules, 'tags').some((x) => x !== null)) tagMode = getTagMode(ws.state.rules)
+  })
+  function changeTagMode(m: TagMode) {
+    tagMode = m
+    if (getTagMode(ws.state.rules) !== m) ws.apply({ rules: setTagMode(ws.state.rules, m) })
+  }
+  function toggleExcluded(kind: ObjKind, id: number) {
+    const now = getExcluded(ws.state.rules, kind)
+    const rest = getObjects(ws.state.rules, kind).filter((x) => x !== id)
+    setObjects(kind, rest, now.includes(id) ? now.filter((x) => x !== id) : [...now, id])
+  }
+  function setObjects(kind: ObjKind, next: (number | null)[], excluded = getExcluded(ws.state.rules, kind).filter((x) => !next.includes(x))) {
+    let rules = setExcluded(clearObjects(ws.state.rules, kind), kind, excluded)
     for (const id of next) {
       if (id === null) {
         const nr = noneRule(kind)
         if (nr) rules = [...rules, nr]
       }
-      else rules = [...rules, { rule_type: OBJ_RULES[kind].any, value: String(id) }]
+      else rules = [...rules, { rule_type: kind === 'tags' ? tagRule(tagMode) : OBJ_RULES[kind].any, value: String(id) }]
     }
     ws.apply({ rules })
   }
 
   let dateOpen = $state(false)
   let sortOpen = $state(false)
-  const from = $derived(getDate(ws.state.rules, 'from'))
-  const to = $derived(getDate(ws.state.rules, 'to'))
+  function dateText(kind: DateKind): string {
+    const f = getDateFilter(ws.state.rules, kind)
+    if (f.relative) return t(RELATIVE_DATES.find((x) => x.q === f.relative)!.label)
+    return f.from || f.to ? `${f.from || '…'} – ${f.to || '…'}` : ''
+  }
+  const dates = $derived([dateText('created'), dateText('added') && `${t('common.added')}: ${dateText('added')}`].filter(Boolean).join(', '))
+  let moreOpen = $state(false)
+  const moreN = $derived(moreCount(ws.state.rules))
+  const similarTo = $derived(getMoreLike(ws.state.rules))
+  $effect(() => {
+    if (similarTo) docTitles.ensure([similarTo])
+  })
   const others = $derived(remainingRules(ws.state.rules))
   // temporary selection of single documents ("open sources" in the assistant)
   const selection = $derived(getIdSelection(ws.state.rules))
   const active = $derived(ws.state.rules.length > 0)
-  const sortName = $derived(t(DOCUMENT_SORT_FIELDS.find((f) => f.field === ws.state.sortField)?.name ?? ws.state.sortField))
+  // relevance only for searches; a custom field or storage path can come from the table
+  const sortFields = $derived([
+    ...(ws.hasRelevance() ? [{ field: 'score', name: 'list.search_score' }] : []),
+    ...DOCUMENT_SORT_FIELDS,
+    ...(ws.state.sortField === 'storage_path__name' ? [{ field: 'storage_path__name', name: 'common.storage_path' }] : []),
+  ])
+  const sortedField = $derived(data.customFields.find((f) => ws.state.sortField === `custom_field_${f.id}`))
+  const sortName = $derived(sortedField?.name ?? t(sortFields.find((f) => f.field === ws.state.sortField)?.name ?? ws.state.sortField))
   const me = $derived<number | null>(session.data?.user?.id ?? null)
 
-  // Fields (custom field present) and permissions (owner/shared), rules like the classic UI
-  const fieldOpts = $derived(data.customFields.map((f) => ({ id: f.id, name: f.name })).sort((a, b) => a.name.localeCompare(b.name)))
-  const fieldFilter = $derived(getFieldFilter(ws.state.rules))
+  // Fields: conditions on custom fields (FieldFilter.svelte, loaded when the menu opens)
+  const fieldQuery = $derived(getFieldQuery(ws.state.rules))
+  const fieldNames = $derived(queryFieldIds(fieldQuery).map((id) => data.customFields.find((f) => f.id === id)?.name ?? `#${id}`))
+  let fieldsOpen = $state(false)
+  const loadFieldFilter = () => Promise.all([import('./FieldFilter.svelte'), fullLocale()]).then(([m]) => m.default)
+
+  // Saved views: change the filter of the open one, or save the current list
+  let saveOpen = $state(false)
+  const canSave = $derived(
+    session.can('add', 'savedview') || (ws.viewId !== null && session.can('change', 'savedview')),
+  )
+  const showSave = $derived(canSave && ws.ctx.kind !== 'folder' && (ws.ctx.kind === 'view' ? listMode.dirty : ws.rulesToSave().length > 0 || ws.viewId !== null || listMode.mode === 'table'))
+  const loadSave = () => Promise.all([import('./SaveView.svelte'), fullLocale()]).then(([m]) => m.default)
+
+  // Permissions (owner/shared), rules like the classic UI
   let rightsOpen = $state(false)
   const ownerMode = $derived(getOwnerMode(ws.state.rules, me))
   const OWNER_LABEL: Record<OwnerMode, string> = {
@@ -88,7 +150,7 @@
   function onTextKey(e: KeyboardEvent) {
     if (e.key === 'Enter') {
       if (timer) clearTimeout(timer)
-      ws.apply({ rules: setText(ws.state.rules, text) })
+      ws.apply({ rules: setText(ws.state.rules, text, withNotes) })
     } else if (e.key === 'ArrowDown' && showAsk) {
       e.preventDefault()
       askLink?.focus()
@@ -106,7 +168,7 @@
   <div class="top">
     <div class="search" onfocusin={() => (textFocus = true)} onfocusout={onSearchFocusOut}>
       <Icon name="search" />
-      <input id="d2-filter-text" type="search" class="d2-input" placeholder={t('m.workspace.search_title_content')} aria-label={t('m.workspace.search_title_content')} bind:value={text} oninput={onText} onkeydown={onTextKey} autocomplete="off" />
+      <input id="d2-filter-text" type="search" class="d2-input" placeholder={searchLabel} aria-label={searchLabel} bind:value={text} oninput={onText} onkeydown={onTextKey} autocomplete="off" />
       {#if showAsk}
         <a class="ask" id="d2-filter-ask" bind:this={askLink} href={router.href(askPath(text))} onkeydown={(e) => { if (e.key === 'ArrowUp') { e.preventDefault(); document.getElementById('d2-filter-text')?.focus() } }}>
           <Icon name="stars" /><span>{t('m.ui.ask_question', { PH: text.trim() })}</span>
@@ -114,17 +176,17 @@
       {/if}
     </div>
     {#if ui.mobile}
-      <button class="d2-btn ghost sm" id="d2-filter-toggle" aria-expanded={filtersOpen} aria-controls="d2-filter-chips" onclick={() => (filtersOpen = !filtersOpen)}>
+      <button class="d2-btn sm" id="d2-filter-toggle" aria-expanded={filtersOpen} aria-controls="d2-filter-chips" onclick={() => (filtersOpen = !filtersOpen)}>
         <Icon name="funnel" /><span>{t('common.filter')}</span>{#if filterCount}<span class="d2-badge">{filterCount}</span>{/if}
       </button>
     {/if}
     <div class="pop sort">
-      <button class="d2-btn ghost sm" aria-expanded={sortOpen} onclick={() => (sortOpen = !sortOpen)} aria-label={t('m.workspace.sort', { PH: sortName })} id="d2-sort">
+      <button class="d2-btn sm" aria-expanded={sortOpen} onclick={() => (sortOpen = !sortOpen)} aria-label={t('m.workspace.sort', { PH: sortName })} id="d2-sort">
         <Icon name={ws.state.sortReverse ? 'sort-down' : 'sort-up'} /><span class="sn">{sortName}</span>
       </button>
       {#if sortOpen}
         <Menu onclose={() => (sortOpen = false)} label={t('common.sort')} width="220px">
-          {#each DOCUMENT_SORT_FIELDS as f (f.field)}
+          {#each sortFields as f (f.field)}
             <button class="d2-menu-item" aria-pressed={ws.state.sortField === f.field} onclick={() => { ws.apply({ sortField: f.field }); sortOpen = false }}>
               <span class="ck">{#if ws.state.sortField === f.field}<Icon name="check2" />{/if}</span>{t(f.name)}
             </button>
@@ -137,31 +199,51 @@
   </div>
   {#if !ui.mobile || filtersOpen}
     <div class="chips" id="d2-filter-chips" role="group" aria-label={t('common.filter')}>
+      {#if notesOn}
+        <button class="chipbtn" class:on={withNotes} id="d2-filter-notes" aria-pressed={withNotes} title={t('m.workspace.search_notes_hint')} onclick={toggleNotes}><Icon name="chat-square-text" /><span>{t('m.workspace.search_notes')}</span></button>
+      {/if}
       {#if selection.length}
         <button class="chipbtn on" id="d2-filter-selection" title={t('m.workspace.selection_remove')} aria-label={`${t('m.workspace.selection_from_assistant', { PH: selection.length })} – ${t('m.workspace.selection_remove')}`} onclick={() => ws.apply({ rules: clearIdSelection(ws.state.rules) })}>
           <Icon name="stars" /><span>{t('m.workspace.selection_from_assistant', { PH: selection.length })}</span><Icon name="x-lg" />
         </button>
       {/if}
-      {#each KINDS as k (k.kind)}
-        <ObjectPicker variant="chip" label={k.label} icon={k.icon} multi allowNone={k.none} options={opts(k.src())} selected={getObjects(ws.state.rules, k.kind)} onchange={(next) => setObjects(k.kind, next)} id={'d2-filter-' + k.kind} />
-      {/each}
-      {#if fieldFilter.kind === 'query'}
-        <button class="chipbtn on" id="d2-filter-fields" title={t('m.workspace.fields_query_hint')} onclick={() => ws.apply({ rules: setFields(ws.state.rules, []) })}>
-          <Icon name="card-text" /><span>{t('m.workspace.fields_query')}</span><Icon name="x-lg" />
+      {#if similarTo}
+        <button class="chipbtn on" id="d2-filter-similar" title={t('common.remove', { PH: t('m.workspace.similar_to', { PH: docTitles.get(similarTo) }) })} onclick={() => ws.apply({ rules: clearMoreLike(ws.state.rules) })}>
+          <Icon name="files" /><span>{t('m.workspace.similar_to', { PH: docTitles.get(similarTo) })}</span><Icon name="x-lg" />
         </button>
-      {:else if fieldOpts.length || fieldFilter.kind === 'exists'}
-        <ObjectPicker variant="chip" label={t('m.workspace.fields')} icon="card-text" multi options={fieldOpts} selected={fieldFilter.kind === 'exists' ? fieldFilter.ids : []} onchange={(next) => ws.apply({ rules: setFields(ws.state.rules, next.filter((x): x is number => x !== null)) })} id="d2-filter-fields" />
+      {/if}
+      {#snippet tagModes()}
+        <div class="seg" role="group" aria-label={t('common.tags')}>
+          {#each ['all', 'any'] as const as m (m)}<button type="button" id="d2-tagmode-{m}" aria-pressed={tagMode === m} onclick={() => changeTagMode(m)}>{m === 'all' ? t('m.workspace.tags_all') : t('m.workspace.tags_any')}</button>{/each}
+        </div>
+      {/snippet}
+      {#each KINDS as k (k.kind)}
+        <ObjectPicker variant="chip" label={k.label} icon={k.icon} multi allowNone={k.none} options={opts(k.src())} selected={getObjects(ws.state.rules, k.kind)} excluded={getExcluded(ws.state.rules, k.kind)} onexclude={(id) => toggleExcluded(k.kind, id)} onclear={() => setObjects(k.kind, [], [])} head={k.kind === 'tags' ? tagModes : undefined} onchange={(next) => setObjects(k.kind, next)} id={'d2-filter-' + k.kind} />
+      {/each}
+      {#if data.customFields.length || fieldQuery}
+        <div class="pop">
+          <button class="chipbtn" class:on={!!fieldQuery} aria-expanded={fieldsOpen} onclick={() => (fieldsOpen = !fieldsOpen)} id="d2-filter-fields">
+            <Icon name="card-text" /><span>{fieldNames.length ? `${t('m.workspace.fields')}: ${fieldNames.join(', ')}` : fieldQuery ? t('m.workspace.fields_query') : t('m.workspace.fields')}</span><Icon name="chevron-down" />
+          </button>
+          {#if fieldsOpen}
+            {#await loadFieldFilter() then FieldFilter}
+              <Menu onclose={() => (fieldsOpen = false)} label={t('m.workspace.fields')} align="left" width="min(480px, calc(100vw - 16px))">
+                <FieldFilter value={fieldQuery} onchange={(q) => ws.apply({ rules: setFieldQuery(ws.state.rules, q) })} />
+                {#if fieldQuery}
+                  <div class="d2-menu-sep"></div>
+                  <button type="button" class="d2-menu-item" id="d2-filter-fields-clear" onclick={() => { fieldsOpen = false; setTimeout(() => ws.apply({ rules: setFieldQuery(ws.state.rules, null) })) }}><Icon name="x-circle" />{t('common.clear')}</button>
+                {/if}
+              </Menu>
+            {/await}
+          {/if}
+        </div>
       {/if}
       <div class="pop">
-        <button class="chipbtn" class:on={!!(from || to)} aria-expanded={dateOpen} onclick={() => (dateOpen = !dateOpen)} id="d2-filter-date">
-          <Icon name="calendar3" /><span>{from || to ? `${from || '…'} – ${to || '…'}` : t('common.date')}</span><Icon name="chevron-down" />
+        <button class="chipbtn" class:on={!!dates} aria-expanded={dateOpen} onclick={() => (dateOpen = !dateOpen)} id="d2-filter-date">
+          <Icon name="calendar3" /><span>{dates || t('common.date')}</span><Icon name="chevron-down" />
         </button>
         {#if dateOpen}
-          <Menu onclose={() => (dateOpen = false)} label={t('common.created')} align="left" width="260px">
-            <div class="d2-menu-label">{t('common.created')}</div>
-            <label class="dt"><span>{t('common.from')}</span><input class="d2-input" type="date" value={from} onchange={(e) => ws.apply({ rules: setDate(ws.state.rules, 'from', e.currentTarget.value) })} /></label>
-            <label class="dt"><span>{t('common.to')}</span><input class="d2-input" type="date" value={to} onchange={(e) => ws.apply({ rules: setDate(ws.state.rules, 'to', e.currentTarget.value) })} /></label>
-          </Menu>
+          <Menu onclose={() => (dateOpen = false)} label={t('common.date')} align="left" width="320px"><DateFilter /></Menu>
         {/if}
       </div>
       <div class="pop">
@@ -178,18 +260,36 @@
           </Menu>
         {/if}
       </div>
+      <div class="pop">
+        <button class="chipbtn" class:on={moreN > 0} aria-expanded={moreOpen} onclick={() => (moreOpen = !moreOpen)} id="d2-filter-more">
+          <Icon name="sliders" /><span>{t('m.workspace.more_filters')}{moreN ? `: ${moreN}` : ''}</span><Icon name="chevron-down" />
+        </button>
+        {#if moreOpen}
+          <Menu onclose={() => (moreOpen = false)} label={t('m.workspace.more_filters')} align="left" width="320px"><MoreFilters /></Menu>
+        {/if}
+      </div>
       {#if others.length}
         <span class="d2-chip" title={t('m.workspace.further_rules_view_quick')}>{t('m.workspace.rules', { PH: others.length })}</span>
       {/if}
       {#if active}
-        <button class="d2-btn ghost sm" id="d2-filter-reset" onclick={() => ws.apply({ rules: [] })}><Icon name="x-circle" />{t('common.reset')}</button>
+        <button class="d2-btn sm" id="d2-filter-reset" onclick={() => ws.apply({ rules: [] })}><Icon name="arrow-counterclockwise" />{t('common.reset')}</button>
+      {/if}
+      {#if ws.ctx.kind === 'view' && ws.baseRules().length}
+        <button class="d2-btn sm" id="d2-view-edit" title={t('m.workspace.view_edit_hint')} onclick={() => ws.apply({})}><Icon name="pencil" />{t('m.workspace.view_edit')}</button>
+      {/if}
+      {#if showSave}
+        <button class="d2-btn sm" id="d2-view-save" onclick={() => (saveOpen = true)}><Icon name="bookmark" />{t('m.workspace.view_save')}</button>
       {/if}
     </div>
   {/if}
 </div>
+{#if saveOpen}
+  {#await loadSave() then SaveView}<SaveView onclose={() => (saveOpen = false)} />{/await}
+{/if}
 
 <style>
   .bar {
+    container: filterbar / inline-size;
     display: flex;
     flex-direction: column;
     gap: var(--d2-s2);
@@ -289,17 +389,44 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* beside an open document the list is narrow: without the pictures three filters fit in a row */
+  @container filterbar (max-width: 460px) {
+    .chipbtn {
+      padding: 0 8px;
+      gap: 4px;
+    }
+    .chipbtn > :global(.d2-ico:first-child) {
+      display: none;
+    }
+  }
   .chipbtn.on {
     border-color: var(--d2-accent);
     background: var(--d2-accent-soft);
     color: var(--d2-accent-text);
   }
-  .dt {
+  .seg {
     display: flex;
-    flex-direction: column;
     gap: 2px;
-    padding: 4px var(--d2-s2);
+    margin-top: var(--d2-s1);
+    padding: 2px;
+    border-radius: var(--d2-r1);
+    background: var(--d2-surface-2);
+  }
+  .seg button {
+    flex: 1;
+    min-height: 26px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--d2-text-2);
     font-size: var(--d2-fs-sm);
+    cursor: pointer;
+  }
+  .seg button[aria-pressed='true'] {
+    background: var(--d2-surface);
+    color: var(--d2-text);
+    font-weight: 600;
+    box-shadow: var(--d2-shadow-1);
   }
   .ck {
     display: inline-flex;

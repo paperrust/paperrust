@@ -1,6 +1,7 @@
 <!-- Port of common/permissions-select/permissions-select.component.html (global permissions as checkbox grid).
      Host <pngx-permissions-select> in the parent markup. Value: own permissions (code names); inherited group permissions only displayed. -->
 <script lang="ts">
+  import NewTab from '../../common/d2/NewTab.svelte'
   import { t } from '../../../lib/i18n'
   import { icon } from '../bootstrap-icon/icon'
   import { Popover } from '../../../lib/popover.svelte'
@@ -58,7 +59,7 @@
   {#if info.open}
     <ngb-popover-window role="tooltip" class="popover" id={info.id} use:info.windowEl><div class="popover-arrow" data-popper-arrow></div><div class="popover-body">
       <p>{t('ui.global_permissions_define_what')}</p>
-      <a href="rs/docs/permissions.md" target="_blank" referrerpolicy={'noopener noreferrer' as any}>{t('common.read_more')}</a>
+      <a href="rs/docs/permissions.md" target="_blank" referrerpolicy={'noopener noreferrer' as any}>{t('common.read_more')}<NewTab /></a>
       <pngx-bs-icon class="ms-1" width=".8em" height=".8em" name="box-arrow-up-right">{@html icon('box-arrow-up-right', '.8em', '.8em')}</pngx-bs-icon>
     </div></ngb-popover-window>
   {/if}

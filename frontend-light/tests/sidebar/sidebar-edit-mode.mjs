@@ -93,7 +93,8 @@ async function runUi(browser, ui) {
   const expectEditMode = async (where) => {
     await page.locator('#sidebarMenu .form-switch').first().waitFor({ timeout: 15000 })
     const s = await sidebarState(page)
-    if (JSON.stringify(s.switches) !== JSON.stringify(EXPECTED)) throw new Error(`${where}: Schalter ${JSON.stringify(s.switches)} ≠ ${JSON.stringify(EXPECTED)}`)
+    // the Light UI writes "Saved views", upstream "Saved Views"
+    if (JSON.stringify(s.switches).toLowerCase() !== JSON.stringify(EXPECTED).toLowerCase()) throw new Error(`${where}: Schalter ${JSON.stringify(s.switches)} ≠ ${JSON.stringify(EXPECTED)}`)
     if (!s.checked.every(Boolean)) throw new Error(`${where}: nicht alle Schalter an ${JSON.stringify(s.checked)}`)
     if (!s.dashboard.padded || !s.documentation.padded) throw new Error(`${where}: pe-5 fehlt im Bearbeiten-Modus`)
   }

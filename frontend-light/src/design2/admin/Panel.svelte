@@ -59,7 +59,7 @@
 <aside class="ad-panel" aria-labelledby={id} bind:this={el} {onkeydown}>
   <div class="ad-ph">
     <h2 {id} tabindex="-1">{title}</h2>
-    <button type="button" class="d2-btn ghost icon" aria-label={t('common.close')} onclick={() => requestClose()}><Icon name="x-lg" /></button>
+    <button type="button" class="d2-btn ghost icon" aria-label={t('common.close')} title={t('common.close')} onclick={() => requestClose()}><Icon name="x-lg" /></button>
   </div>
   <div class="ad-pb d2-scroll">{@render children()}</div>
   {#if asking}

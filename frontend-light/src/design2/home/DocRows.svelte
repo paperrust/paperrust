@@ -103,7 +103,10 @@
     gap: var(--d2-s2);
     font-size: var(--d2-fs-xs);
   }
-  .c {
+  .meta span:last-child {
+    flex: none;
+  }
+  .meta .c {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

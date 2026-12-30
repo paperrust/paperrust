@@ -8,7 +8,7 @@
 
 Many invoices and letters arrive by mail these days. PaperRust can check your mailbox on a schedule
 and file attachments (or whole mails) as documents. You need two things. In the PaperRust design you
-set up accounts under *Manage → Mail* and rules under *Automation → Mail fetching* (there you also
+set up accounts under *System → Mail* and rules under *Automation → Mail fetching* (there you also
 see which workflows run after a rule – see [Automation](automatik.md#mail)). In the classic interface
 both are under *Manage → Mail*.
 

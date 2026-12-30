@@ -1,4 +1,4 @@
-<!-- Custom prompts (Settings → AI): edit template per task, insert placeholders by click, save,
+<!-- Custom prompts (System → AI): edit template per task, insert placeholders by click, save,
      "Reset" to the built-in template and "Test on document" (only view the prompt or try it with AI).
      API: /api/x-ai/prompts/ (superuser). -->
 <script lang="ts">
@@ -135,21 +135,21 @@
     {#if errors.length}
       <ul class="errs" role="alert">{#each errors as e (e)}<li>{errorText(e)}</li>{/each}</ul>
     {/if}
-    <div class="row">
-      <button class="d2-btn primary sm" disabled={busy || !changed} onclick={save}><Icon name="check-lg" />{t('m.ai_settings.prompt_save')}</button>
-      <button class="d2-btn ghost sm" disabled={busy || (!cur.custom && !changed)} onclick={reset}><Icon name="arrow-counterclockwise" />{t('m.ai_settings.prompt_reset')}</button>
+    <div class="line">
+      <button class="d2-btn primary sm" disabled={busy || !changed} onclick={save}>{t('m.ai_settings.prompt_save')}</button>
+      <button class="d2-btn sm" disabled={busy || (!cur.custom && !changed)} onclick={reset}><Icon name="arrow-counterclockwise" />{t('m.ai_settings.prompt_reset')}</button>
       {#if cur.custom}<span class="d2-muted small">{t('m.ai_settings.prompt_custom')}</span>{:else}<span class="d2-muted small">{t('m.ai_settings.prompt_builtin')}</span>{/if}
     </div>
     <div class="test">
       <h3>{t('m.ai_settings.try_on_document')}</h3>
-      <div class="row">
+      <div class="line">
         {#if needsDoc}
           <label class="d2-label" for="d2-ai-pdoc">{t('m.ai_settings.document_id')}</label>
           <input class="d2-input num" id="d2-ai-pdoc" type="number" min="1" bind:value={docId} />
         {/if}
         <button class="d2-btn sm" disabled={busy || (needsDoc && !docId)} onclick={() => test(false)}><Icon name="card-text" />{t('m.ai_settings.show_prompt')}</button>
         {#if needsDoc}
-          <button class="d2-btn sm" disabled={busy || !docId} onclick={() => test(true)}><Icon name="stars" />{t('m.ai_settings.run_prompt')}</button>
+          <button class="d2-btn sm" disabled={busy || !docId} onclick={() => test(true)}><Icon name="play" />{t('m.ai_settings.run_prompt')}</button>
         {/if}
       </div>
       {#if preview}
@@ -213,7 +213,7 @@
     font-family: ui-monospace, monospace;
     font-size: var(--d2-fs-sm);
   }
-  .row {
+  .line {
     display: flex;
     flex-wrap: wrap;
     gap: var(--d2-s2);
